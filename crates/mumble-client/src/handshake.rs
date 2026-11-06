@@ -68,11 +68,23 @@ impl Default for ClientInfo {
 }
 
 /// Credentials/session parameters sent in the `Authenticate` message.
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` redacts the password and the access tokens.
+#[derive(Clone, Default)]
 pub struct Credentials {
     pub username: String,
     pub password: Option<String>,
     pub tokens: Vec<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("tokens", &format_args!("<{} redacted>", self.tokens.len()))
+            .finish()
+    }
 }
 
 fn build_version_message(info: &ClientInfo) -> mumble_proto::tcp::Version {
@@ -105,7 +117,9 @@ fn build_authenticate_message(credentials: &Credentials) -> mumble_proto::tcp::A
 /// `ChannelState`/`UserState` are a standing state-update stream, not a one-shot burst — the ones
 /// collected here are only whatever happened to arrive before `ServerSync`; a real client keeps
 /// handling them for the connection's lifetime, which is out of this step's scope (STEP 8).
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` redacts `crypt_setup` (it carries the voice encryption key and nonces).
+#[derive(Clone, Default)]
 pub struct HandshakeOutcome {
     pub session: u32,
     pub max_bandwidth: Option<u32>,
@@ -122,6 +136,21 @@ pub struct HandshakeOutcome {
     pub server_version: Option<mumble_proto::tcp::Version>,
     pub channel_states: Vec<mumble_proto::tcp::ChannelState>,
     pub user_states: Vec<mumble_proto::tcp::UserState>,
+}
+
+impl std::fmt::Debug for HandshakeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeOutcome")
+            .field("session", &self.session)
+            .field("max_bandwidth", &self.max_bandwidth)
+            .field("welcome_text", &self.welcome_text)
+            .field("permissions", &self.permissions)
+            .field("crypt_setup", &self.crypt_setup.as_ref().map(|_| "<redacted>"))
+            .field("server_version", &self.server_version)
+            .field("channel_states", &self.channel_states)
+            .field("user_states", &self.user_states)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -305,5 +334,44 @@ mod tests {
         let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
 
         assert!(matches!(err, HandshakeError::Rejected(reject) if reject.reason.as_deref() == Some("server full")));
+    }
+
+    #[test]
+    fn credentials_debug_redacts_password_and_tokens() {
+        let credentials = Credentials {
+            username: "alice".into(),
+            password: Some("hunter2-secret".into()),
+            tokens: vec!["token-one-secret".into(), "token-two-secret".into()],
+        };
+        let shown = format!("{credentials:?}");
+        assert!(shown.contains("alice"));
+        assert!(!shown.contains("hunter2-secret"));
+        assert!(!shown.contains("token-one-secret"));
+        assert!(!shown.contains("token-two-secret"));
+        assert!(shown.contains("<redacted>"));
+        assert!(shown.contains("2 redacted"));
+        assert!(format!("{:?}", Credentials::default()).contains("None"));
+    }
+
+    #[test]
+    fn handshake_outcome_debug_redacts_the_crypt_setup() {
+        let outcome = HandshakeOutcome {
+            session: 7,
+            welcome_text: Some("welcome".into()),
+            crypt_setup: Some(mumble_proto::tcp::CryptSetup {
+                key: Some(vec![0xAB; 16]),
+                client_nonce: Some(vec![0xCD; 16]),
+                server_nonce: Some(vec![0xEF; 16]),
+            }),
+            ..Default::default()
+        };
+        let shown = format!("{outcome:?}");
+        assert!(shown.contains("session: 7"));
+        assert!(shown.contains("welcome"));
+        for byte in ["171", "205", "239"] {
+            assert!(!shown.contains(byte), "{byte} leaked: {shown}");
+        }
+        assert!(shown.contains("crypt_setup: Some(\"<redacted>\")"));
+        assert!(format!("{:?}", HandshakeOutcome::default()).contains("crypt_setup: None"));
     }
 }

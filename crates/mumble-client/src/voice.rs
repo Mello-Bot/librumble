@@ -92,7 +92,9 @@ pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> W
 
 /// What a decoded `CryptSetup` message means (§6.1 point 4) — see this module's doc comment for the
 /// upstream references this was resolved against.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the variant name only: the key and nonces are never formatted.
+#[derive(Clone, PartialEq, Eq)]
 pub enum CryptSetupUpdate {
     /// `key` + `client_nonce` + `server_nonce` all present: the *only* point the OCB2 key is ever set
     /// from the wire (§7). Expected exactly once, arriving from the server shortly after
@@ -106,6 +108,16 @@ pub enum CryptSetupUpdate {
     /// upstream's own handler still has a defined response to it — reply with `client_nonce` set to
     /// this side's own current encrypt IV (`build_decrypt_iv_reply`).
     UnexpectedShape,
+}
+
+impl std::fmt::Debug for CryptSetupUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InitialKeyExchange { .. } => f.write_str("InitialKeyExchange { <redacted> }"),
+            Self::ServerInitiatedDecryptIvResync { .. } => f.write_str("ServerInitiatedDecryptIvResync { <redacted> }"),
+            Self::UnexpectedShape => f.write_str("UnexpectedShape"),
+        }
+    }
 }
 
 /// A `key`/`client_nonce`/`server_nonce` field was present on the wire but wasn't exactly
@@ -822,5 +834,22 @@ mod tests {
             }
             other => panic!("expected VoiceEvent::Audio, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn crypt_setup_update_debug_redacts_key_material() {
+        let initial = CryptSetupUpdate::InitialKeyExchange {
+            key: [0xAB; KEY_SIZE],
+            client_nonce: [0xCD; NONCE_SIZE],
+            server_nonce: [0xEF; NONCE_SIZE],
+        };
+        let resync = CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: [0xEF; NONCE_SIZE] };
+        for update in [initial, resync] {
+            let shown = format!("{update:?}");
+            for byte in ["171", "205", "239"] {
+                assert!(!shown.contains(byte), "{byte} leaked: {shown}");
+            }
+        }
+        assert_eq!(format!("{:?}", CryptSetupUpdate::UnexpectedShape), "UnexpectedShape");
     }
 }

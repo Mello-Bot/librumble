@@ -19,7 +19,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::tcp::{self, Frame, FramingError, MessageType};
 
-#[derive(Debug, Clone, PartialEq)]
+/// A decoded TCP control message.
+///
+/// `Debug` redacts the secrets carried by `Authenticate` (password, tokens) and `CryptSetup` (voice
+/// key and nonces); every other variant prints its payload.
+#[derive(Clone, PartialEq)]
 pub enum Message {
     Version(mumble_proto::tcp::Version),
     /// The raw UDP-format bytes (§5.1's `udp::NetHeader`-tagged protobuf `Audio`/`Ping`, or the
@@ -59,6 +63,50 @@ pub enum Message {
     PluginDataTransmission(mumble_proto::tcp::PluginDataTransmission),
     /// A wire ID outside the known 0..=26 range (§4.2) — carries the raw frame through unchanged.
     Other(Frame),
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Message::Version(m) => f.debug_tuple("Version").field(m).finish(),
+            Message::UdpTunnel(m) => f.debug_tuple("UdpTunnel").field(m).finish(),
+            Message::Authenticate(m) => f
+                .debug_tuple("Authenticate")
+                .field(&format_args!(
+                    "Authenticate {{ username: {:?}, password: {}, tokens: <{} redacted>, opus: {:?}, .. }}",
+                    m.username,
+                    if m.password.is_some() { "Some(<redacted>)" } else { "None" },
+                    m.tokens.len(),
+                    m.opus
+                ))
+                .finish(),
+            Message::Ping(m) => f.debug_tuple("Ping").field(m).finish(),
+            Message::Reject(m) => f.debug_tuple("Reject").field(m).finish(),
+            Message::ServerSync(m) => f.debug_tuple("ServerSync").field(m).finish(),
+            Message::ChannelRemove(m) => f.debug_tuple("ChannelRemove").field(m).finish(),
+            Message::ChannelState(m) => f.debug_tuple("ChannelState").field(m).finish(),
+            Message::UserRemove(m) => f.debug_tuple("UserRemove").field(m).finish(),
+            Message::UserState(m) => f.debug_tuple("UserState").field(m).finish(),
+            Message::BanList(m) => f.debug_tuple("BanList").field(m).finish(),
+            Message::TextMessage(m) => f.debug_tuple("TextMessage").field(m).finish(),
+            Message::PermissionDenied(m) => f.debug_tuple("PermissionDenied").field(m).finish(),
+            Message::Acl(m) => f.debug_tuple("Acl").field(m).finish(),
+            Message::QueryUsers(m) => f.debug_tuple("QueryUsers").field(m).finish(),
+            Message::CryptSetup(_) => f.debug_tuple("CryptSetup").field(&format_args!("<redacted>")).finish(),
+            Message::ContextActionModify(m) => f.debug_tuple("ContextActionModify").field(m).finish(),
+            Message::ContextAction(m) => f.debug_tuple("ContextAction").field(m).finish(),
+            Message::UserList(m) => f.debug_tuple("UserList").field(m).finish(),
+            Message::VoiceTarget(m) => f.debug_tuple("VoiceTarget").field(m).finish(),
+            Message::PermissionQuery(m) => f.debug_tuple("PermissionQuery").field(m).finish(),
+            Message::CodecVersion(m) => f.debug_tuple("CodecVersion").field(m).finish(),
+            Message::UserStats(m) => f.debug_tuple("UserStats").field(m).finish(),
+            Message::RequestBlob(m) => f.debug_tuple("RequestBlob").field(m).finish(),
+            Message::ServerConfig(m) => f.debug_tuple("ServerConfig").field(m).finish(),
+            Message::SuggestConfig(m) => f.debug_tuple("SuggestConfig").field(m).finish(),
+            Message::PluginDataTransmission(m) => f.debug_tuple("PluginDataTransmission").field(m).finish(),
+            Message::Other(m) => f.debug_tuple("Other").field(m).finish(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -297,5 +345,37 @@ mod tests {
         let err = read_message(&mut cursor).await.unwrap_err();
 
         assert!(matches!(err, MessageError::Decode(_)));
+    }
+
+    #[test]
+    fn message_debug_redacts_crypt_setup_and_authenticate() {
+        let crypt = Message::CryptSetup(mumble_proto::tcp::CryptSetup {
+            key: Some(vec![0xAB; 16]),
+            client_nonce: Some(vec![0xCD; 16]),
+            server_nonce: Some(vec![0xEF; 16]),
+        });
+        let shown = format!("{crypt:?}");
+        for byte in ["171", "205", "239"] {
+            assert!(!shown.contains(byte), "{byte} leaked: {shown}");
+        }
+        assert!(shown.contains("CryptSetup"));
+
+        let auth = Message::Authenticate(mumble_proto::tcp::Authenticate {
+            username: Some("alice".into()),
+            password: Some("hunter2-secret".into()),
+            tokens: vec!["token-secret".into()],
+            opus: Some(true),
+            ..Default::default()
+        });
+        let shown = format!("{auth:?}");
+        assert!(shown.contains("alice"));
+        assert!(!shown.contains("hunter2-secret"));
+        assert!(!shown.contains("token-secret"));
+        assert!(shown.contains("<redacted>"));
+
+        let channel =
+            Message::ChannelState(mumble_proto::tcp::ChannelState { name: Some("Lobby".into()), ..Default::default() });
+        assert!(format!("{channel:?}").contains("Lobby"));
+        assert!(format!("{:?}", Message::Ping(Default::default())).starts_with("Ping("));
     }
 }
