@@ -71,9 +71,44 @@ a truncated varint) is a structural error that the repair does not touch, as lib
 `read_message_surfaces_decode_errors_for_known_types` confirms. It should be run once on a machine with
 `libxkbcommon-dev` (WP-R02 or T6's host).
 
+## Real-Murmur check (T6)
+Run with `crates/mumble-client/examples/l02_check.rs` (`2ca9bc7`) against `docker.io/mumblevoip/mumble-server:v1.5.939-0`
+at digest `sha256:2373aaf071dfcea95b0d45bc2ddf6c10318674a313a7e4816e826e9ba4bca942`, pulled by digest through the agent
+proxy (about 6.8 GB free on `/` before, no build). The container was bound to `127.0.0.1` only, with a throw-away
+`SuperUser` password and `MUMBLE_CONFIG_AUTOBAN_ATTEMPTS=0` (see the notes). The server's `Version` message reports
+release `1.5.939`, `version_v2` `281496513085440`, OS `Linux`. Result: **12 passed, 0 failed.**
+
+| Step | Result | Evidence |
+| --- | --- | --- |
+| `client_type`: UDP ping user count | pass | 1 with A as `Bot` and B as `Regular`; 2 after A reconnected as `Regular` |
+| Tunnel A to B, plaintext, no UDP | pass | 51 frames (50 plus terminator), sender is A's session, frame numbers 0..=50, terminator only on the last, 960 PCM samples (20 ms) per frame, payloads 108..=162 bytes |
+| Tunnel B to A | pass | same, sender is B's session |
+| Size cap, 510 kb/s stereo noise | pass | largest payload 968 bytes (cap 1024); 50 of 50 frames received |
+| Invalid UTF-8 text message (`68 ff fe`) | pass | B decodes `"h\u{FFFD}\u{FFFD}"`, `repaired_decodes` +1, connection intact |
+| Foreign wire type (`28 07`) and unknown group (`4b 08 07 4c`) | pass | B receives `"ok"`, `repaired_decodes` +0 |
+| Raw bytes B receives for those | pass | sent `18 00 2a 02 6f 6b 28 07 4b 08 07 4c`, received `08 21 18 00 2a 02 6f 6b`: **Murmur strips both foreign fields** (`DiscardUnknownFields`, plan section 2.3 confirmed on the pinned image) |
+| Invalid UTF-8 in a user comment | pass | B decodes the repaired comment, `repaired_decodes` +1 |
+| Invalid UTF-8 in a channel name | pass, different outcome than planned | the server refuses the rename (`PermissionDenied`, type `ChannelName`) and relays nothing, so the channel-name repair is not reachable through Murmur; it stays covered by the unit tests |
+| B connected throughout | pass | a `Ping` was answered after all steps |
+
+Also observed on the real server: Murmur forwards invalid UTF-8 text and comments **verbatim** (raw payload
+`08 21 18 00 2a 03 68 ff fe`), so the lenient decoding is exercised on the live path, not only the handshake.
+
+Deviations from the plan, all caused by Murmur behaviour:
+- **`SuperUser` cannot transmit voice.** A tunnelled `Audio` from `SuperUser` (as `Bot` or `Regular`) is neither relayed
+  nor looped back (target 31); the same frames from an unregistered user are looped back. Both voice clients are
+  therefore unregistered (A is the `Bot`). The `SuperUser` password is only used by a third connection that creates
+  and renames the temporary channel (unregistered users cannot create channels) and is optional.
+- **Autoban.** Murmur bans an address after 10 connections in 120 s by default; each run opens 6 connections, so
+  repeated runs need `MUMBLE_CONFIG_AUTOBAN_ATTEMPTS=0` (or a container restart).
+- The example reads raw frames for B after replacing its `Connection` with the TLS stream (`into_inner`), because
+  decoded messages cannot show which fields the server forwarded.
+
+Cleanup: the container was removed and the image was removed (`docker rmi`), as WP-B01 CR1 does not follow
+immediately.
+
 ## Follow-ups
-- **T6**: real-Murmur check (plan section 5.3) with `examples/l02_check.rs`: `client_type` effect on the ping
-  user count, tunnel voice both ways, the size cap, invalid UTF-8 and the `DiscardUnknownFields` behaviour.
+- **T6**: done, see the section above.
 - **WP-R02**: rumble's confirm-first UDP policy and its encrypted tunnel are wrong; move rumble to
   `encode_tunnel_audio_frame_into` and `decode_tunnel_packet` and bump its librumble pin.
 - **WP-B01 B13**: move the bot's pin to the last commit of this work package; clamp the Opus bitrate at
