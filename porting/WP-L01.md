@@ -75,8 +75,8 @@ Run once on the integrated branch with `CARGO_BUILD_JOBS=2`:
   `--no-default-features --features legacy-udp` and with `--no-default-features`; and
   `cargo clippy --workspace --all-targets -- -D warnings`.
 - `cargo test -p mumble-client` (194 tests after the review fixes; 192 at integration) and with `--no-default-features --features legacy-udp`
-  (181 tests).
-- `cargo test -p mumble-client --lib --target x86_64-unknown-linux-musl` (192 tests; AWS-LC builds with the
+  (183 tests after the review fixes; 181 at integration).
+- `cargo test -p mumble-client --lib --target x86_64-unknown-linux-musl` (194 tests after the review fixes; 192 at integration; AWS-LC builds with the
   cc builder).
 - `cargo tree -p mumble-client -i audiopus_sys` matches no package.
 - `RUSTDOCFLAGS='-D warnings' cargo doc -p mumble-client --no-deps` without warnings.
