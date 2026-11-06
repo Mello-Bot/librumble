@@ -176,7 +176,7 @@ impl From<LimitExceeded> for SendError {
 
 /// The server limits a connection tracks, shared between the halves of a split connection.
 ///
-/// The lock is held only for one field update or one check, never across an `.await`. The critical
+/// The lock is held only to copy or update the limits, never across a check or an `.await`. The critical
 /// sections do not panic, so a poisoned lock cannot hold a torn value and is recovered.
 #[derive(Debug, Clone)]
 struct SharedLimits(Arc<Mutex<ServerTextLimits>>);
@@ -201,8 +201,10 @@ impl SharedLimits {
         }
     }
 
+    /// Checks `message` against a copy of the limits, so the lock is never held while the check runs
+    /// (a long text count, or code of a caller's own [`OutgoingMessage`]).
     fn check<M: OutgoingMessage>(&self, message: &M) -> Result<(), LimitExceeded> {
-        message.check_limits(&self.lock())
+        message.check_limits(&self.snapshot())
     }
 }
 
@@ -1257,6 +1259,36 @@ mod tests {
         connection.send_ping(1, &PingStats::default()).await.unwrap();
         // The written prefix has been advanced over, so the capacity is the initial one minus the ping.
         assert!(connection.write.out.capacity() <= WRITE_BUFFER_INITIAL);
+    }
+
+    /// A message whose limit check reports whether the shared lock is free while the check runs.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LockProbe {
+        #[prost(uint32, optional, tag = "1")]
+        value: Option<u32>,
+    }
+
+    thread_local! {
+        static PROBE_LIMITS: std::cell::RefCell<Option<SharedLimits>> = const { std::cell::RefCell::new(None) };
+        static LOCK_FREE_DURING_CHECK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    impl OutgoingMessage for LockProbe {
+        fn check_limits(&self, _limits: &ServerTextLimits) -> Result<(), LimitExceeded> {
+            let free = PROBE_LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| l.0.try_lock().is_ok()));
+            LOCK_FREE_DURING_CHECK.with(|c| c.set(Some(free)));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_limit_check_runs_without_holding_the_shared_lock() {
+        let (mut connection, _server_io) = handshaken(1 << 12).await;
+        PROBE_LIMITS.with(|l| *l.borrow_mut() = Some(connection.limits.clone()));
+
+        connection.send_raw(MessageType::Ping, &LockProbe { value: Some(1) }).await.unwrap();
+
+        assert_eq!(LOCK_FREE_DURING_CHECK.with(|c| c.get()), Some(true), "the check must run outside the lock");
     }
 
     #[tokio::test]
