@@ -19,7 +19,8 @@
 //! Run with: `MUMBLE_TEST_HOST=... MUMBLE_L02_SUPERUSER_PASSWORD=... cargo run -p mumble-client --example l02_check`
 //!
 //! Both clients are unregistered: Murmur does not relay voice sent by `SuperUser`. The channel-name check needs
-//! a `SuperUser` connection and runs only if `MUMBLE_L02_SUPERUSER_PASSWORD` is set (a throw-away value).
+//! a `SuperUser` connection and runs only if `MUMBLE_L02_SUPERUSER_PASSWORD` is set (a throw-away value);
+//! otherwise it is reported as `SKIP`, which is neither a pass nor a failure.
 //!
 //! The process exits with a failure status if any check fails.
 
@@ -81,6 +82,7 @@ impl OutgoingMessage for RawPayload {}
 struct Report {
     failed: Vec<String>,
     passed: usize,
+    skipped: usize,
 }
 
 impl Report {
@@ -91,6 +93,14 @@ impl Report {
         } else {
             self.failed.push(name.to_string());
         }
+    }
+}
+
+impl Report {
+    /// A step that was not run; it is neither a pass nor a failure.
+    fn skip(&mut self, name: &str, reason: &str) {
+        println!("[SKIP] {name}: {reason}");
+        self.skipped += 1;
     }
 }
 
@@ -145,8 +155,14 @@ fn voice_session(outcome: &HandshakeOutcome, channels: u8, bitrate: Bitrate) -> 
 
 /// A legacy UDP ping; returns the user count the server reports.
 async fn udp_ping_user_count(target: &Target) -> Res<u32> {
-    let socket = UdpSocket::bind("127.0.0.1:0").await?;
-    socket.connect((target.host.as_str(), target.port)).await?;
+    let address = tokio::net::lookup_host((target.host.as_str(), target.port))
+        .await?
+        .next()
+        .ok_or("the server name resolves to no address")?;
+    // The unspecified address of the server's family, so a loopback, a LAN or an IPv6 server all work.
+    let local = if address.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = UdpSocket::bind(local).await?;
+    socket.connect(address).await?;
     let mut request = vec![0u8; 4];
     request.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
     socket.send(&request).await?;
@@ -396,7 +412,7 @@ async fn main() -> Res<()> {
     match outcome {
         Ok(c) => report.check(
             "invalid UTF-8 user comment through Murmur",
-            c.as_deref() == Some("h\u{FFFD}\u{FFFD}") || c.as_deref() == Some("h\u{FFFD}"),
+            c.as_deref() == Some("h\u{FFFD}\u{FFFD}") && repaired == 1,
             format!("B received comment {c:?}, repaired_decodes +{repaired}"),
         ),
         Err(e) => report.check("invalid UTF-8 user comment through Murmur", false, format!("{e}")),
@@ -405,7 +421,7 @@ async fn main() -> Res<()> {
     // A `SuperUser` connection (C) creates a temporary channel in the root channel and renames it with
     // invalid UTF-8; B watches. Creating channels is not allowed to unregistered users.
     match std::env::var("MUMBLE_L02_SUPERUSER_PASSWORD") {
-        Err(_) => report.check("invalid UTF-8 channel name through Murmur", false, "not run: no superuser password"),
+        Err(_) => report.skip("invalid UTF-8 channel name through Murmur", "MUMBLE_L02_SUPERUSER_PASSWORD is not set"),
         Ok(password) => {
             let (mut c, _) = connect(&target, "SuperUser", Some(password), ClientType::Regular).await?;
             drain(&mut c, Duration::from_millis(500)).await?;
@@ -488,7 +504,7 @@ async fn main() -> Res<()> {
         if stripped { "neither 28 07 nor 4b 08 07 4c is in the raw payload" } else { "a foreign field was forwarded" },
     );
 
-    println!("\n{} passed, {} failed", report.passed, report.failed.len());
+    println!("\n{} passed, {} failed, {} skipped", report.passed, report.failed.len(), report.skipped);
     if report.failed.is_empty() {
         Ok(())
     } else {
