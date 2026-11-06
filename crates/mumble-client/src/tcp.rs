@@ -103,10 +103,9 @@ impl std::fmt::Display for FramingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FramingError::Io(e) => write!(f, "I/O error: {e}"),
-            FramingError::PayloadTooLarge(size) => write!(
-                f,
-                "frame payload of {size} bytes exceeds the {MAX_PAYLOAD_LEN}-byte wire-compatibility cap"
-            ),
+            FramingError::PayloadTooLarge(size) => {
+                write!(f, "frame payload of {size} bytes exceeds the {MAX_PAYLOAD_LEN}-byte wire-compatibility cap")
+            }
         }
     }
 }

@@ -19,8 +19,8 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
 
 #[derive(Debug)]
 struct AcceptAnyServerCert {
@@ -94,7 +94,7 @@ pub fn peer_certificates<IO>(stream: &TlsStream<IO>) -> Option<&[CertificateDer<
 #[cfg(test)]
 mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    use rustls::{ServerConfig, server::WebPkiClientVerifier};
+    use rustls::{server::WebPkiClientVerifier, ServerConfig};
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
@@ -150,10 +150,11 @@ mod tests {
             let auth = tcp::read_frame(&mut server_tls).await.unwrap();
             assert_eq!(auth.type_id, tcp::MessageType::Authenticate as u16);
 
-            crate::message::write_message(&mut server_tls, tcp::MessageType::ServerSync, &mumble_proto::tcp::ServerSync {
-                session: Some(42),
-                ..Default::default()
-            })
+            crate::message::write_message(
+                &mut server_tls,
+                tcp::MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(42), ..Default::default() },
+            )
             .await
             .unwrap();
         });

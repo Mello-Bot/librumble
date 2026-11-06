@@ -221,39 +221,48 @@ mod tests {
     async fn handshake_completes_on_server_sync_and_collects_updates_along_the_way() {
         let (mut client, mut server) = tokio::io::duplex(4096);
 
-        message::write_message(&mut server, MessageType::Version, &mumble_proto::tcp::Version {
-            version_v2: Some(pack_version_v2(1, 5, 735)),
-            release: Some("1.5.735".into()),
-            ..Default::default()
-        })
+        message::write_message(
+            &mut server,
+            MessageType::Version,
+            &mumble_proto::tcp::Version {
+                version_v2: Some(pack_version_v2(1, 5, 735)),
+                release: Some("1.5.735".into()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-        message::write_message(&mut server, MessageType::CryptSetup, &mumble_proto::tcp::CryptSetup {
-            key: Some(vec![1, 2, 3]),
-            ..Default::default()
-        })
+        message::write_message(
+            &mut server,
+            MessageType::CryptSetup,
+            &mumble_proto::tcp::CryptSetup { key: Some(vec![1, 2, 3]), ..Default::default() },
+        )
         .await
         .unwrap();
-        message::write_message(&mut server, MessageType::ChannelState, &mumble_proto::tcp::ChannelState {
-            channel_id: Some(0),
-            name: Some("Root".into()),
-            ..Default::default()
-        })
+        message::write_message(
+            &mut server,
+            MessageType::ChannelState,
+            &mumble_proto::tcp::ChannelState { channel_id: Some(0), name: Some("Root".into()), ..Default::default() },
+        )
         .await
         .unwrap();
-        message::write_message(&mut server, MessageType::UserState, &mumble_proto::tcp::UserState {
-            session: Some(7),
-            name: Some("alice".into()),
-            ..Default::default()
-        })
+        message::write_message(
+            &mut server,
+            MessageType::UserState,
+            &mumble_proto::tcp::UserState { session: Some(7), name: Some("alice".into()), ..Default::default() },
+        )
         .await
         .unwrap();
-        message::write_message(&mut server, MessageType::ServerSync, &mumble_proto::tcp::ServerSync {
-            session: Some(7),
-            max_bandwidth: Some(72000),
-            welcome_text: Some("hi".into()),
-            permissions: Some(0xF),
-        })
+        message::write_message(
+            &mut server,
+            MessageType::ServerSync,
+            &mumble_proto::tcp::ServerSync {
+                session: Some(7),
+                max_bandwidth: Some(72000),
+                welcome_text: Some("hi".into()),
+                permissions: Some(0xF),
+            },
+        )
         .await
         .unwrap();
 
@@ -285,10 +294,11 @@ mod tests {
     async fn handshake_fails_on_reject() {
         let (mut client, mut server) = tokio::io::duplex(4096);
 
-        message::write_message(&mut server, MessageType::Reject, &mumble_proto::tcp::Reject {
-            reason: Some("server full".into()),
-            ..Default::default()
-        })
+        message::write_message(
+            &mut server,
+            MessageType::Reject,
+            &mumble_proto::tcp::Reject { reason: Some("server full".into()), ..Default::default() },
+        )
         .await
         .unwrap();
 

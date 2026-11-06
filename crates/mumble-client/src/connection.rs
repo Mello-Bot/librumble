@@ -145,17 +145,19 @@ mod tests {
             let auth = tcp::read_frame(&mut server_io).await.unwrap();
             assert_eq!(auth.type_id, MessageType::Authenticate as u16);
 
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync {
-                session: Some(42),
-                ..Default::default()
-            })
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(42), ..Default::default() },
+            )
             .await
             .unwrap();
 
             server_io
         });
 
-        let (mut connection, outcome) = Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap();
+        let (mut connection, outcome) =
+            Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap();
         assert_eq!(outcome.session, 42);
 
         let mut server_io = server.await.unwrap();
@@ -164,11 +166,11 @@ mod tests {
         let ping = tcp::read_frame(&mut server_io).await.unwrap();
         assert_eq!(ping.type_id, MessageType::Ping as u16);
 
-        message::write_message(&mut server_io, MessageType::ChannelState, &mumble_proto::tcp::ChannelState {
-            channel_id: Some(3),
-            name: Some("Lobby".into()),
-            ..Default::default()
-        })
+        message::write_message(
+            &mut server_io,
+            MessageType::ChannelState,
+            &mumble_proto::tcp::ChannelState { channel_id: Some(3), name: Some("Lobby".into()), ..Default::default() },
+        )
         .await
         .unwrap();
 
@@ -192,10 +194,11 @@ mod tests {
         let (client_io, mut server_io) = tokio::io::duplex(4096);
 
         tokio::spawn(async move {
-            message::write_message(&mut server_io, MessageType::Reject, &mumble_proto::tcp::Reject {
-                reason: Some("server full".into()),
-                ..Default::default()
-            })
+            message::write_message(
+                &mut server_io,
+                MessageType::Reject,
+                &mumble_proto::tcp::Reject { reason: Some("server full".into()), ..Default::default() },
+            )
             .await
             .unwrap();
         });
@@ -220,11 +223,8 @@ mod tests {
         let (mut connection, _) = Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap();
         let mut server_io = server.await.unwrap();
 
-        let text = mumble_proto::tcp::TextMessage {
-            channel_id: vec![0],
-            message: "hello".into(),
-            ..Default::default()
-        };
+        let text =
+            mumble_proto::tcp::TextMessage { channel_id: vec![0], message: "hello".into(), ..Default::default() };
         connection.send_text_message(&text).await.unwrap();
 
         match message::read_message(&mut server_io).await.unwrap() {
@@ -254,6 +254,10 @@ mod tests {
 
         let frame = tcp::read_frame(&mut server_io).await.unwrap();
         assert_eq!(frame.type_id, MessageType::UdpTunnel as u16);
-        assert_eq!(&frame.payload[..], &voice_bytes[..], "the tunnel payload must be the raw bytes, not protobuf-wrapped");
+        assert_eq!(
+            &frame.payload[..],
+            &voice_bytes[..],
+            "the tunnel payload must be the raw bytes, not protobuf-wrapped"
+        );
     }
 }

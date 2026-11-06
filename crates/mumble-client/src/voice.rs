@@ -38,8 +38,8 @@
 //! `mumble/src/murmur/Messages.cpp:2116-2133` (`Server::msgCryptSetup`, server-received — read to
 //! understand the symmetric request/reply shapes a client itself must be able to *send*).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 
 use bytes::Bytes;
 use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
@@ -75,8 +75,11 @@ pub enum WireFormat {
 /// confirms it does unprompted right after the TLS handshake, but nothing stops a nonconformant
 /// server from omitting it) defaults to `Protobuf`, this port's only actively-targeted format.
 pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> WireFormat {
-    let threshold =
-        handshake::pack_version_v2(handshake::PROTOCOL_VERSION.0, handshake::PROTOCOL_VERSION.1, handshake::PROTOCOL_VERSION.2);
+    let threshold = handshake::pack_version_v2(
+        handshake::PROTOCOL_VERSION.0,
+        handshake::PROTOCOL_VERSION.1,
+        handshake::PROTOCOL_VERSION.2,
+    );
     match server_version.and_then(|v| v.version_v2) {
         Some(v2) if v2 < threshold => WireFormat::Legacy,
         _ => WireFormat::Protobuf,
@@ -131,7 +134,9 @@ fn fixed_bytes<const N: usize>(field: &'static str, bytes: &[u8]) -> Result<[u8;
 /// ... else` structure (`Messages.cpp:1082-1098`) rather than pattern-matching on `(key, client_nonce,
 /// server_nonce)` tuples directly, since the real condition's second branch does *not* require
 /// `client_nonce` to be absent — only that the first branch didn't already match.
-pub fn classify_crypt_setup(msg: &mumble_proto::tcp::CryptSetup) -> Result<CryptSetupUpdate, CryptSetupFieldLengthError> {
+pub fn classify_crypt_setup(
+    msg: &mumble_proto::tcp::CryptSetup,
+) -> Result<CryptSetupUpdate, CryptSetupFieldLengthError> {
     if let (Some(key), Some(client_nonce), Some(server_nonce)) = (&msg.key, &msg.client_nonce, &msg.server_nonce) {
         return Ok(CryptSetupUpdate::InitialKeyExchange {
             key: fixed_bytes("key", key)?,
@@ -140,7 +145,9 @@ pub fn classify_crypt_setup(msg: &mumble_proto::tcp::CryptSetup) -> Result<Crypt
         });
     }
     if let Some(server_nonce) = &msg.server_nonce {
-        return Ok(CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: fixed_bytes("server_nonce", server_nonce)? });
+        return Ok(CryptSetupUpdate::ServerInitiatedDecryptIvResync {
+            server_nonce: fixed_bytes("server_nonce", server_nonce)?,
+        });
     }
     Ok(CryptSetupUpdate::UnexpectedShape)
 }
@@ -196,9 +203,15 @@ impl std::fmt::Display for VoiceSessionError {
             VoiceSessionError::Encrypt(e) => write!(f, "{e}"),
             VoiceSessionError::Opus(e) => write!(f, "{e}"),
             VoiceSessionError::CryptSetup(e) => write!(f, "{e}"),
-            VoiceSessionError::NotAnInitialKeyExchange => write!(f, "CryptSetup was not the initial key-exchange shape"),
-            VoiceSessionError::UnrecognizedPacket => write!(f, "packet did not match any known wire shape after decryption"),
-            VoiceSessionError::LegacySendingNotSupported => write!(f, "encoding legacy-format voice packets is not supported"),
+            VoiceSessionError::NotAnInitialKeyExchange => {
+                write!(f, "CryptSetup was not the initial key-exchange shape")
+            }
+            VoiceSessionError::UnrecognizedPacket => {
+                write!(f, "packet did not match any known wire shape after decryption")
+            }
+            VoiceSessionError::LegacySendingNotSupported => {
+                write!(f, "encoding legacy-format voice packets is not supported")
+            }
         }
     }
 }
@@ -263,7 +276,11 @@ pub enum VoiceEvent {
     /// decision from STEP_5). The header still parses fully, so the sender is identifiable even
     /// though no PCM can be produced for it.
     #[cfg(feature = "legacy-udp")]
-    UnsupportedLegacyCodec { sender_session: u32, frame_number: u64, codec: udp::legacy::LegacyVoiceCodec },
+    UnsupportedLegacyCodec {
+        sender_session: u32,
+        frame_number: u64,
+        codec: udp::legacy::LegacyVoiceCodec,
+    },
 }
 
 /// A client-side voice pipeline: one OCB2 crypto session (`voice_crypto::VoiceCryptState`), this
@@ -376,7 +393,13 @@ impl VoiceSession {
     /// `target`: 0 = normal talking, `2^5 - 1` = server loopback, anything else a previously-registered
     /// `VoiceTarget` (§4.3). `sender_session` is deliberately not a parameter — proto3's default `0` is
     /// exactly right for outgoing frames (the server fills in the real value when relaying).
-    pub fn encode_audio_frame(&mut self, pcm: &[i16], target: u32, frame_number: u64, is_terminator: bool) -> Result<Bytes, VoiceSessionError> {
+    pub fn encode_audio_frame(
+        &mut self,
+        pcm: &[i16],
+        target: u32,
+        frame_number: u64,
+        is_terminator: bool,
+    ) -> Result<Bytes, VoiceSessionError> {
         if self.format != WireFormat::Protobuf {
             return Err(VoiceSessionError::LegacySendingNotSupported);
         }
@@ -398,7 +421,8 @@ impl VoiceSession {
     /// Encodes+encrypts one outgoing UDP-protobuf `Ping` (§6.1 point 6 — sent alongside, not instead
     /// of, the TCP `Ping` `Connection::send_ping` already covers).
     pub fn encode_ping(&mut self, timestamp: u64) -> Result<Bytes, VoiceSessionError> {
-        let plaintext = udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() }));
+        let plaintext =
+            udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() }));
         Ok(self.crypt.encrypt(&plaintext)?.into())
     }
 
@@ -451,7 +475,9 @@ impl VoiceSession {
     fn decode_legacy_format(&mut self, plaintext: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
         if let Some(legacy_ping) = udp::legacy::parse_legacy_ping(plaintext) {
             let timestamp = match legacy_ping {
-                udp::legacy::LegacyPing::Short { timestamp, .. } | udp::legacy::LegacyPing::Full { timestamp, .. } => timestamp,
+                udp::legacy::LegacyPing::Short { timestamp, .. } | udp::legacy::LegacyPing::Full { timestamp, .. } => {
+                    timestamp
+                }
             };
             return Ok(VoiceEvent::Ping { timestamp });
         }
@@ -473,7 +499,11 @@ impl VoiceSession {
                     is_terminator: is_last_frame,
                 })
             }
-            other => Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, frame_number: header.frame_number, codec: other }),
+            other => Ok(VoiceEvent::UnsupportedLegacyCodec {
+                sender_session,
+                frame_number: header.frame_number,
+                codec: other,
+            }),
         }
     }
 
@@ -531,8 +561,11 @@ mod tests {
     /// encrypt nonce is the server's decrypt nonce, and vice versa).
     fn session_pair(server_version: Option<&mumble_proto::tcp::Version>) -> (VoiceSession, VoiceSession) {
         let (key, client_nonce, server_nonce) = key_and_nonces();
-        let client_crypt_setup =
-            mumble_proto::tcp::CryptSetup { key: Some(key.to_vec()), client_nonce: Some(client_nonce.to_vec()), server_nonce: Some(server_nonce.to_vec()) };
+        let client_crypt_setup = mumble_proto::tcp::CryptSetup {
+            key: Some(key.to_vec()),
+            client_nonce: Some(client_nonce.to_vec()),
+            server_nonce: Some(server_nonce.to_vec()),
+        };
         let server_crypt_setup = mumble_proto::tcp::CryptSetup {
             key: Some(key.to_vec()),
             client_nonce: Some(server_nonce.to_vec()),
@@ -571,7 +604,10 @@ mod tests {
             CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce }
         );
 
-        assert_eq!(classify_crypt_setup(&mumble_proto::tcp::CryptSetup::default()).unwrap(), CryptSetupUpdate::UnexpectedShape);
+        assert_eq!(
+            classify_crypt_setup(&mumble_proto::tcp::CryptSetup::default()).unwrap(),
+            CryptSetupUpdate::UnexpectedShape
+        );
     }
 
     #[test]
@@ -607,7 +643,8 @@ mod tests {
         assert_eq!(client.crypt_state().resync(), 0);
 
         let new_server_nonce = server.crypt_state().encrypt_iv();
-        let resync_msg = mumble_proto::tcp::CryptSetup { server_nonce: Some(new_server_nonce.to_vec()), ..Default::default() };
+        let resync_msg =
+            mumble_proto::tcp::CryptSetup { server_nonce: Some(new_server_nonce.to_vec()), ..Default::default() };
 
         let update = client.apply_crypt_setup_update(&resync_msg).unwrap();
         assert_eq!(update, CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: new_server_nonce });

@@ -20,7 +20,12 @@ pub(crate) mod test_support {
     use crate::handshake::{ClientInfo, Credentials};
 
     pub(crate) fn client_info() -> ClientInfo {
-        ClientInfo { release: "librumble-test".into(), os: "Linux".into(), os_version: "6.0".into(), ..Default::default() }
+        ClientInfo {
+            release: "librumble-test".into(),
+            os: "Linux".into(),
+            os_version: "6.0".into(),
+            ..Default::default()
+        }
     }
 
     pub(crate) fn credentials() -> Credentials {

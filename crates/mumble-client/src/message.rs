@@ -105,18 +105,14 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
     Ok(match message_type {
         Ok(MessageType::Version) => Message::Version(mumble_proto::tcp::Version::decode(frame.payload)?),
         Ok(MessageType::UdpTunnel) => Message::UdpTunnel(frame.payload),
-        Ok(MessageType::Authenticate) => {
-            Message::Authenticate(mumble_proto::tcp::Authenticate::decode(frame.payload)?)
-        }
+        Ok(MessageType::Authenticate) => Message::Authenticate(mumble_proto::tcp::Authenticate::decode(frame.payload)?),
         Ok(MessageType::Ping) => Message::Ping(mumble_proto::tcp::Ping::decode(frame.payload)?),
         Ok(MessageType::Reject) => Message::Reject(mumble_proto::tcp::Reject::decode(frame.payload)?),
         Ok(MessageType::ServerSync) => Message::ServerSync(mumble_proto::tcp::ServerSync::decode(frame.payload)?),
         Ok(MessageType::ChannelRemove) => {
             Message::ChannelRemove(mumble_proto::tcp::ChannelRemove::decode(frame.payload)?)
         }
-        Ok(MessageType::ChannelState) => {
-            Message::ChannelState(mumble_proto::tcp::ChannelState::decode(frame.payload)?)
-        }
+        Ok(MessageType::ChannelState) => Message::ChannelState(mumble_proto::tcp::ChannelState::decode(frame.payload)?),
         Ok(MessageType::UserRemove) => Message::UserRemove(mumble_proto::tcp::UserRemove::decode(frame.payload)?),
         Ok(MessageType::UserState) => Message::UserState(mumble_proto::tcp::UserState::decode(frame.payload)?),
         Ok(MessageType::BanList) => Message::BanList(mumble_proto::tcp::BanList::decode(frame.payload)?),
@@ -138,14 +134,10 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
         Ok(MessageType::PermissionQuery) => {
             Message::PermissionQuery(mumble_proto::tcp::PermissionQuery::decode(frame.payload)?)
         }
-        Ok(MessageType::CodecVersion) => {
-            Message::CodecVersion(mumble_proto::tcp::CodecVersion::decode(frame.payload)?)
-        }
+        Ok(MessageType::CodecVersion) => Message::CodecVersion(mumble_proto::tcp::CodecVersion::decode(frame.payload)?),
         Ok(MessageType::UserStats) => Message::UserStats(mumble_proto::tcp::UserStats::decode(frame.payload)?),
         Ok(MessageType::RequestBlob) => Message::RequestBlob(mumble_proto::tcp::RequestBlob::decode(frame.payload)?),
-        Ok(MessageType::ServerConfig) => {
-            Message::ServerConfig(mumble_proto::tcp::ServerConfig::decode(frame.payload)?)
-        }
+        Ok(MessageType::ServerConfig) => Message::ServerConfig(mumble_proto::tcp::ServerConfig::decode(frame.payload)?),
         Ok(MessageType::SuggestConfig) => {
             Message::SuggestConfig(mumble_proto::tcp::SuggestConfig::decode(frame.payload)?)
         }
@@ -174,11 +166,7 @@ mod tests {
     #[tokio::test]
     async fn write_then_read_round_trips_a_typed_message() {
         let mut buf: Vec<u8> = Vec::new();
-        let sent = mumble_proto::tcp::Ping {
-            timestamp: Some(123),
-            good: Some(4),
-            ..Default::default()
-        };
+        let sent = mumble_proto::tcp::Ping { timestamp: Some(123), good: Some(4), ..Default::default() };
         write_message(&mut buf, MessageType::Ping, &sent).await.unwrap();
 
         let mut cursor: &[u8] = &buf;

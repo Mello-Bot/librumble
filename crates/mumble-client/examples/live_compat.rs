@@ -34,7 +34,8 @@ use tokio::net::TcpStream;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let host = std::env::var("MUMBLE_TEST_HOST").map_err(|_| "MUMBLE_TEST_HOST must be set to the test server's hostname")?;
+    let host =
+        std::env::var("MUMBLE_TEST_HOST").map_err(|_| "MUMBLE_TEST_HOST must be set to the test server's hostname")?;
     let port: u16 = std::env::var("MUMBLE_TEST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(64738);
     let username = std::env::var("MUMBLE_TEST_USERNAME").unwrap_or_else(|_| "librumble-test".to_string());
     let password = std::env::var("MUMBLE_TEST_PASSWORD")
@@ -50,7 +51,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     match tls::peer_certificates(&stream) {
         Some(chain) if !chain.is_empty() => {
-            println!("server presented {} certificate(s); leaf is {} bytes (DER)", chain.len(), chain[0].as_ref().len());
+            println!(
+                "server presented {} certificate(s); leaf is {} bytes (DER)",
+                chain.len(),
+                chain[0].as_ref().len()
+            );
         }
         _ => println!("server presented no certificate"),
     }
@@ -68,11 +73,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let credentials = handshake::Credentials { username, password: Some(password), tokens: vec![] };
 
     println!("sending Version + Authenticate via connection::Connection, waiting for ServerSync ...");
-    let (mut connection, outcome) = tokio::time::timeout(
-        Duration::from_secs(15),
-        Connection::from_stream(stream, &client_info, &credentials),
-    )
-    .await??;
+    let (mut connection, outcome) =
+        tokio::time::timeout(Duration::from_secs(15), Connection::from_stream(stream, &client_info, &credentials))
+            .await??;
 
     println!("handshake complete:");
     println!("  session:        {}", outcome.session);
