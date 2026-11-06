@@ -24,6 +24,29 @@ pub const fn pack_version_v2(major: u16, minor: u16, patch: u16) -> u64 {
     ((major as u64) << 48) | ((minor as u64) << 32) | ((patch as u64) << 16)
 }
 
+/// The legacy 32-bit `version_v1` blob for a packed `version_v2`: `major << 16 | minor << 8 | patch`,
+/// with minor and patch clamped to 255 as upstream does (`mumble/src/Version.h:100-111`). A major above
+/// `u16::MAX` cannot occur in a `version_v2` blob.
+pub const fn to_legacy_version(version_v2: u64) -> u32 {
+    let major = ((version_v2 >> 48) & 0xFFFF) as u32;
+    let minor = ((version_v2 >> 32) & 0xFFFF) as u32;
+    let patch = ((version_v2 >> 16) & 0xFFFF) as u32;
+    let minor = if minor > 0xFF { 0xFF } else { minor };
+    let patch = if patch > 0xFF { 0xFF } else { patch };
+    (major << 16) | (minor << 8) | patch
+}
+
+/// The packed `version_v2` for a legacy `version_v1` blob (`mumble/src/Version.h`, `fromLegacyVersion`).
+pub(crate) const fn from_legacy_version(version_v1: u32) -> u64 {
+    pack_version_v2((version_v1 >> 16) as u16, ((version_v1 >> 8) & 0xFF) as u16, (version_v1 & 0xFF) as u16)
+}
+
+/// The version a peer reported in its `Version` message as a packed `version_v2`: `version_v2` when
+/// present, else `version_v1` converted, else `None` (`mumble/src/ProtoUtils.cpp:10-18`).
+pub fn negotiated_version(version: &mumble_proto::tcp::Version) -> Option<u64> {
+    version.version_v2.or_else(|| version.version_v1.map(from_legacy_version))
+}
+
 /// The Mumble **wire protocol** version this port implements compatibility with — **not** this
 /// crate's own package version (`CARGO_PKG_VERSION`), which is an unrelated number a server never
 /// sees or cares about. A connecting client's reported `version_v2` is the one thing a real Mumble
@@ -48,8 +71,8 @@ pub struct ClientInfo {
     pub hide_os: bool,
     /// The packed `major.minor.patch.extra` version blob (`version_v2`) — see [`PROTOCOL_VERSION`]'s
     /// docs for why this must be a protocol-compatibility version, not this crate's own release
-    /// number. `version_v1` (the legacy 32-bit blob) is deliberately left unset — §4.3 documents
-    /// readers must already prefer `version_v2` when present.
+    /// number. The legacy `version_v1` blob sent alongside is derived from it ([`to_legacy_version`]), so
+    /// servers that read only `version_v1` see the same version.
     pub version_v2: u64,
 }
 
@@ -91,6 +114,7 @@ impl std::fmt::Debug for Credentials {
 
 fn build_version_message(info: &ClientInfo) -> mumble_proto::tcp::Version {
     let mut version = mumble_proto::tcp::Version {
+        version_v1: Some(to_legacy_version(info.version_v2)),
         version_v2: Some(info.version_v2),
         release: Some(info.release.clone()),
         ..Default::default()
@@ -321,6 +345,42 @@ mod tests {
         // `libmumble/include/mumble/Types.hpp:79-103` (identical 16/16/16/16 big-endian layout).
         assert_eq!(pack_version_v2(1, 5, 0), 0x0001_0005_0000_0000);
         assert_eq!(pack_version_v2(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn to_legacy_version_matches_upstream() {
+        // Version.h:100-111: major << 16 | minor << 8 | patch, minor and patch clamped to 255.
+        assert_eq!(to_legacy_version(pack_version_v2(1, 5, 0)), 0x0001_0500);
+        assert_eq!(to_legacy_version(pack_version_v2(1, 5, 735)), 0x0001_05FF);
+        assert_eq!(to_legacy_version(pack_version_v2(1, 300, 2)), 0x0001_FF02);
+        assert_eq!(to_legacy_version(0), 0);
+    }
+
+    #[test]
+    fn version_message_carries_both_v1_and_v2() {
+        let message = build_version_message(&ClientInfo::default());
+        assert_eq!(message.version_v2, Some(pack_version_v2(1, 5, 0)));
+        assert_eq!(message.version_v1, Some(0x0001_0500));
+    }
+
+    #[test]
+    fn negotiated_version_prefers_v2_then_v1() {
+        let both = mumble_proto::tcp::Version {
+            version_v1: Some(0x0001_0400),
+            version_v2: Some(pack_version_v2(1, 5, 2)),
+            ..Default::default()
+        };
+        assert_eq!(negotiated_version(&both), Some(pack_version_v2(1, 5, 2)));
+
+        let v1_only = mumble_proto::tcp::Version { version_v1: Some(0x0001_0400), ..Default::default() };
+        assert_eq!(negotiated_version(&v1_only), Some(pack_version_v2(1, 4, 0)));
+
+        assert_eq!(negotiated_version(&mumble_proto::tcp::Version::default()), None);
+    }
+
+    #[test]
+    fn legacy_version_round_trips_below_the_clamp() {
+        assert_eq!(from_legacy_version(to_legacy_version(pack_version_v2(1, 4, 187))), pack_version_v2(1, 4, 187));
     }
 
     #[test]

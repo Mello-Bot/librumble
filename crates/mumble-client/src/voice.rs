@@ -69,7 +69,8 @@ pub enum WireFormat {
     Legacy,
 }
 
-/// Decides `WireFormat` from the server's negotiated version the same way upstream's real client does
+/// Decides `WireFormat` from the server's negotiated version ([`handshake::negotiated_version`]: `version_v2`,
+/// else the legacy `version_v1`) the same way upstream's real client does
 /// (`MumbleProtocol.h`'s `PROTOBUF_INTRODUCTION_VERSION = Version::fromComponents(1, 5, 0)`) — a
 /// missing `server_version` (the server never sent one — not expected in practice, §6.1 point 1
 /// confirms it does unprompted right after the TLS handshake, but nothing stops a nonconformant
@@ -80,7 +81,7 @@ pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> W
         handshake::PROTOCOL_VERSION.1,
         handshake::PROTOCOL_VERSION.2,
     );
-    match server_version.and_then(|v| v.version_v2) {
+    match server_version.and_then(handshake::negotiated_version) {
         Some(v2) if v2 < threshold => WireFormat::Legacy,
         _ => WireFormat::Protobuf,
     }
@@ -759,6 +760,22 @@ mod tests {
     fn wire_format_matches_the_protobuf_introduction_version_threshold() {
         assert_eq!(wire_format_for(Some(&modern_server_version())), WireFormat::Protobuf);
         assert_eq!(wire_format_for(Some(&ancient_server_version())), WireFormat::Legacy);
+    }
+
+    #[test]
+    fn a_v1_only_server_is_classified_legacy() {
+        let v1_only = |v1| mumble_proto::tcp::Version { version_v1: Some(v1), ..Default::default() };
+        assert_eq!(wire_format_for(Some(&v1_only(0x0001_0400))), WireFormat::Legacy);
+        assert_eq!(wire_format_for(Some(&v1_only(0x0001_0500))), WireFormat::Protobuf);
+        // `version_v2` wins when both are present.
+        let both = mumble_proto::tcp::Version {
+            version_v1: Some(0x0001_0400),
+            version_v2: modern_server_version().version_v2,
+            ..Default::default()
+        };
+        assert_eq!(wire_format_for(Some(&both)), WireFormat::Protobuf);
+        // A `Version` without either field stays on the default.
+        assert_eq!(wire_format_for(Some(&mumble_proto::tcp::Version::default())), WireFormat::Protobuf);
     }
 
     #[test]
