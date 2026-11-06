@@ -626,6 +626,10 @@ impl VoiceSession {
     /// or less, and a protobuf `Audio` without `opus_data`, are errors
     /// (`MumbleProtocol.cpp:608-611, 909-911`).
     ///
+    /// A tunnelled `Ping` is returned as [`RawVoiceEvent::Ping`], although the official client ignores
+    /// pings that arrive through the tunnel (`ServerHandler.cpp:680-683`); a consumer that wants to match
+    /// it can drop them.
+    ///
     /// # Errors
     ///
     /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, does not parse, or is an
@@ -646,7 +650,8 @@ impl VoiceSession {
     }
 
     /// Like [`Self::decode_tunnel_packet_raw`] with the per-sender Opus decode of
-    /// [`Self::decode_packet`], for a client that plays the audio.
+    /// [`Self::decode_packet`], for a client that plays the audio. A tunnelled ping is reported as
+    /// [`VoiceEvent::Ping`], as the raw variant does.
     pub fn decode_tunnel_packet(&mut self, payload: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
         let raw = self.decode_tunnel_packet_raw(payload)?;
         self.decode_raw_event(raw)
