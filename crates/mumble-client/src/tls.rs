@@ -443,8 +443,9 @@ mod tests {
             }
         });
         let client_writer = tokio::spawn(async move {
-            let long = mumble_proto::tcp::TextMessage { message: "t".repeat(LEN), ..Default::default() };
-            writer.send_text_message(&long).await.unwrap();
+            // A message without a text limit, so the size is not subject to the server's text limits.
+            let long = mumble_proto::tcp::PluginDataTransmission { data: Some(vec![7; LEN]), ..Default::default() };
+            writer.send_raw(tcp::MessageType::PluginDataTransmission, &long).await.unwrap();
             writer.send_ping(9, &PingStats::default()).await.unwrap();
             writer
         });
@@ -468,8 +469,8 @@ mod tests {
         }
         let (text, ping) = tokio::time::timeout(timeout, server_reader).await.unwrap().unwrap();
         match text {
-            crate::message::Message::TextMessage(text) => assert_eq!(text.message.len(), LEN),
-            other => panic!("expected TextMessage, got {other:?}"),
+            crate::message::Message::PluginDataTransmission(data) => assert_eq!(data.data.map(|d| d.len()), Some(LEN)),
+            other => panic!("expected PluginDataTransmission, got {other:?}"),
         }
         assert!(matches!(ping, crate::message::Message::Ping(p) if p.timestamp == Some(9)));
         let _writer = client_writer.await.unwrap();
@@ -484,9 +485,9 @@ mod tests {
 
         // A transport of 1 KiB and a 300 KB message: the send cannot finish while the server is not reading.
         let (mut connection, mut server_tls) = tls_connection(1024).await;
-        let long = mumble_proto::tcp::TextMessage { message: "z".repeat(300_000), ..Default::default() };
+        let long = mumble_proto::tcp::PluginDataTransmission { data: Some(vec![9; 300_000]), ..Default::default() };
         {
-            let mut send = std::pin::pin!(connection.send_text_message(&long));
+            let mut send = std::pin::pin!(connection.send_raw(tcp::MessageType::PluginDataTransmission, &long));
             let mut cx = Context::from_waker(Waker::noop());
             for _ in 0..8 {
                 assert!(send.as_mut().poll(&mut cx).is_pending(), "the send must be stuck behind the server");
@@ -508,8 +509,10 @@ mod tests {
         shutdown.unwrap();
 
         match message {
-            crate::message::Message::TextMessage(received) => assert_eq!(received.message.len(), 300_000),
-            other => panic!("expected TextMessage, got {other:?}"),
+            crate::message::Message::PluginDataTransmission(received) => {
+                assert_eq!(received.data.map(|d| d.len()), Some(300_000));
+            }
+            other => panic!("expected PluginDataTransmission, got {other:?}"),
         }
         // A `close_notify` is a clean end of stream, not `UnexpectedEof`.
         assert_eq!(after.unwrap(), 0);
