@@ -258,12 +258,18 @@ impl<S: AsyncRead + Unpin> MessageSource for ExactSource<'_, S> {
 struct BufferedSource<'a, S> {
     stream: &'a mut S,
     reader: &'a mut FrameReader,
+    /// Incremented for every message that had to be repaired to decode.
+    repaired_decodes: &'a mut u64,
 }
 
 impl<S: AsyncRead + Unpin> MessageSource for BufferedSource<'_, S> {
     async fn next_message(&mut self) -> Result<Message, MessageError> {
         match self.reader.read_frame(self.stream).await? {
-            Some(frame) => message::decode_frame(frame),
+            Some(frame) => {
+                let (message, repaired) = message::decode_frame_reporting(frame)?;
+                *self.repaired_decodes += u64::from(repaired);
+                Ok(message)
+            }
             // The transport ended before `ServerSync`: the same error the exact-read path reports.
             None => Err(FramingError::Io(std::io::ErrorKind::UnexpectedEof.into()).into()),
         }
@@ -351,7 +357,8 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// The handshake of a `Connection`: like [`perform_handshake`], but reading through `reader`, so the
 /// frame limit applies and bytes read past `ServerSync` stay buffered in `reader`. A `ServerConfig` that
-/// arrives before `ServerSync` is applied to `limits`. `client_type` is announced in `Authenticate`.
+/// arrives before `ServerSync` is applied to `limits`. `client_type` is announced in `Authenticate`. Every
+/// message that had to be repaired to decode (see `message::decode_frame`) adds one to `repaired_decodes`.
 pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     reader: &mut FrameReader,
@@ -359,9 +366,10 @@ pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin
     client_info: &ClientInfo,
     credentials: &Credentials,
     client_type: ClientType,
+    repaired_decodes: &mut u64,
 ) -> Result<HandshakeOutcome, HandshakeError> {
     send_handshake_messages(stream, client_info, credentials, client_type).await?;
-    collect_outcome(&mut BufferedSource { stream, reader }, limits).await
+    collect_outcome(&mut BufferedSource { stream, reader, repaired_decodes }, limits).await
 }
 
 #[cfg(test)]
@@ -619,5 +627,32 @@ mod tests {
             }
             other => panic!("expected Authenticate, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn handshake_with_invalid_channel_name_succeeds() {
+        // A server that is not Murmur (Murmur re-encodes names as valid UTF-8) sends a channel name
+        // with invalid UTF-8 in its connect burst.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        crate::tcp::write_frame(
+            &mut server,
+            MessageType::ChannelState.into(),
+            &[0x08, 0x01, 0x1a, 0x03, 0x68, 0xff, 0xfe],
+        )
+        .await
+        .unwrap();
+        message::write_message(
+            &mut server,
+            MessageType::ServerSync,
+            &mumble_proto::tcp::ServerSync { session: Some(3), ..Default::default() },
+        )
+        .await
+        .unwrap();
+
+        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+
+        assert_eq!(outcome.session, 3);
+        assert_eq!(outcome.channel_states.len(), 1);
+        assert_eq!(outcome.channel_states[0].name.as_deref(), Some("h\u{FFFD}\u{FFFD}"));
     }
 }

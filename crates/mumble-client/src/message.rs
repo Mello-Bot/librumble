@@ -17,6 +17,7 @@ use bytes::{BufMut, Bytes};
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::lenient;
 use crate::tcp::{self, Frame, FramingError, MessageType, PayloadTooLarge};
 
 /// A decoded TCP control message.
@@ -154,52 +155,73 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
 
 /// Decodes one frame into its typed message; a wire ID outside the known range becomes
 /// [`Message::Other`].
+///
+/// Decoding is strict first. Only when that fails, the payload is repaired the way the C++ protobuf runtime
+/// reads it (see the `lenient` module) and decoded again; the original error is returned if that does not
+/// help either.
 pub(crate) fn decode_frame(frame: Frame) -> Result<Message, MessageError> {
-    let message_type = MessageType::try_from(frame.type_id);
+    decode_frame_reporting(frame).map(|(message, _repaired)| message)
+}
 
+/// Like [`decode_frame`], also telling whether the payload had to be repaired to decode.
+pub(crate) fn decode_frame_reporting(frame: Frame) -> Result<(Message, bool), MessageError> {
+    let message_type = match MessageType::try_from(frame.type_id) {
+        Ok(MessageType::UdpTunnel) => return Ok((Message::UdpTunnel(frame.payload), false)),
+        Ok(message_type) => message_type,
+        Err(_) => return Ok((Message::Other(frame), false)),
+    };
+
+    match decode_typed(message_type, &frame.payload) {
+        Ok(message) => Ok((message, false)),
+        Err(error) => match decode_repaired(message_type, &frame.payload) {
+            Some(message) => Ok((message, true)),
+            None => Err(error.into()),
+        },
+    }
+}
+
+/// Decodes `payload` again after repairing it; `None` when there is nothing to repair or the repaired
+/// payload still does not decode.
+fn decode_repaired(message_type: MessageType, payload: &[u8]) -> Option<Message> {
+    let fields = lenient::fields_for(message_type)?;
+    let repaired = lenient::repair(fields, payload, 0)?;
+    decode_typed(message_type, &repaired).ok()
+}
+
+/// Strictly decodes `payload` as the message `message_type` names.
+fn decode_typed(message_type: MessageType, payload: &[u8]) -> Result<Message, prost::DecodeError> {
+    use mumble_proto::tcp as t;
     Ok(match message_type {
-        Ok(MessageType::Version) => Message::Version(mumble_proto::tcp::Version::decode(frame.payload)?),
-        Ok(MessageType::UdpTunnel) => Message::UdpTunnel(frame.payload),
-        Ok(MessageType::Authenticate) => Message::Authenticate(mumble_proto::tcp::Authenticate::decode(frame.payload)?),
-        Ok(MessageType::Ping) => Message::Ping(mumble_proto::tcp::Ping::decode(frame.payload)?),
-        Ok(MessageType::Reject) => Message::Reject(mumble_proto::tcp::Reject::decode(frame.payload)?),
-        Ok(MessageType::ServerSync) => Message::ServerSync(mumble_proto::tcp::ServerSync::decode(frame.payload)?),
-        Ok(MessageType::ChannelRemove) => {
-            Message::ChannelRemove(mumble_proto::tcp::ChannelRemove::decode(frame.payload)?)
+        MessageType::Version => Message::Version(t::Version::decode(payload)?),
+        // Not a protobuf message; the frame decoder never asks for it.
+        MessageType::UdpTunnel => Message::UdpTunnel(Bytes::copy_from_slice(payload)),
+        MessageType::Authenticate => Message::Authenticate(t::Authenticate::decode(payload)?),
+        MessageType::Ping => Message::Ping(t::Ping::decode(payload)?),
+        MessageType::Reject => Message::Reject(t::Reject::decode(payload)?),
+        MessageType::ServerSync => Message::ServerSync(t::ServerSync::decode(payload)?),
+        MessageType::ChannelRemove => Message::ChannelRemove(t::ChannelRemove::decode(payload)?),
+        MessageType::ChannelState => Message::ChannelState(t::ChannelState::decode(payload)?),
+        MessageType::UserRemove => Message::UserRemove(t::UserRemove::decode(payload)?),
+        MessageType::UserState => Message::UserState(t::UserState::decode(payload)?),
+        MessageType::BanList => Message::BanList(t::BanList::decode(payload)?),
+        MessageType::TextMessage => Message::TextMessage(t::TextMessage::decode(payload)?),
+        MessageType::PermissionDenied => Message::PermissionDenied(t::PermissionDenied::decode(payload)?),
+        MessageType::Acl => Message::Acl(t::Acl::decode(payload)?),
+        MessageType::QueryUsers => Message::QueryUsers(t::QueryUsers::decode(payload)?),
+        MessageType::CryptSetup => Message::CryptSetup(t::CryptSetup::decode(payload)?),
+        MessageType::ContextActionModify => Message::ContextActionModify(t::ContextActionModify::decode(payload)?),
+        MessageType::ContextAction => Message::ContextAction(t::ContextAction::decode(payload)?),
+        MessageType::UserList => Message::UserList(t::UserList::decode(payload)?),
+        MessageType::VoiceTarget => Message::VoiceTarget(t::VoiceTarget::decode(payload)?),
+        MessageType::PermissionQuery => Message::PermissionQuery(t::PermissionQuery::decode(payload)?),
+        MessageType::CodecVersion => Message::CodecVersion(t::CodecVersion::decode(payload)?),
+        MessageType::UserStats => Message::UserStats(t::UserStats::decode(payload)?),
+        MessageType::RequestBlob => Message::RequestBlob(t::RequestBlob::decode(payload)?),
+        MessageType::ServerConfig => Message::ServerConfig(t::ServerConfig::decode(payload)?),
+        MessageType::SuggestConfig => Message::SuggestConfig(t::SuggestConfig::decode(payload)?),
+        MessageType::PluginDataTransmission => {
+            Message::PluginDataTransmission(t::PluginDataTransmission::decode(payload)?)
         }
-        Ok(MessageType::ChannelState) => Message::ChannelState(mumble_proto::tcp::ChannelState::decode(frame.payload)?),
-        Ok(MessageType::UserRemove) => Message::UserRemove(mumble_proto::tcp::UserRemove::decode(frame.payload)?),
-        Ok(MessageType::UserState) => Message::UserState(mumble_proto::tcp::UserState::decode(frame.payload)?),
-        Ok(MessageType::BanList) => Message::BanList(mumble_proto::tcp::BanList::decode(frame.payload)?),
-        Ok(MessageType::TextMessage) => Message::TextMessage(mumble_proto::tcp::TextMessage::decode(frame.payload)?),
-        Ok(MessageType::PermissionDenied) => {
-            Message::PermissionDenied(mumble_proto::tcp::PermissionDenied::decode(frame.payload)?)
-        }
-        Ok(MessageType::Acl) => Message::Acl(mumble_proto::tcp::Acl::decode(frame.payload)?),
-        Ok(MessageType::QueryUsers) => Message::QueryUsers(mumble_proto::tcp::QueryUsers::decode(frame.payload)?),
-        Ok(MessageType::CryptSetup) => Message::CryptSetup(mumble_proto::tcp::CryptSetup::decode(frame.payload)?),
-        Ok(MessageType::ContextActionModify) => {
-            Message::ContextActionModify(mumble_proto::tcp::ContextActionModify::decode(frame.payload)?)
-        }
-        Ok(MessageType::ContextAction) => {
-            Message::ContextAction(mumble_proto::tcp::ContextAction::decode(frame.payload)?)
-        }
-        Ok(MessageType::UserList) => Message::UserList(mumble_proto::tcp::UserList::decode(frame.payload)?),
-        Ok(MessageType::VoiceTarget) => Message::VoiceTarget(mumble_proto::tcp::VoiceTarget::decode(frame.payload)?),
-        Ok(MessageType::PermissionQuery) => {
-            Message::PermissionQuery(mumble_proto::tcp::PermissionQuery::decode(frame.payload)?)
-        }
-        Ok(MessageType::CodecVersion) => Message::CodecVersion(mumble_proto::tcp::CodecVersion::decode(frame.payload)?),
-        Ok(MessageType::UserStats) => Message::UserStats(mumble_proto::tcp::UserStats::decode(frame.payload)?),
-        Ok(MessageType::RequestBlob) => Message::RequestBlob(mumble_proto::tcp::RequestBlob::decode(frame.payload)?),
-        Ok(MessageType::ServerConfig) => Message::ServerConfig(mumble_proto::tcp::ServerConfig::decode(frame.payload)?),
-        Ok(MessageType::SuggestConfig) => {
-            Message::SuggestConfig(mumble_proto::tcp::SuggestConfig::decode(frame.payload)?)
-        }
-        Ok(MessageType::PluginDataTransmission) => {
-            Message::PluginDataTransmission(mumble_proto::tcp::PluginDataTransmission::decode(frame.payload)?)
-        }
-        Err(_) => Message::Other(frame),
     })
 }
 
@@ -478,5 +500,60 @@ mod tests {
             decode_frame(frame).unwrap(),
             Message::Ping(mumble_proto::tcp::Ping { timestamp: Some(7), ..Default::default() })
         );
+    }
+
+    fn text_frame(payload: &[u8]) -> Frame {
+        Frame { type_id: MessageType::TextMessage.into(), payload: Bytes::copy_from_slice(payload) }
+    }
+
+    #[test]
+    fn invalid_utf8_text_is_replaced() {
+        let payload = [0x2a, 0x03, 0x68, 0xff, 0xfe];
+        assert!(mumble_proto::tcp::TextMessage::decode(payload.as_slice()).is_err());
+
+        let (message, repaired) = decode_frame_reporting(text_frame(&payload)).unwrap();
+        assert!(repaired);
+        match message {
+            Message::TextMessage(text) => assert_eq!(text.message, "h\u{FFFD}\u{FFFD}"),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+        // `decode_frame` and `read_message` take the same path.
+        assert!(matches!(decode_frame(text_frame(&payload)), Ok(Message::TextMessage(_))));
+    }
+
+    #[test]
+    fn a_valid_payload_is_not_reported_as_repaired() {
+        let (message, repaired) = decode_frame_reporting(text_frame(&[0x2a, 0x02, b'h', b'i'])).unwrap();
+        assert!(!repaired);
+        assert!(matches!(message, Message::TextMessage(text) if text.message == "hi"));
+
+        let tunnel = Frame { type_id: MessageType::UdpTunnel.into(), payload: Bytes::from_static(&[0xff, 0xfe]) };
+        assert!(!decode_frame_reporting(tunnel).unwrap().1);
+        let other = Frame { type_id: 200, payload: Bytes::from_static(&[0xff, 0xfe]) };
+        assert!(matches!(decode_frame_reporting(other).unwrap(), (Message::Other(_), false)));
+    }
+
+    #[test]
+    fn truncated_payload_keeps_original_error() {
+        // A length that runs past the end of the payload, and a truncated varint.
+        for payload in [&[0x2a, 0x05, 0x68, 0xff][..], &[0x2a, 0x03, 0x68, 0xff, 0xfe, 0x08, 0xff][..]] {
+            let expected = mumble_proto::tcp::TextMessage::decode(payload).unwrap_err();
+            match decode_frame(text_frame(payload)) {
+                Err(MessageError::Decode(error)) => assert_eq!(error, expected),
+                other => panic!("expected the original decode error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_truncated_embedded_message_stays_an_error() {
+        // An embedded message that is truncated inside its parent: nothing to repair, so the strict
+        // decode error stands.
+        let payload = [0x0a, 0x05, 0x0a, 0x03, 0x01, 0x02];
+        assert!(decode_frame(Frame {
+            type_id: MessageType::BanList.into(),
+            payload: Bytes::copy_from_slice(&payload)
+        })
+        .is_err());
     }
 }

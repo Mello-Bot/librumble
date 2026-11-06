@@ -48,6 +48,17 @@
 //! [`Connection::into_split`] turns the connection into a [`ConnectionReader`] and a
 //! [`ConnectionWriter`] that can live in separate tasks. This crate spawns nothing itself.
 //!
+//! # Lenient decoding
+//!
+//! A control message is decoded strictly first. Only when that fails is the payload repaired the way the
+//! C++ protobuf runtime of the official client and of Murmur reads it, and decoded again: a `string` with
+//! invalid UTF-8 gets U+FFFD in place of the invalid bytes, a known field with an unexpected wire type is
+//! ignored, and an unknown group is skipped. Without this, one such field in a message that a server
+//! forwards from another user would end the connection of every recipient. Murmur itself discards unknown
+//! fields before forwarding, so through it only invalid UTF-8 can arrive. A payload that is structurally
+//! malformed (truncated, an unbalanced group) is not repaired and stays a decode error.
+//! [`Connection::repaired_decodes`] counts the repaired messages, the handshake included.
+//!
 //! # End of the connection
 //!
 //! `next_event` returns [`Event::Closed`] when the transport ends, whatever its shape: a clean EOF
@@ -232,15 +243,18 @@ impl SharedLimits {
 }
 
 /// Decodes the next frame of `reader` into an [`Event`], applying a `ServerConfig` to `limits` before
-/// returning it. Cancel-safe: the only `.await` is the reader's own.
+/// returning it, and counting a message that had to be repaired in `repaired_decodes`. Cancel-safe: the
+/// only `.await` is the reader's own, and the counter is updated in the synchronous part after it.
 async fn next_event_from<R: AsyncRead + Unpin>(
     reader: &mut FrameReader,
     stream: &mut R,
     limits: &SharedLimits,
+    repaired_decodes: &mut u64,
 ) -> Result<Event, Error> {
     match reader.read_frame(stream).await {
         Ok(Some(frame)) => {
-            let message = message::decode_frame(frame)?;
+            let (message, repaired) = message::decode_frame_reporting(frame)?;
+            *repaired_decodes += u64::from(repaired);
             limits.observe(&message);
             Ok(Event::Message(Box::new(message)))
         }
@@ -336,6 +350,7 @@ pub struct Connection<S> {
     reader: FrameReader,
     write: WriteBuffer,
     limits: SharedLimits,
+    repaired_decodes: u64,
 }
 
 impl<S> std::fmt::Debug for Connection<S> {
@@ -373,6 +388,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ) -> Result<(Self, HandshakeOutcome), HandshakeError> {
         let mut reader = FrameReader::new(options.frame_limit);
         let mut limits = ServerTextLimits::CLIENT_DEFAULT;
+        let mut repaired_decodes = 0;
         let outcome = handshake::perform_buffered_handshake(
             &mut stream,
             &mut reader,
@@ -380,10 +396,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             client_info,
             credentials,
             options.client_type,
+            &mut repaired_decodes,
         )
         .await?;
         let limits = SharedLimits::new(limits);
-        Ok((Connection { stream, reader, write: WriteBuffer::new(), limits }, outcome))
+        Ok((Connection { stream, reader, write: WriteBuffer::new(), limits, repaired_decodes }, outcome))
     }
 
     /// Reads and decodes exactly one incoming item: either the next control message, or `Closed` if
@@ -400,7 +417,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ///
     /// A `ServerConfig` updates [`Connection::server_limits`] before it is returned.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
-        next_event_from(&mut self.reader, &mut self.stream, &self.limits).await
+        next_event_from(&mut self.reader, &mut self.stream, &self.limits, &mut self.repaired_decodes).await
+    }
+
+    /// How many received messages, the handshake included, had to be repaired to decode: they held invalid
+    /// UTF-8 in a string, a known field with an unexpected wire type, or an unknown group (see the module
+    /// docs). A count that keeps rising points at a peer that does not follow the protocol.
+    pub fn repaired_decodes(&self) -> u64 {
+        self.repaired_decodes
     }
 
     /// A snapshot of the text and image limits the connection tracks: the client defaults until the
@@ -533,7 +557,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     pub fn into_split(self) -> (ConnectionReader<ReadHalf<S>>, ConnectionWriter<WriteHalf<S>>) {
         let (read_half, write_half) = tokio::io::split(self.stream);
         (
-            ConnectionReader { stream: read_half, reader: self.reader, limits: self.limits.clone() },
+            ConnectionReader {
+                stream: read_half,
+                reader: self.reader,
+                limits: self.limits.clone(),
+                repaired_decodes: self.repaired_decodes,
+            },
             ConnectionWriter { stream: write_half, write: self.write, limits: self.limits },
         )
     }
@@ -554,6 +583,7 @@ pub struct ConnectionReader<R> {
     stream: R,
     reader: FrameReader,
     limits: SharedLimits,
+    repaired_decodes: u64,
 }
 
 impl<R> std::fmt::Debug for ConnectionReader<R> {
@@ -572,7 +602,13 @@ impl<R: AsyncRead + Unpin> ConnectionReader<R> {
     ///
     /// A `ServerConfig` updates the limits shared with the [`ConnectionWriter`] before it is returned.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
-        next_event_from(&mut self.reader, &mut self.stream, &self.limits).await
+        next_event_from(&mut self.reader, &mut self.stream, &self.limits, &mut self.repaired_decodes).await
+    }
+
+    /// How many received messages had to be repaired to decode, counted from the start of the
+    /// connection; see [`Connection::repaired_decodes`].
+    pub fn repaired_decodes(&self) -> u64 {
+        self.repaired_decodes
     }
 
     /// A snapshot of the tracked server limits; see [`Connection::server_limits`].
@@ -899,6 +935,68 @@ mod tests {
         let regular = authenticate_seen_with(ConnectionOptions::default()).await;
         assert_eq!(regular.client_type, None);
         assert_eq!(ConnectionOptions::default().client_type, ClientType::Regular);
+    }
+
+    /// Raw `ChannelState` / `TextMessage` payloads with `68 ff fe` (invalid UTF-8) as the name / the text.
+    const BAD_CHANNEL_NAME: [u8; 7] = [0x08, 0x01, 0x1a, 0x03, 0x68, 0xff, 0xfe];
+    const BAD_TEXT: [u8; 5] = [0x2a, 0x03, 0x68, 0xff, 0xfe];
+
+    async fn next_text(connection: &mut Connection<DuplexStream>) -> String {
+        match connection.next_event().await.unwrap() {
+            Event::Message(message) => match *message {
+                Message::TextMessage(text) => text.message,
+                other => panic!("expected TextMessage, got {other:?}"),
+            },
+            other => panic!("expected Event::Message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn next_event_counts_repairs_and_split_keeps_them() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let _version = tcp::read_frame(&mut server_io).await.unwrap();
+            let _auth = tcp::read_frame(&mut server_io).await.unwrap();
+            // One repaired message in the handshake, then ServerSync.
+            tcp::write_frame(&mut server_io, MessageType::ChannelState.into(), &BAD_CHANNEL_NAME).await.unwrap();
+            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
+                .await
+                .unwrap();
+            server_io
+        });
+        let (mut connection, outcome) =
+            Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap();
+        let mut server_io = server.await.unwrap();
+        assert_eq!(outcome.channel_states[0].name.as_deref(), Some("h\u{FFFD}\u{FFFD}"));
+        assert_eq!(connection.repaired_decodes(), 1, "the handshake counts");
+
+        // A valid message does not count; a repaired one does; a malformed one fails and does not count.
+        let text = |payload: &[u8]| {
+            let mut frame = Vec::new();
+            message::encode_raw_frame_into(&mut frame, MessageType::TextMessage.into(), payload).unwrap();
+            frame
+        };
+        server_io.write_all(&text(&[0x2a, 0x02, b'o', b'k'])).await.unwrap();
+        assert_eq!(next_text(&mut connection).await, "ok");
+        assert_eq!(connection.repaired_decodes(), 1);
+
+        server_io.write_all(&text(&BAD_TEXT)).await.unwrap();
+        assert_eq!(next_text(&mut connection).await, "h\u{FFFD}\u{FFFD}");
+        assert_eq!(connection.repaired_decodes(), 2);
+
+        server_io.write_all(&text(&[0x2a, 0x05, 0x68])).await.unwrap();
+        assert!(connection.next_event().await.is_err());
+        assert_eq!(connection.repaired_decodes(), 2);
+
+        // The halves of a split connection carry the count on.
+        let (mut reader, _writer) = connection.into_split();
+        assert_eq!(reader.repaired_decodes(), 2);
+        server_io.write_all(&text(&BAD_TEXT)).await.unwrap();
+        match reader.next_event().await.unwrap() {
+            Event::Message(message) => assert!(matches!(*message, Message::TextMessage(_))),
+            other => panic!("expected Event::Message, got {other:?}"),
+        }
+        assert_eq!(reader.repaired_decodes(), 3);
     }
 
     #[tokio::test]
