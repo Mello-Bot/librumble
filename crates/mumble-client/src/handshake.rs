@@ -12,6 +12,7 @@
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::connection::ClientType;
 use crate::limits::ServerTextLimits;
 use crate::message::{self, Message, MessageError};
 use crate::tcp::{FrameReader, FramingError, MessageType, HEADER_LEN};
@@ -147,7 +148,7 @@ impl Drop for SecretAuthenticate {
     }
 }
 
-fn build_authenticate_message(credentials: &Credentials) -> SecretAuthenticate {
+fn build_authenticate_message(credentials: &Credentials, client_type: ClientType) -> SecretAuthenticate {
     SecretAuthenticate(mumble_proto::tcp::Authenticate {
         username: Some(credentials.username.clone()),
         password: credentials.password.clone(),
@@ -155,6 +156,10 @@ fn build_authenticate_message(credentials: &Credentials) -> SecretAuthenticate {
         // The client always advertises Opus support (§6.1 point 2); this port doesn't implement the
         // legacy CELT/Speex codecs (§5.2's scope decision), so `celt_versions` stays empty.
         opus: Some(true),
+        client_type: match client_type {
+            ClientType::Regular => None,
+            ClientType::Bot => Some(1),
+        },
         ..Default::default()
     })
 }
@@ -274,13 +279,14 @@ async fn send_handshake_messages<S: AsyncWrite + Unpin>(
     stream: &mut S,
     client_info: &ClientInfo,
     credentials: &Credentials,
+    client_type: ClientType,
 ) -> Result<(), MessageError> {
     let version = build_version_message(client_info);
     let mut frame = Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&version));
     message::encode_frame_into(&mut frame, MessageType::Version, &version).map_err(FramingError::from)?;
     stream.write_all(&frame).await.map_err(FramingError::from)?;
 
-    let authenticate = build_authenticate_message(credentials);
+    let authenticate = build_authenticate_message(credentials, client_type);
     let mut secret_frame =
         Zeroizing::new(Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&authenticate.0)));
     message::encode_frame_into(&mut *secret_frame, MessageType::Authenticate, &authenticate.0)
@@ -337,7 +343,7 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     client_info: &ClientInfo,
     credentials: &Credentials,
 ) -> Result<HandshakeOutcome, HandshakeError> {
-    send_handshake_messages(stream, client_info, credentials).await?;
+    send_handshake_messages(stream, client_info, credentials, ClientType::Regular).await?;
     // The limits are only tracked by a `Connection`; a bare stream has nobody to hand them to.
     let mut limits = ServerTextLimits::CLIENT_DEFAULT;
     collect_outcome(&mut ExactSource(stream), &mut limits).await
@@ -345,15 +351,16 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// The handshake of a `Connection`: like [`perform_handshake`], but reading through `reader`, so the
 /// frame limit applies and bytes read past `ServerSync` stay buffered in `reader`. A `ServerConfig` that
-/// arrives before `ServerSync` is applied to `limits`.
+/// arrives before `ServerSync` is applied to `limits`. `client_type` is announced in `Authenticate`.
 pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     reader: &mut FrameReader,
     limits: &mut ServerTextLimits,
     client_info: &ClientInfo,
     credentials: &Credentials,
+    client_type: ClientType,
 ) -> Result<HandshakeOutcome, HandshakeError> {
-    send_handshake_messages(stream, client_info, credentials).await?;
+    send_handshake_messages(stream, client_info, credentials, client_type).await?;
     collect_outcome(&mut BufferedSource { stream, reader }, limits).await
 }
 
@@ -515,7 +522,7 @@ mod tests {
             password: Some("hunter2-secret".into()),
             tokens: vec!["token-secret".into(), "another-token".into()],
         };
-        let mut authenticate = build_authenticate_message(&credentials);
+        let mut authenticate = build_authenticate_message(&credentials, ClientType::Regular);
         assert_eq!(authenticate.0.password.as_deref(), Some("hunter2-secret"));
         assert_eq!(authenticate.0.tokens.len(), 2);
 
@@ -567,5 +574,50 @@ mod tests {
         }
         assert!(shown.contains("crypt_setup: Some(\"<redacted>\")"));
         assert!(format!("{:?}", HandshakeOutcome::default()).contains("crypt_setup: None"));
+    }
+
+    /// Runs `send_handshake_messages` over a duplex pipe and returns every byte it wrote.
+    async fn written_handshake(credentials: &Credentials, client_type: ClientType) -> Vec<u8> {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        send_handshake_messages(&mut client, &client_info(), credentials, client_type).await.unwrap();
+        drop(client);
+        let mut written = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server, &mut written).await.unwrap();
+        written
+    }
+
+    fn golden_credentials() -> Credentials {
+        Credentials { username: "alice".into(), password: Some("pw".into()), tokens: vec!["t1".into()] }
+    }
+
+    #[tokio::test]
+    async fn regular_handshake_is_byte_identical() {
+        // Captured once from the revision before the client type existed, with `client_info()` and
+        // `golden_credentials()`: a `Version` frame (type 0) followed by an `Authenticate` frame (type 2).
+        const GOLDEN: &str = "00000000002808808a04120e6c696272756d626c652d746573741a054c696e75782203362e302880808080d080400002000000110a05616c696365120270771a0274312801";
+        let expected: Vec<u8> =
+            (0..GOLDEN.len()).step_by(2).map(|i| u8::from_str_radix(&GOLDEN[i..i + 2], 16).unwrap()).collect();
+
+        assert_eq!(written_handshake(&golden_credentials(), ClientType::Regular).await, expected);
+    }
+
+    #[test]
+    fn regular_authenticate_omits_the_client_type() {
+        assert_eq!(build_authenticate_message(&golden_credentials(), ClientType::Regular).0.client_type, None);
+    }
+
+    #[tokio::test]
+    async fn bot_client_type_is_sent() {
+        let written = written_handshake(&golden_credentials(), ClientType::Bot).await;
+        let mut cursor: &[u8] = &written;
+        assert!(matches!(message::read_message(&mut cursor).await.unwrap(), Message::Version(_)));
+        match message::read_message(&mut cursor).await.unwrap() {
+            Message::Authenticate(auth) => {
+                assert_eq!(auth.client_type, Some(1));
+                assert_eq!(auth.username.as_deref(), Some("alice"));
+                assert_eq!(auth.opus, Some(true));
+            }
+            other => panic!("expected Authenticate, got {other:?}"),
+        }
     }
 }

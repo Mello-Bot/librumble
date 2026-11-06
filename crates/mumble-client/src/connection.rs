@@ -88,6 +88,21 @@ pub enum Event {
     Closed,
 }
 
+/// What kind of client the server is told this connection is (`Authenticate.client_type`).
+///
+/// A server counts [`ClientType::Bot`] clients separately and leaves them out of the user count it
+/// reports to UDP pings; that count is the only observable difference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientType {
+    /// An ordinary client. The `Authenticate` message carries no `client_type` field, so the handshake
+    /// is byte-identical to one of a client that predates the option.
+    #[default]
+    Regular,
+    /// A bot: `Authenticate.client_type` is sent as `1`.
+    Bot,
+}
+
 /// Settings of a [`Connection`] chosen by the application.
 ///
 /// Build it with `ConnectionOptions::default()` and the `with_*` methods; the struct is
@@ -97,12 +112,20 @@ pub enum Event {
 pub struct ConnectionOptions {
     /// The largest incoming frame payload (default: [`FrameLimit::PROTOCOL_MAX`]).
     pub frame_limit: FrameLimit,
+    /// The client type announced in `Authenticate` (default: [`ClientType::Regular`]).
+    pub client_type: ClientType,
 }
 
 impl ConnectionOptions {
     /// Sets the largest incoming frame payload. See [`FrameLimit`] for what lowering it costs.
     pub fn with_frame_limit(mut self, limit: FrameLimit) -> Self {
         self.frame_limit = limit;
+        self
+    }
+
+    /// Sets the client type announced to the server in `Authenticate`.
+    pub fn with_client_type(mut self, client_type: ClientType) -> Self {
+        self.client_type = client_type;
         self
     }
 }
@@ -350,9 +373,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ) -> Result<(Self, HandshakeOutcome), HandshakeError> {
         let mut reader = FrameReader::new(options.frame_limit);
         let mut limits = ServerTextLimits::CLIENT_DEFAULT;
-        let outcome =
-            handshake::perform_buffered_handshake(&mut stream, &mut reader, &mut limits, client_info, credentials)
-                .await?;
+        let outcome = handshake::perform_buffered_handshake(
+            &mut stream,
+            &mut reader,
+            &mut limits,
+            client_info,
+            credentials,
+            options.client_type,
+        )
+        .await?;
         let limits = SharedLimits::new(limits);
         Ok((Connection { stream, reader, write: WriteBuffer::new(), limits }, outcome))
     }
@@ -833,6 +862,31 @@ mod tests {
 
         drop(server_io);
         assert_eq!(connection.next_event().await.unwrap(), Event::Closed);
+    }
+
+    /// Runs a handshake with `options` against a scripted server and returns the `Authenticate` it saw.
+    async fn authenticate_seen_with(options: ConnectionOptions) -> mumble_proto::tcp::Authenticate {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let _version = tcp::read_frame(&mut server_io).await.unwrap();
+            let auth = tcp::read_frame(&mut server_io).await.unwrap();
+            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
+                .await
+                .unwrap();
+            prost::Message::decode(auth.payload).unwrap()
+        });
+        Connection::from_stream_with_options(client_io, &client_info(), &credentials(), options).await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_type_option_reaches_the_authenticate_message() {
+        let bot = authenticate_seen_with(ConnectionOptions::default().with_client_type(ClientType::Bot)).await;
+        assert_eq!(bot.client_type, Some(1));
+
+        let regular = authenticate_seen_with(ConnectionOptions::default()).await;
+        assert_eq!(regular.client_type, None);
+        assert_eq!(ConnectionOptions::default().client_type, ClientType::Regular);
     }
 
     #[tokio::test]
