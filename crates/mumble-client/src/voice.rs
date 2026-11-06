@@ -67,16 +67,19 @@ const MAX_OPUS_FRAME_SAMPLES: usize = (codec::SAMPLE_RATE as usize / 1000) * 120
 /// handed to the encoder is [`MAX_OPUS_PAYLOAD`].
 const MAX_OPUS_PACKET_BYTES: usize = 4000;
 
-/// The largest UDP-format voice packet (type byte plus protobuf) a Murmur server accepts, whether
-/// tunnelled over TCP or sent over UDP before encryption (`MumbleProtocol.h:68`). A larger tunnel
-/// payload is dropped by the server without any reply.
+/// The largest voice packet a Murmur server accepts (`MumbleProtocol.h:68`). It bounds the bytes as
+/// they travel: a `UDPTunnel` payload (type byte plus protobuf, unencrypted), or a UDP datagram
+/// *after* encryption, which is the plaintext plus the
+/// [`WIRE_HEADER_LEN`](crate::voice_crypto::WIRE_HEADER_LEN)-byte OCB2 header. The server reads a
+/// datagram into a buffer of this size before decrypting it. A larger packet is dropped without any
+/// reply.
 pub const MAX_UDP_PACKET_SIZE: usize = 1024;
 
 /// The largest Opus payload of one frame, as the official client's encode buffer
 /// (`AudioInput.h:197`). Both encoders of [`VoiceSession`] hand the Opus encoder this much space, so a
 /// bitrate above `MAX_OPUS_PAYLOAD * 8 / frame duration` (384 kb/s at 20 ms) is silently limited by
 /// libopus. With the other fields of an `Audio` message the packet stays below
-/// [`MAX_UDP_PACKET_SIZE`] (at most 984 bytes).
+/// [`MAX_UDP_PACKET_SIZE`] (at most 984 bytes of plaintext, 988 once encrypted).
 pub const MAX_OPUS_PAYLOAD: usize = 960;
 
 /// §5.1's two UDP wire formats, resolved once per session (see module docs for why not per-packet).
@@ -488,7 +491,8 @@ impl VoiceSession {
     /// The result is encrypted and therefore **not** a valid `UDPTunnel` payload: tunnel voice through
     /// TCP with [`Self::encode_tunnel_audio_frame_into`].
     ///
-    /// The Opus payload is at most [`MAX_OPUS_PAYLOAD`] bytes.
+    /// The Opus payload is at most [`MAX_OPUS_PAYLOAD`] bytes, and the returned datagram at most
+    /// [`MAX_UDP_PACKET_SIZE`] bytes.
     ///
     /// `target`: 0 = normal talking, `2^5 - 1` = server loopback, anything else a previously-registered
     /// `VoiceTarget` (§4.3). `sender_session` is deliberately not a parameter — proto3's default `0` is
@@ -513,7 +517,7 @@ impl VoiceSession {
             ..Default::default()
         };
         let plaintext = udp::encode(&udp::UdpMessage::Audio(audio));
-        debug_assert!(plaintext.len() <= MAX_UDP_PACKET_SIZE);
+        debug_assert!(plaintext.len() + crate::voice_crypto::WIRE_HEADER_LEN <= MAX_UDP_PACKET_SIZE);
         Ok(self.crypt.encrypt(&plaintext)?.into())
     }
 
@@ -1487,7 +1491,7 @@ mod tests {
         let pcm = loud_noise(FRAME_SAMPLES_20MS * 2);
         for frame_number in 0..20 {
             let packet = client.encode_audio_frame(&pcm, 0, frame_number, false).unwrap();
-            assert!(packet.len() - crate::voice_crypto::WIRE_HEADER_LEN <= MAX_UDP_PACKET_SIZE);
+            assert!(packet.len() <= MAX_UDP_PACKET_SIZE, "datagram of {} bytes", packet.len());
             match server.decode_packet_raw(&packet).unwrap() {
                 RawVoiceEvent::Audio { opus_data, .. } => assert!(opus_data.len() <= MAX_OPUS_PAYLOAD),
                 other => panic!("expected Audio, got {other:?}"),
