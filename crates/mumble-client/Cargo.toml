@@ -32,3 +32,7 @@ legacy-udp = []
 [[example]]
 name = "live_compat"
 required-features = ["rustls"]
+
+[[example]]
+name = "l02_check"
+required-features = ["rustls"]
