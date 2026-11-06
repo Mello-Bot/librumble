@@ -247,11 +247,16 @@ impl WriteBuffer {
     }
 
     /// Writes everything buffered, then flushes. Releases a buffer grown past 64 KiB once it is empty.
+    ///
+    /// The size is read before writing: advancing the buffer over written bytes lowers `capacity()` by
+    /// that count, so a fully written large frame would report almost no capacity while the allocation
+    /// is still held.
     async fn drain<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) -> Result<(), Error> {
+        let oversized = self.out.capacity() > WRITE_BUFFER_RELEASE_ABOVE;
         if !self.out.is_empty() {
             stream.write_all_buf(&mut self.out).await.map_err(io_error)?;
         }
-        if self.out.capacity() > WRITE_BUFFER_RELEASE_ABOVE {
+        if oversized && self.out.is_empty() {
             self.out = BytesMut::with_capacity(WRITE_BUFFER_INITIAL);
         }
         stream.flush().await.map_err(io_error)
@@ -1244,10 +1249,13 @@ mod tests {
         connection.send_udp_tunnel(&payload).await.unwrap();
 
         assert_eq!(connection.pending_len(), 0);
-        assert!(connection.write.out.capacity() <= WRITE_BUFFER_INITIAL, "a large buffer must not be kept");
+        // Equality: a fresh buffer. An advanced-out buffer reports a capacity of about 0 while it still
+        // owns the large allocation, so an upper bound alone cannot tell the two apart.
+        assert_eq!(connection.write.out.capacity(), WRITE_BUFFER_INITIAL, "a large buffer must not be kept");
         assert_eq!(tcp::read_frame(&mut server_io).await.unwrap().payload.len(), payload.len());
         // A small frame reuses the buffer without regrowing it.
         connection.send_ping(1, &PingStats::default()).await.unwrap();
+        // The written prefix has been advanced over, so the capacity is the initial one minus the ping.
         assert!(connection.write.out.capacity() <= WRITE_BUFFER_INITIAL);
     }
 
