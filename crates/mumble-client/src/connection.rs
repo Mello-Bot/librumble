@@ -1165,9 +1165,10 @@ mod tests {
         assert_eq!(auth.password.as_deref(), Some("hunter2-secret"));
         assert_eq!(auth.tokens, ["token-secret"]);
         assert_eq!(auth.opus, Some(true));
-        // The reused buffer never held the secret frame.
+        // The handshake writes through its own exact-size buffer, never through the reused one, which
+        // therefore has never grown or held anything.
         assert_eq!(connection.pending_len(), 0);
-        assert!(!format!("{connection:?}").contains("secret"));
+        assert_eq!(connection.write.out.capacity(), WRITE_BUFFER_INITIAL);
     }
 
     #[tokio::test]
