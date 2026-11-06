@@ -26,7 +26,11 @@ use mumble_proto::tcp::ServerConfig;
 ///
 /// Never fatal: the connection stays usable. Lengths of text are UTF-16 code units, as the server counts
 /// them; texture lengths are bytes.
+///
+/// Non-exhaustive: a further server limit adds a variant without a breaking change, so a `match` needs a
+/// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LimitExceeded {
     /// The text is longer than `message_length` and carries no markup the server could shorten.
     TextTooLong {
