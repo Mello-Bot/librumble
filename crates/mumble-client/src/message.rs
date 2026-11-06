@@ -146,8 +146,15 @@ impl From<prost::DecodeError> for MessageError {
 }
 
 /// Reads and decodes exactly one message.
+///
+/// Reads through [`tcp::read_frame`], so it carries the same limit and is not cancel-safe.
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, MessageError> {
-    let frame = tcp::read_frame(reader).await?;
+    decode_frame(tcp::read_frame(reader).await?)
+}
+
+/// Decodes one frame into its typed message; a wire ID outside the known range becomes
+/// [`Message::Other`].
+pub(crate) fn decode_frame(frame: Frame) -> Result<Message, MessageError> {
     let message_type = MessageType::try_from(frame.type_id);
 
     Ok(match message_type {
@@ -377,5 +384,14 @@ mod tests {
             Message::ChannelState(mumble_proto::tcp::ChannelState { name: Some("Lobby".into()), ..Default::default() });
         assert!(format!("{channel:?}").contains("Lobby"));
         assert!(format!("{:?}", Message::Ping(Default::default())).starts_with("Ping("));
+    }
+
+    #[test]
+    fn decode_frame_agrees_with_read_message() {
+        let frame = Frame { type_id: MessageType::Ping.into(), payload: Bytes::from_static(&[0x08, 0x07]) };
+        assert_eq!(
+            decode_frame(frame).unwrap(),
+            Message::Ping(mumble_proto::tcp::Ping { timestamp: Some(7), ..Default::default() })
+        );
     }
 }

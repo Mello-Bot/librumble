@@ -12,7 +12,7 @@
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::message::{self, Message, MessageError};
-use crate::tcp::MessageType;
+use crate::tcp::{FrameReader, FramingError, MessageType};
 
 /// The `version_v2` wire blob's bit layout, confirmed against upstream `mumble/src/Version.h:24-42`
 /// and `libmumble/include/mumble/Types.hpp:79-103` (same layout; the fork calls the fourth field
@@ -185,25 +185,55 @@ impl From<MessageError> for HandshakeError {
     }
 }
 
-/// Runs the client-initiated handshake to completion over an already-connected stream (plain TCP for
-/// now; a TLS stream satisfies the same bounds once STEP 4 wraps one).
-///
-/// Sends `Version` then `Authenticate` immediately, without waiting for anything from the server
-/// (§6.1 point 2), then reads messages until either `Reject` (→ `Err`) or `ServerSync` (→ `Ok`, §6.1
-/// point 5) arrives. `CryptSetup`/`ChannelState`/`UserState` seen along the way are accumulated;
-/// anything else doesn't block the sequence.
-pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+/// Where the handshake loop gets its messages from: exact reads on a bare stream (the public
+/// [`perform_handshake`], which hands the stream back and must not over-read) or the connection's
+/// buffered frame reader (bytes read past `ServerSync` stay buffered for the connection).
+trait MessageSource {
+    async fn next_message(&mut self) -> Result<Message, MessageError>;
+}
+
+/// Exact reads: consumes precisely one frame per message.
+struct ExactSource<'a, S>(&'a mut S);
+
+impl<S: AsyncRead + Unpin> MessageSource for ExactSource<'_, S> {
+    async fn next_message(&mut self) -> Result<Message, MessageError> {
+        message::read_message(self.0).await
+    }
+}
+
+/// Buffered reads through the connection's `FrameReader`, so its frame limit applies and cancellation
+/// loses nothing.
+struct BufferedSource<'a, S> {
+    stream: &'a mut S,
+    reader: &'a mut FrameReader,
+}
+
+impl<S: AsyncRead + Unpin> MessageSource for BufferedSource<'_, S> {
+    async fn next_message(&mut self) -> Result<Message, MessageError> {
+        match self.reader.read_frame(self.stream).await? {
+            Some(frame) => message::decode_frame(frame),
+            // The transport ended before `ServerSync`: the same error the exact-read path reports.
+            None => Err(FramingError::Io(std::io::ErrorKind::UnexpectedEof.into()).into()),
+        }
+    }
+}
+
+/// Sends `Version` then `Authenticate` without waiting for the server (§6.1 point 2).
+async fn send_handshake_messages<S: AsyncWrite + Unpin>(
     stream: &mut S,
     client_info: &ClientInfo,
     credentials: &Credentials,
-) -> Result<HandshakeOutcome, HandshakeError> {
+) -> Result<(), MessageError> {
     message::write_message(stream, MessageType::Version, &build_version_message(client_info)).await?;
-    message::write_message(stream, MessageType::Authenticate, &build_authenticate_message(credentials)).await?;
+    message::write_message(stream, MessageType::Authenticate, &build_authenticate_message(credentials)).await
+}
 
+/// Reads messages from `source` until `Reject` (`Err`) or `ServerSync` (`Ok`, §6.1 point 5).
+async fn collect_outcome<M: MessageSource>(source: &mut M) -> Result<HandshakeOutcome, HandshakeError> {
     let mut outcome = HandshakeOutcome::default();
 
     loop {
-        match message::read_message(stream).await? {
+        match source.next_message().await? {
             Message::Reject(reject) => return Err(HandshakeError::Rejected(reject)),
             Message::Version(version) => outcome.server_version = Some(version),
             Message::CryptSetup(crypt_setup) => outcome.crypt_setup = Some(crypt_setup),
@@ -219,6 +249,39 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             _ => {}
         }
     }
+}
+
+/// Runs the client-initiated handshake to completion over an already-connected stream (a plain TCP
+/// stream or a TLS stream).
+///
+/// Sends `Version` then `Authenticate` immediately, without waiting for anything from the server
+/// (§6.1 point 2), then reads messages until either `Reject` (→ `Err`) or `ServerSync` (→ `Ok`, §6.1
+/// point 5) arrives. `CryptSetup`/`ChannelState`/`UserState` seen along the way are accumulated;
+/// anything else doesn't block the sequence.
+///
+/// Reads exactly the frames it needs and nothing more, so the bare stream can be handed on afterwards;
+/// frames use the protocol maximum as their size limit ([`crate::tcp::read_frame`]). Use
+/// `connection::Connection::from_stream` to keep a buffered, cancel-safe connection with a
+/// configurable limit.
+pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    client_info: &ClientInfo,
+    credentials: &Credentials,
+) -> Result<HandshakeOutcome, HandshakeError> {
+    send_handshake_messages(stream, client_info, credentials).await?;
+    collect_outcome(&mut ExactSource(stream)).await
+}
+
+/// The handshake of a `Connection`: like [`perform_handshake`], but reading through `reader`, so the
+/// frame limit applies and bytes read past `ServerSync` stay buffered in `reader`.
+pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    reader: &mut FrameReader,
+    client_info: &ClientInfo,
+    credentials: &Credentials,
+) -> Result<HandshakeOutcome, HandshakeError> {
+    send_handshake_messages(stream, client_info, credentials).await?;
+    collect_outcome(&mut BufferedSource { stream, reader }).await
 }
 
 #[cfg(test)]

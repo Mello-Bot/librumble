@@ -351,4 +351,75 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&config), 1);
     }
+
+    // ---- the buffered reader, writer and split over a real TLS stream ----------------------------
+
+    type ServerTls = tokio_rustls::server::TlsStream<tokio::io::DuplexStream>;
+    type ClientConnection = crate::connection::Connection<TlsStream<tokio::io::DuplexStream>>;
+
+    /// A TLS pair over a duplex of `capacity` bytes with the Mumble handshake completed on top of it.
+    async fn tls_connection(capacity: usize) -> (ClientConnection, ServerTls) {
+        let (client_io, server_io) = tokio::io::duplex(capacity);
+        let server = tokio::spawn(async move {
+            let mut server_tls = TlsAcceptor::from(Arc::new(test_server_config())).accept(server_io).await.unwrap();
+            tcp::read_frame(&mut server_tls).await.unwrap();
+            tcp::read_frame(&mut server_tls).await.unwrap();
+            crate::message::write_message(
+                &mut server_tls,
+                tcp::MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(42), ..Default::default() },
+            )
+            .await
+            .unwrap();
+            server_tls
+        });
+        let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+        let client_tls = connect(client_io, server_name).await.unwrap();
+        let (connection, outcome) = crate::connection::Connection::from_stream(
+            client_tls,
+            &handshake::ClientInfo::default(),
+            &handshake::Credentials { username: "librumble-test".into(), password: None, tokens: vec![] },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.session, 42);
+        (connection, server.await.unwrap())
+    }
+
+    fn big_channel_state(len: usize) -> mumble_proto::tcp::ChannelState {
+        mumble_proto::tcp::ChannelState { channel_id: Some(1), name: Some("c".repeat(len)), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn abrupt_tcp_close_without_close_notify_is_reported_as_closed() {
+        use crate::connection::Event;
+
+        let (mut connection, server_tls) = tls_connection(8192).await;
+        // What a server's `abort()` looks like: the transport disappears without a `close_notify`.
+        let (transport, _tls_state) = server_tls.into_inner();
+        drop(transport);
+
+        // rustls reports `UnexpectedEof` for it; the connection maps it to `Closed`.
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), connection.next_event())
+            .await
+            .expect("the close must be noticed")
+            .unwrap();
+        assert_eq!(event, Event::Closed);
+    }
+
+    #[tokio::test]
+    async fn abrupt_close_between_two_frames_closes_after_delivering_the_first() {
+        use crate::connection::Event;
+        use tokio::io::AsyncWriteExt;
+
+        let (mut connection, mut server_tls) = tls_connection(8192).await;
+        crate::message::write_message(&mut server_tls, tcp::MessageType::ChannelState, &big_channel_state(10))
+            .await
+            .unwrap();
+        server_tls.flush().await.unwrap();
+        drop(server_tls.into_inner().0);
+
+        assert!(matches!(connection.next_event().await.unwrap(), Event::Message(_)));
+        assert_eq!(connection.next_event().await.unwrap(), Event::Closed);
+    }
 }
