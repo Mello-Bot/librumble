@@ -13,11 +13,11 @@
 //! `UdpTunnel` is the one entry that deliberately does **not** follow the same
 //! decode-via-`prost::Message` pattern as everything else — see its variant doc for why.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::tcp::{self, Frame, FramingError, MessageType};
+use crate::tcp::{self, Frame, FramingError, MessageType, PayloadTooLarge};
 
 /// A decoded TCP control message.
 ///
@@ -203,6 +203,43 @@ pub(crate) fn decode_frame(frame: Frame) -> Result<Message, MessageError> {
     })
 }
 
+/// Appends one frame (header, then `message` encoded in place) to `out`.
+///
+/// Nothing is appended when the encoded payload is larger than the protocol maximum. `out` grows as
+/// needed; a caller that must not leave stray copies behind (a buffer holding a password) reserves the
+/// exact size first, `tcp::HEADER_LEN + message.encoded_len()`.
+pub(crate) fn encode_frame_into<B: BufMut, M: prost::Message>(
+    out: &mut B,
+    message_type: MessageType,
+    message: &M,
+) -> Result<(), PayloadTooLarge> {
+    let length = message.encoded_len();
+    tcp::check_outgoing_len(length)?;
+    out.put_u16(message_type.into());
+    // The length was checked against the protocol maximum above, which fits a `u32`.
+    out.put_u32(length as u32);
+    // `prost::Message::encode` fails only when `remaining_mut()` is smaller than `encoded_len()`; every
+    // `BufMut` this crate passes (`BytesMut`, `Vec<u8>`) grows without bound, so it cannot fail.
+    message.encode(out).expect("BytesMut and Vec<u8> grow on demand, so encoding cannot run out of space");
+    Ok(())
+}
+
+/// Appends one frame with an opaque payload (the `UdpTunnel` voice packets) to `out`.
+///
+/// Nothing is appended when the payload is larger than the protocol maximum.
+pub(crate) fn encode_raw_frame_into<B: BufMut>(
+    out: &mut B,
+    type_id: u16,
+    payload: &[u8],
+) -> Result<(), PayloadTooLarge> {
+    tcp::check_outgoing_len(payload.len())?;
+    out.put_u16(type_id);
+    // The length was checked against the protocol maximum above, which fits a `u32`.
+    out.put_u32(payload.len() as u32);
+    out.put_slice(payload);
+    Ok(())
+}
+
 /// Encodes `message` and writes it as one frame tagged `message_type`.
 pub async fn write_message<W: AsyncWrite + Unpin, M: prost::Message>(
     writer: &mut W,
@@ -384,6 +421,54 @@ mod tests {
             Message::ChannelState(mumble_proto::tcp::ChannelState { name: Some("Lobby".into()), ..Default::default() });
         assert!(format!("{channel:?}").contains("Lobby"));
         assert!(format!("{:?}", Message::Ping(Default::default())).starts_with("Ping("));
+    }
+
+    #[tokio::test]
+    async fn encode_frame_into_matches_write_message_byte_for_byte() {
+        let sent =
+            mumble_proto::tcp::TextMessage { channel_id: vec![0, 4], message: "hello".into(), ..Default::default() };
+        let mut expected: Vec<u8> = Vec::new();
+        write_message(&mut expected, MessageType::TextMessage, &sent).await.unwrap();
+
+        let mut into_bytes_mut = bytes::BytesMut::new();
+        encode_frame_into(&mut into_bytes_mut, MessageType::TextMessage, &sent).unwrap();
+        let mut into_vec: Vec<u8> = Vec::with_capacity(tcp::HEADER_LEN + sent.encoded_len());
+        encode_frame_into(&mut into_vec, MessageType::TextMessage, &sent).unwrap();
+
+        assert_eq!(&into_bytes_mut[..], expected.as_slice());
+        assert_eq!(into_vec, expected);
+        assert_eq!(into_vec.capacity(), tcp::HEADER_LEN + sent.encoded_len(), "an exact reserve must not regrow");
+    }
+
+    #[test]
+    fn encode_frame_into_appends_after_existing_bytes() {
+        let mut out = bytes::BytesMut::from(&b"tail"[..]);
+        encode_frame_into(&mut out, MessageType::Ping, &mumble_proto::tcp::Ping::default()).unwrap();
+        assert_eq!(&out[..4], b"tail".as_slice());
+        assert_eq!(&out[4..6], 3u16.to_be_bytes().as_slice());
+    }
+
+    #[test]
+    fn encode_raw_frame_into_writes_the_payload_verbatim() {
+        let mut out = bytes::BytesMut::new();
+        encode_raw_frame_into(&mut out, MessageType::UdpTunnel.into(), &[0, 1, 2, 255]).unwrap();
+        assert_eq!(&out[..2], 1u16.to_be_bytes().as_slice());
+        assert_eq!(&out[2..6], 4u32.to_be_bytes().as_slice());
+        assert_eq!(&out[6..], [0u8, 1, 2, 255].as_slice());
+    }
+
+    #[test]
+    fn encoding_a_payload_above_the_protocol_maximum_appends_nothing() {
+        let payload = vec![0u8; tcp::PROTOCOL_MAX_PAYLOAD_LEN as usize + 1];
+        let mut out = bytes::BytesMut::from(&b"keep"[..]);
+        let err = encode_raw_frame_into(&mut out, 1, &payload).unwrap_err();
+        assert_eq!(err.length, payload.len());
+        assert_eq!(&out[..], b"keep".as_slice());
+
+        let big = mumble_proto::tcp::TextMessage { message: "x".repeat(payload.len()), ..Default::default() };
+        let err = encode_frame_into(&mut out, MessageType::TextMessage, &big).unwrap_err();
+        assert!(err.length > tcp::PROTOCOL_MAX_PAYLOAD_LEN as usize);
+        assert_eq!(&out[..], b"keep".as_slice());
     }
 
     #[test]

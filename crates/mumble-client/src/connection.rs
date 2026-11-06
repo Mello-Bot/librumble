@@ -17,11 +17,17 @@
 //! `Result` does the same per read, so a redundant success-carrying `Event` variant would just be
 //! `Result` reinvented one layer up.
 //!
-//! # Reading
+//! # Reading and writing
 //!
-//! Reading goes through a buffer: [`Connection::next_event`] is **cancel-safe**, so a `select!` arm that
-//! drops the future loses no byte. Incoming frames are bounded by a [`FrameLimit`] (default: the protocol
-//! maximum).
+//! Reading goes through a buffer: [`Connection::next_event`] is
+//! **cancel-safe**, so a `select!` arm that drops the future loses no byte. Incoming frames are bounded
+//! by a [`FrameLimit`] (default: the protocol maximum). Writing encodes each message into one reused
+//! buffer and writes it with a single call. Dropping a `send_*` future half-way leaves the unwritten
+//! tail in that buffer; the next `send_*` or [`Connection::flush_pending`]
+//! writes it first, so the stream never carries a torn frame. Consequences, which every `send_*` repeats:
+//! a send that was cancelled may still be delivered later, and each further cancellation while the peer
+//! is slow adds one more frame to the backlog ([`Connection::pending_len`]). Send from a task that never
+//! cancels a send where that matters.
 //!
 //! # End of the connection
 //!
@@ -29,7 +35,8 @@
 //! between frames, an EOF inside a frame, or the `UnexpectedEof` a TLS stream reports when the server
 //! drops the TCP connection without a `close_notify` (a kick, a ban or a timeout does this).
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use bytes::BytesMut;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
 use crate::message::{self, Message, MessageError};
@@ -78,6 +85,16 @@ impl ConnectionOptions {
     }
 }
 
+/// Capacity above which the write buffer is released once it has been drained.
+const WRITE_BUFFER_RELEASE_ABOVE: usize = 64 * 1024;
+
+/// Capacity of a fresh write buffer.
+const WRITE_BUFFER_INITIAL: usize = 8 * 1024;
+
+fn io_error(e: std::io::Error) -> Error {
+    MessageError::Framing(FramingError::Io(e))
+}
+
 /// Decodes the next frame of `reader` into an [`Event`]. Cancel-safe: the only `.await` is the
 /// reader's own.
 async fn next_event_from<R: AsyncRead + Unpin>(reader: &mut FrameReader, stream: &mut R) -> Result<Event, Error> {
@@ -86,6 +103,61 @@ async fn next_event_from<R: AsyncRead + Unpin>(reader: &mut FrameReader, stream:
         Ok(None) => Ok(Event::Closed),
         Err(FramingError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Event::Closed),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The reused output buffer of a writer, with the write discipline shared by [`Connection`] and
+/// [`ConnectionWriter`]: encode (synchronously) into the buffer, then drain it with one
+/// `write_all_buf` and one flush.
+///
+/// Cancel-safety: encoding happens before the first `.await` and `write_all_buf` advances the buffer
+/// by what was written, so a dropped future leaves a prefix-consistent tail that the next drain writes
+/// first.
+#[derive(Debug)]
+struct WriteBuffer {
+    out: BytesMut,
+}
+
+impl WriteBuffer {
+    fn new() -> Self {
+        Self { out: BytesMut::with_capacity(WRITE_BUFFER_INITIAL) }
+    }
+
+    fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Writes everything buffered, then flushes. Releases a buffer grown past 64 KiB once it is empty.
+    async fn drain<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) -> Result<(), Error> {
+        if !self.out.is_empty() {
+            stream.write_all_buf(&mut self.out).await.map_err(io_error)?;
+        }
+        if self.out.capacity() > WRITE_BUFFER_RELEASE_ABOVE {
+            self.out = BytesMut::with_capacity(WRITE_BUFFER_INITIAL);
+        }
+        stream.flush().await.map_err(io_error)
+    }
+
+    /// Encodes `message` after any pending tail and writes it.
+    async fn send<W: AsyncWrite + Unpin, M: prost::Message>(
+        &mut self,
+        stream: &mut W,
+        message_type: MessageType,
+        message: &M,
+    ) -> Result<(), Error> {
+        message::encode_frame_into(&mut self.out, message_type, message).map_err(FramingError::from)?;
+        self.drain(stream).await
+    }
+
+    /// Like [`WriteBuffer::send`] for an opaque payload.
+    async fn send_payload<W: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut W,
+        type_id: u16,
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        message::encode_raw_frame_into(&mut self.out, type_id, payload).map_err(FramingError::from)?;
+        self.drain(stream).await
     }
 }
 
@@ -99,17 +171,19 @@ async fn next_event_from<R: AsyncRead + Unpin>(reader: &mut FrameReader, stream:
 /// crate deliberately never calls `TcpStream::connect` itself (see the `live_compat` example, which
 /// owns that step), keeping `mumble-client`'s own dependency footprint transport-agnostic.
 ///
-/// `Debug` prints the buffered length and the frame limit, never buffered contents (they can hold message
+/// `Debug` prints buffer lengths and the frame limit, never buffered contents (they can hold message
 /// text).
 pub struct Connection<S> {
     stream: S,
     reader: FrameReader,
+    write: WriteBuffer,
 }
 
 impl<S> std::fmt::Debug for Connection<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
             .field("buffered_len", &self.reader.buffered_len())
+            .field("pending_len", &self.write.len())
             .field("frame_limit", &self.reader.limit())
             .finish_non_exhaustive()
     }
@@ -140,7 +214,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ) -> Result<(Self, HandshakeOutcome), HandshakeError> {
         let mut reader = FrameReader::new(options.frame_limit);
         let outcome = handshake::perform_buffered_handshake(&mut stream, &mut reader, client_info, credentials).await?;
-        Ok((Connection { stream, reader }, outcome))
+        Ok((Connection { stream, reader, write: WriteBuffer::new() }, outcome))
     }
 
     /// Reads and decodes exactly one incoming item: either the next control message, or `Closed` if
@@ -173,23 +247,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// every [`ping::PING_INTERVAL`], e.g. via a `tokio::time::interval` alongside `next_event` in a
     /// `select!` loop — `Connection` doesn't run its own timer, per §10's point that timeout/interval
     /// concerns become plain caller-side `Duration`s in an async model, not callbacks this type polls.
+    ///
+    /// Cancellation: see the module docs; a cancelled send may still be delivered later.
     pub async fn send_ping(&mut self, timestamp: u64, stats: &PingStats) -> Result<(), Error> {
-        ping::send_ping(&mut self.stream, timestamp, stats).await
+        let ping = ping::build_ping_message(timestamp, stats);
+        self.write.send(&mut self.stream, MessageType::Ping, &ping).await
     }
 
     /// Sends a `TextMessage` (§4.3) — one of the handful of actions this port treats as always
     /// read-only-safe-adjacent (chat), unlike channel/user state mutation which this crate doesn't
     /// build convenience wrappers for at all (§10: no business-logic layer beyond the wire protocol
     /// itself; a caller sends any other outgoing message type via `send_raw`).
+    ///
+    /// Cancellation: see the module docs; a cancelled send may still be delivered later.
     pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), Error> {
-        message::write_message(&mut self.stream, MessageType::TextMessage, message).await
+        self.write.send(&mut self.stream, MessageType::TextMessage, message).await
     }
 
     /// Encodes and sends any other outgoing control message by its wire type — the escape hatch for
     /// every message this type has no dedicated `send_*` helper for, so `Connection` never needs to
     /// grow one-off wrappers for the rest of the 27-entry catalog (§4.3) to stay a complete client.
+    ///
+    /// Cancellation: see the module docs; a cancelled send may still be delivered later.
     pub async fn send_raw<M: prost::Message>(&mut self, message_type: MessageType, message: &M) -> Result<(), Error> {
-        message::write_message(&mut self.stream, message_type, message).await
+        self.write.send(&mut self.stream, message_type, message).await
     }
 
     /// Sends `payload` as a TCP `UDPTunnel` message (§4.2 ID 1, `MessageType::UdpTunnel`) — the raw
@@ -197,18 +278,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// UDP socket (§5.1's `voice`/`udp` modules already produce transport-agnostic bytes for exactly
     /// this reason), wrapped in the ordinary TCP frame header instead of sent as a datagram. Unlike
     /// every other outgoing message this type sends, the tunnel payload is not a protobuf message at
-    /// all, so this bypasses `send_raw`'s `M: prost::Message` bound and calls the lower-level frame
-    /// writer directly. Deciding *when* to tunnel instead of using UDP (`udp::UdpFallbackPolicy`) is the
-    /// caller's job — this only performs whichever transport it decides on.
+    /// all, so this bypasses `send_raw`'s `M: prost::Message` bound and writes the frame directly.
+    /// Deciding *when* to tunnel instead of using UDP (`udp::UdpFallbackPolicy`) is the caller's job —
+    /// this only performs whichever transport it decides on.
     ///
     /// A payload above [`crate::tcp::PROTOCOL_MAX_PAYLOAD_LEN`] is refused with
     /// [`FramingError::PayloadTooLarge`] and nothing is written.
+    ///
+    /// Cancellation: see the module docs; a cancelled send may still be delivered later.
     pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), Error> {
-        Ok(crate::tcp::write_frame(&mut self.stream, MessageType::UdpTunnel.into(), payload).await?)
+        self.write.send_payload(&mut self.stream, MessageType::UdpTunnel.into(), payload).await
+    }
+
+    /// Writes whatever a cancelled `send_*` left unwritten, then flushes the stream.
+    pub async fn flush_pending(&mut self) -> Result<(), Error> {
+        self.write.drain(&mut self.stream).await
+    }
+
+    /// Bytes encoded but not yet written to the stream: the tail of a cancelled `send_*`, or the
+    /// backlog when several were cancelled. Zero after every send that completed.
+    pub fn pending_len(&self) -> usize {
+        self.write.len()
     }
 
     /// Unwraps back to the underlying stream (e.g. to shut it down explicitly, or hand it off).
-    /// Bytes read from the stream but not yet returned by `next_event` are discarded. Dropping a `Connection` instead simply drops the stream, which
+    /// Bytes read from the stream but not yet returned by `next_event`, and bytes of a cancelled send
+    /// not yet written, are discarded. Dropping a `Connection` instead simply drops the stream, which
     /// is a clean disconnect for both `tokio::net::TcpStream` and `TlsStream`.
     pub fn into_inner(self) -> S {
         self.stream
@@ -218,13 +313,87 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::pin::{pin, Pin};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use tokio::io::{AsyncWriteExt, DuplexStream};
+    use tokio::io::{DuplexStream, ReadBuf};
 
     use super::*;
     use crate::tcp;
     use crate::test_support::{client_info, credentials};
+
+    /// A stream wrapper over a duplex half that counts write calls and can be switched to accept one
+    /// byte per successful `poll_write` with a `Pending` (after waking) in between, so a send future
+    /// can be dropped at every byte boundary of a frame.
+    struct Wire {
+        inner: DuplexStream,
+        trickle: Arc<AtomicBool>,
+        write_calls: Arc<AtomicUsize>,
+        stall_next: bool,
+    }
+
+    #[derive(Clone)]
+    struct Controls {
+        trickle: Arc<AtomicBool>,
+        write_calls: Arc<AtomicUsize>,
+    }
+
+    impl Controls {
+        fn trickle(&self, on: bool) {
+            self.trickle.store(on, Ordering::SeqCst);
+        }
+
+        fn write_calls(&self) -> usize {
+            self.write_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wire {
+        fn new(inner: DuplexStream) -> (Self, Controls) {
+            let controls = Controls { trickle: Arc::default(), write_calls: Arc::default() };
+            let wire = Self {
+                inner,
+                trickle: Arc::clone(&controls.trickle),
+                write_calls: Arc::clone(&controls.write_calls),
+                stall_next: false,
+            };
+            (wire, controls)
+        }
+    }
+
+    impl AsyncRead for Wire {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Wire {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            if self.trickle.load(Ordering::SeqCst) {
+                if std::mem::take(&mut self.stall_next) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.stall_next = true;
+                self.write_calls.fetch_add(1, Ordering::SeqCst);
+                let one = &buf[..buf.len().min(1)];
+                return Pin::new(&mut self.inner).poll_write(cx, one);
+            }
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
 
     /// A frame as the wire carries it, built without the crate's own encoder.
     fn encoded<M: prost::Message>(message_type: MessageType, message: &M) -> Vec<u8> {
@@ -267,6 +436,29 @@ mod tests {
         });
         let (connection, _) = Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap();
         (connection, server.await.unwrap())
+    }
+
+    /// Like [`handshaken`] over a [`Wire`] so writes can be counted and trickled.
+    async fn handshaken_wire() -> (Connection<Wire>, DuplexStream, Controls) {
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 20);
+        let (wire, controls) = Wire::new(client_io);
+        let server = tokio::spawn(async move {
+            serve_handshake(&mut server_io, &[]).await;
+            server_io
+        });
+        let (connection, _) = Connection::from_stream(wire, &client_info(), &credentials()).await.unwrap();
+        (connection, server.await.unwrap(), controls)
+    }
+
+    /// Polls `future` `polls` times with a no-op waker, then drops it.
+    fn poll_then_drop<F: std::future::Future>(future: F, polls: usize) {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            if future.as_mut().poll(&mut cx).is_ready() {
+                return;
+            }
+        }
     }
 
     fn text(message: &str) -> mumble_proto::tcp::TextMessage {
@@ -583,15 +775,26 @@ mod tests {
 
     #[tokio::test]
     async fn debug_shows_lengths_not_contents() {
-        let (mut connection, mut server_io) = handshaken(1 << 16).await;
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+        let (wire, controls) = Wire::new(client_io);
+        let server = tokio::spawn(async move {
+            serve_handshake(&mut server_io, &[]).await;
+            server_io
+        });
+        let (mut connection, _) = Connection::from_stream(wire, &client_info(), &credentials()).await.unwrap();
+        let mut server_io = server.await.unwrap();
 
         // Buffered input: a partial frame whose bytes contain a marker.
         let bytes = encoded(MessageType::TextMessage, &text("SECRET-INBOUND-MARKER"));
         server_io.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_millis(50), connection.next_event()).await;
+        // Pending output: a cancelled send holding another marker.
+        controls.trickle(true);
+        poll_then_drop(connection.send_text_message(&text("SECRET-OUTBOUND-MARKER")), 1);
 
         let shown = format!("{connection:?}");
         assert!(shown.contains(&format!("buffered_len: {}", bytes.len() - 1)), "{shown}");
+        assert!(shown.contains(&format!("pending_len: {}", connection.pending_len())), "{shown}");
         assert!(shown.contains("frame_limit"), "{shown}");
         assert!(!shown.contains("MARKER") && !shown.contains("83, 69, 67"), "{shown}");
     }
@@ -603,5 +806,151 @@ mod tests {
         let options = options.with_frame_limit(FrameLimit::MIN);
         assert_eq!(options, ConnectionOptions::default().with_frame_limit(FrameLimit::MIN));
         assert_ne!(options, ConnectionOptions::default());
+    }
+
+    // ---- buffered writer (L6) ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn each_message_is_written_with_a_single_write_call() {
+        let (mut connection, mut server_io, controls) = handshaken_wire().await;
+        let before = controls.write_calls();
+
+        connection.send_ping(1, &PingStats::default()).await.unwrap();
+        assert_eq!(controls.write_calls() - before, 1);
+        connection.send_text_message(&text("hello")).await.unwrap();
+        assert_eq!(controls.write_calls() - before, 2);
+        connection.send_udp_tunnel(&[1, 2, 3]).await.unwrap();
+        assert_eq!(controls.write_calls() - before, 3);
+        connection.send_raw(MessageType::Ping, &mumble_proto::tcp::Ping::default()).await.unwrap();
+        assert_eq!(controls.write_calls() - before, 4);
+        assert_eq!(connection.pending_len(), 0);
+
+        let types: Vec<u16> = [
+            tcp::read_frame(&mut server_io).await.unwrap().type_id,
+            tcp::read_frame(&mut server_io).await.unwrap().type_id,
+            tcp::read_frame(&mut server_io).await.unwrap().type_id,
+            tcp::read_frame(&mut server_io).await.unwrap().type_id,
+        ]
+        .into();
+        assert_eq!(types, [3, 11, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn the_handshake_sends_the_password_in_authenticate() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let auth = serve_handshake(&mut server_io, &[]).await;
+            (server_io, auth)
+        });
+        let credentials = Credentials {
+            username: "alice".into(),
+            password: Some("hunter2-secret".into()),
+            tokens: vec!["token-secret".into()],
+        };
+        let (connection, _) = Connection::from_stream(client_io, &client_info(), &credentials).await.unwrap();
+        let (_server_io, auth) = server.await.unwrap();
+
+        assert_eq!(auth.password.as_deref(), Some("hunter2-secret"));
+        assert_eq!(auth.tokens, ["token-secret"]);
+        assert_eq!(auth.opus, Some(true));
+        // The reused buffer never held the secret frame.
+        assert_eq!(connection.pending_len(), 0);
+        assert!(!format!("{connection:?}").contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_send_does_not_tear_the_stream() {
+        let (mut connection, mut server_io, controls) = handshaken_wire().await;
+        let long = text(&"long text ".repeat(20));
+
+        controls.trickle(true);
+        poll_then_drop(connection.send_text_message(&long), 1);
+        let tail = connection.pending_len();
+        assert!(tail > 0, "the first byte per poll leaves a tail");
+
+        // The next send writes the tail first, then its own frame.
+        connection.send_ping(77, &PingStats::default()).await.unwrap();
+        assert_eq!(connection.pending_len(), 0);
+
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::TextMessage(received) => assert_eq!(received, long),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::Ping(ping) => assert_eq!(ping.timestamp, Some(77)),
+            other => panic!("expected Ping, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_cancelled_at_any_byte_boundary_never_tears_the_stream() {
+        let long = text("cancel me anywhere");
+        let frame_len = encoded(MessageType::TextMessage, &long).len();
+        for polls in 1..=(2 * frame_len + 2) {
+            let (mut connection, mut server_io, controls) = handshaken_wire().await;
+            controls.trickle(true);
+            poll_then_drop(connection.send_text_message(&long), polls);
+            connection.send_ping(5, &PingStats::default()).await.unwrap();
+
+            // Whatever prefix of the first frame was written, both frames decode in order.
+            assert!(matches!(message::read_message(&mut server_io).await.unwrap(), Message::TextMessage(_)));
+            assert!(matches!(message::read_message(&mut server_io).await.unwrap(), Message::Ping(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_pending_writes_a_cancelled_tail() {
+        let (mut connection, mut server_io, controls) = handshaken_wire().await;
+        controls.trickle(true);
+        poll_then_drop(connection.send_text_message(&text("flush me")), 1);
+        assert!(connection.pending_len() > 0);
+
+        connection.flush_pending().await.unwrap();
+        assert_eq!(connection.pending_len(), 0);
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::TextMessage(received) => assert_eq!(received.message, "flush me"),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_refuses_payload_above_protocol_max_and_writes_nothing() {
+        let (mut connection, _server_io, controls) = handshaken_wire().await;
+        let before = controls.write_calls();
+
+        let too_big = vec![0u8; tcp::PROTOCOL_MAX_PAYLOAD_LEN as usize + 1];
+        let err = connection.send_udp_tunnel(&too_big).await.unwrap_err();
+        assert!(
+            matches!(err, MessageError::Framing(FramingError::PayloadTooLarge(n)) if n == tcp::PROTOCOL_MAX_PAYLOAD_LEN + 1)
+        );
+        let big_text = mumble_proto::tcp::TextMessage { message: "x".repeat(too_big.len()), ..Default::default() };
+        let err = connection.send_text_message(&big_text).await.unwrap_err();
+        assert!(matches!(err, MessageError::Framing(FramingError::PayloadTooLarge(_))));
+
+        assert_eq!(controls.write_calls(), before, "nothing may reach the stream");
+        assert_eq!(connection.pending_len(), 0, "nothing may be left in the buffer");
+        connection.send_ping(1, &PingStats::default()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_write_buffer_is_released_after_a_large_frame() {
+        let (mut connection, mut server_io) = handshaken(1 << 20).await;
+        let payload = vec![7u8; 200 * 1024];
+        connection.send_udp_tunnel(&payload).await.unwrap();
+
+        assert_eq!(connection.pending_len(), 0);
+        assert!(connection.write.out.capacity() <= WRITE_BUFFER_INITIAL, "a large buffer must not be kept");
+        assert_eq!(tcp::read_frame(&mut server_io).await.unwrap().payload.len(), payload.len());
+        // A small frame reuses the buffer without regrowing it.
+        connection.send_ping(1, &PingStats::default()).await.unwrap();
+        assert!(connection.write.out.capacity() <= WRITE_BUFFER_INITIAL);
+    }
+
+    #[tokio::test]
+    async fn sending_on_a_closed_stream_is_an_io_error() {
+        let (mut connection, server_io) = handshaken(4096).await;
+        drop(server_io);
+        let err = connection.send_ping(1, &PingStats::default()).await.unwrap_err();
+        assert!(matches!(err, MessageError::Framing(FramingError::Io(_))));
     }
 }

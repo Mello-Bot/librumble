@@ -9,10 +9,11 @@
 //! timeout-callback mechanism in an async model — wrap `perform_handshake` in
 //! `tokio::time::timeout(...)` at the call site instead.
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 use crate::message::{self, Message, MessageError};
-use crate::tcp::{FrameReader, FramingError, MessageType};
+use crate::tcp::{FrameReader, FramingError, MessageType, HEADER_LEN};
 
 /// The `version_v2` wire blob's bit layout, confirmed against upstream `mumble/src/Version.h:24-42`
 /// and `libmumble/include/mumble/Types.hpp:79-103` (same layout; the fork calls the fourth field
@@ -219,13 +220,26 @@ impl<S: AsyncRead + Unpin> MessageSource for BufferedSource<'_, S> {
 }
 
 /// Sends `Version` then `Authenticate` without waiting for the server (§6.1 point 2).
+///
+/// `Authenticate` carries the password and tokens, so it is encoded into a buffer of its exact size that
+/// is zeroed on drop, never into a buffer that outlives the handshake.
 async fn send_handshake_messages<S: AsyncWrite + Unpin>(
     stream: &mut S,
     client_info: &ClientInfo,
     credentials: &Credentials,
 ) -> Result<(), MessageError> {
-    message::write_message(stream, MessageType::Version, &build_version_message(client_info)).await?;
-    message::write_message(stream, MessageType::Authenticate, &build_authenticate_message(credentials)).await
+    let version = build_version_message(client_info);
+    let mut frame = Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&version));
+    message::encode_frame_into(&mut frame, MessageType::Version, &version).map_err(FramingError::from)?;
+    stream.write_all(&frame).await.map_err(FramingError::from)?;
+
+    let authenticate = build_authenticate_message(credentials);
+    let mut secret_frame = Zeroizing::new(Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&authenticate)));
+    message::encode_frame_into(&mut *secret_frame, MessageType::Authenticate, &authenticate)
+        .map_err(FramingError::from)?;
+    stream.write_all(&secret_frame).await.map_err(FramingError::from)?;
+    stream.flush().await.map_err(FramingError::from)?;
+    Ok(())
 }
 
 /// Reads messages from `source` until `Reject` (`Err`) or `ServerSync` (`Ok`, §6.1 point 5).
