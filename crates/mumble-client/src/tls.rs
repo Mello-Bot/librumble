@@ -92,6 +92,14 @@ pub fn client_config() -> ClientConfig {
 /// material beyond what the returned config holds, so a process builds one config per identity, wraps it
 /// in an `Arc` and passes it to [`connect_with_config`] for every connection.
 ///
+/// # Key material
+///
+/// The key is moved into rustls, which parses it into the provider's own signing key and then drops the
+/// DER bytes without zeroing them (`rustls-pki-types` offers a `Zeroize` implementation for the key type
+/// but no zeroing on drop). This crate keeps no copy and cannot zero what it no longer owns, so that
+/// freed DER copy is a known residual. A caller that must limit the lifetime of its own copy (the
+/// bytes it parsed the key from) zeroes that source buffer itself.
+///
 /// # Errors
 ///
 /// The `rustls::Error` the provider reports when the key cannot be parsed or does not match the
