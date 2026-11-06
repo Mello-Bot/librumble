@@ -1505,6 +1505,10 @@ mod tests {
         let (mut client, server) = session_pair(Some(&modern_server_version()));
         let payload = tunnel_payload_of(&mut client, &sine_wave_i16(FRAME_SAMPLES_20MS), 4, true);
         let iv = server.crypt_state().encrypt_iv();
+        let counters = |s: &VoiceSession| {
+            (s.crypt_state().good(), s.crypt_state().late(), s.crypt_state().lost(), s.crypt_state().resync())
+        };
+        let before = counters(&server);
 
         match server.decode_tunnel_packet_raw(&payload).unwrap() {
             RawVoiceEvent::Audio { frame_number, context, opus_data, is_terminator, .. } => {
@@ -1516,8 +1520,7 @@ mod tests {
             other => panic!("expected Audio, got {other:?}"),
         }
         assert_eq!(server.crypt_state().encrypt_iv(), iv);
-        assert_eq!(server.crypt_state().good(), 0);
-        assert_eq!(server.crypt_state().resync(), 0);
+        assert_eq!(counters(&server), before);
 
         let ping = udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 99, ..Default::default() }));
         assert_eq!(server.decode_tunnel_packet_raw(&ping).unwrap(), RawVoiceEvent::Ping { timestamp: 99 });
