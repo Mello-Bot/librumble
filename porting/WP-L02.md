@@ -1,8 +1,9 @@
 # WP-L02: plaintext TCP-tunnel voice, bot client type, lenient decoding
 
 ## Status
-Code complete (T0-T5) on the work branch. T6 (check against a real Murmur server) is run separately and is
-not part of this log yet.
+Complete: T0-T6 are done on the work branch (T6, the check against a real Murmur server, passed 12 of 12).
+Open: `cargo test -p rumble net::bridge` has not been run (it cannot link here); the analysis below shows its
+outcome cannot change, and the run is carried to WP-R02.
 
 ## Goal
 Three additive changes that a bot built on `mumble-client` needs: voice inside a TCP `UDPTunnel` message is
@@ -35,7 +36,15 @@ no stability guarantee.
   group and field number 0 still return the original decode error (rumble's `Ping` test frame `ff ff` and
   `read_message_surfaces_decode_errors_for_known_types` are unchanged).
 - Both Opus encoders give libopus 960 bytes instead of the 4000-byte scratch, so a frame never exceeds 1024
-  bytes. Bitrates above 384 kb/s at 20 ms are limited by libopus; rumble's bitrates are far below.
+  bytes. The 960-byte cap binds from `960 * 8 / frame duration`: 384 kb/s at 20 ms, 192 kb/s at 40 ms and
+  128 kb/s at 60 ms.
+- **This changes rumble's behaviour at its pin, at high bitrates with long frames.** rumble's custom quality
+  accepts up to 192 kb/s and frames of 40 and 60 ms. At 60 ms and 129-192 kb/s, and at 40 ms and 192 kb/s,
+  a frame used to be larger than 960 bytes (about 1440 bytes at 192 kb/s and 60 ms), so the UDP datagram
+  exceeded 1024 bytes and Murmur dropped it silently: the voice never arrived. Now libopus fits the frame
+  into 960 bytes, so the packet is delivered at about 128 kb/s (60 ms). This is a fix, but a behaviour change
+  that a user of those settings will notice (audio that was silent now plays, at a lower bitrate than set).
+  Record it for WP-R02.
 - `Regular` handshakes are byte-identical to the base commit; `Bot` adds one field.
 - The existing UDP decoders `decode_packet[_raw]` are unchanged; only the new tunnel decoders reject payloads
   of one byte or less and `Audio` without `opus_data`.
@@ -112,5 +121,24 @@ immediately.
 - **WP-R02**: rumble's confirm-first UDP policy and its encrypted tunnel are wrong; move rumble to
   `encode_tunnel_audio_frame_into` and `decode_tunnel_packet` and bump its librumble pin.
 - **WP-B01 B13**: move the bot's pin to the last commit of this work package; clamp the Opus bitrate at
-  384 kb/s at 20 ms.
-- Run `cargo test -p rumble net::bridge` where `libxkbcommon` is available (see above).
+  `MAX_OPUS_PAYLOAD * 8 / frame duration` (384 kb/s at 20 ms, less for longer frames) rather than a fixed
+  384 kb/s if the bot can use frames longer than 20 ms. Set a `FrameLimit` well below the protocol maximum,
+  because repairing a hostile frame costs more than decoding it strictly (see the code-review fixes).
+- Run `cargo test -p rumble net::bridge` where `libxkbcommon` is available (see above). Analysis: its `Ping`
+  payload `ff ff` fails `decode_varint` in `lenient::rewrite`, so `repair` returns `None` and the original
+  decode error is returned; the test's outcome cannot change.
+- **WP-R02**: the 960-byte cap changes rumble's behaviour at high bitrate with 40/60 ms frames (see
+  "Behaviour changes for consumers").
+
+## Code-review fixes
+Fixes of `docs/plans/WP-L02-librumble-tunnel-and-decoding.code-review.md` (of the `near` repository), after
+`ff393bd`:
+
+| Finding | Fix |
+| --- | --- |
+| m-1 | `MAX_UDP_PACKET_SIZE` bounds the encrypted datagram (plaintext plus the 4-byte header): documentation, `debug_assert!` and `udp_frame_respects_opus_cap` |
+| m-2 | Behaviour change recorded above |
+| m-3 | `repaired_decodes` documentation: an unknown group is not a repair reason |
+| m-4 | U+FFFD replacements are written straight into the output in one pass, and the output buffer is created at the first change; hostile 8 MiB `TextMessage` 101 ms to 82-85 ms (release build, scratch test), other cases unchanged within noise or 12% faster |
+| m-5 | `l02_check`: UDP socket bound to the server's address family, exact comment check, a missing SuperUser password is `SKIP` |
+| n-1, n-3, n-4, n-5, n-6, n-7 | assertion removed; group scan refuses the 100th level like prost; all four crypt counters checked; encode scratch is `MAX_OPUS_PAYLOAD` bytes; tunnel-ping documentation; this log |
