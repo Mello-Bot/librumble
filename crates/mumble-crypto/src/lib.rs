@@ -11,8 +11,8 @@
 //! resync/history/wire-framing layer (§7.5) is protocol/session state, not a crypto primitive — it
 //! belongs in, and is implemented by, `mumble-client` (STEP_6.md).
 
-use aes::Aes128;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::Aes128;
 use subtle::ConstantTimeEq;
 
 pub const BLOCK_SIZE: usize = 16;
@@ -349,8 +349,11 @@ mod tests {
 
         // Authentication still succeeds (the mitigation adjusts checksum consistently), but the
         // recovered bytes differ from the original by exactly bit 0 of byte 16.
-        assert_ne!(decrypted, plaintext, "the mitigation should have flipped a bit -- if this now matches, either \
-            the mitigation stopped triggering or stopped being lossy, both worth investigating");
+        assert_ne!(
+            decrypted, plaintext,
+            "the mitigation should have flipped a bit -- if this now matches, either \
+            the mitigation stopped triggering or stopped being lossy, both worth investigating"
+        );
         let mut expected = plaintext.clone();
         expected[16] ^= 1;
         assert_eq!(decrypted, expected);

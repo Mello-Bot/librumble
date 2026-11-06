@@ -126,7 +126,9 @@ impl<'a> VarintReader<'a> {
             (tmp & 0x3F) << 8 | self.next_byte()?
         } else if (tmp & 0xF0) == 0xF0 {
             match tmp & 0xFC {
-                0xF0 => self.next_byte()? << 24 | self.next_byte()? << 16 | self.next_byte()? << 8 | self.next_byte()?,
+                0xF0 => {
+                    self.next_byte()? << 24 | self.next_byte()? << 16 | self.next_byte()? << 8 | self.next_byte()?
+                }
                 0xF4 => {
                     self.next_byte()? << 56
                         | self.next_byte()? << 48
@@ -633,13 +635,8 @@ mod tests {
         assert_eq!(short.len(), 12);
         assert_eq!(parse_legacy_ping(&short), Some(LegacyPing::Short { version_blob: 0, timestamp: 123 }));
 
-        let full = LegacyPing::Full {
-            version_blob: 0,
-            timestamp: 123,
-            sessions: 4,
-            max_sessions: 100,
-            max_bandwidth: 72000,
-        };
+        let full =
+            LegacyPing::Full { version_blob: 0, timestamp: 123, sessions: 4, max_sessions: 100, max_bandwidth: 72000 };
         let encoded = encode_legacy_ping(&full);
         assert_eq!(encoded.len(), 24);
         assert_eq!(parse_legacy_ping(&encoded), Some(full));
