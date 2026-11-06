@@ -474,12 +474,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.write.send(&mut self.stream, &self.limits, message_type, message).await
     }
 
-    /// Sends `payload` as a TCP `UDPTunnel` message (§4.2 ID 1, `MessageType::UdpTunnel`) — the raw
-    /// encrypted voice packet bytes verbatim, byte-for-byte identical to what would go out over a real
-    /// UDP socket (§5.1's `voice`/`udp` modules already produce transport-agnostic bytes for exactly
-    /// this reason), wrapped in the ordinary TCP frame header instead of sent as a datagram. Unlike
-    /// every other outgoing message this type sends, the tunnel payload is not a protobuf message at
-    /// all, so this bypasses `send_raw`'s `M: OutgoingMessage` bound and writes the frame directly.
+    /// Sends `payload` as a TCP `UDPTunnel` message (§4.2 ID 1, `MessageType::UdpTunnel`): the payload
+    /// bytes verbatim, wrapped in the ordinary TCP frame header. The tunnel payload is not a protobuf
+    /// message, so this bypasses `send_raw`'s `M: OutgoingMessage` bound and writes the frame directly.
+    ///
+    /// **The payload is a plaintext UDP-format packet**, as produced by
+    /// [`VoiceSession::encode_tunnel_audio_frame_into`](crate::voice::VoiceSession::encode_tunnel_audio_frame_into),
+    /// not the OCB2-encrypted output of `encode_audio_frame` (TCP is already inside TLS, and the server
+    /// decodes tunnel payloads without decryption). The server silently drops a payload larger than
+    /// [`MAX_UDP_PACKET_SIZE`](crate::voice::MAX_UDP_PACKET_SIZE) or of one byte or less.
+    ///
+    /// How the server picks the path of the voice it sends back (`Server.cpp:1093, 1032, 1789`):
+    /// - it uses UDP only if it knows a UDP address of the client and its UDP flag is set;
+    /// - the UDP address is unknown until the client's first UDP packet;
+    /// - one tunnelled audio packet from the client clears the UDP flag, after which the server tunnels
+    ///   voice to the client as well;
+    /// - only UDP *audio* from the client sets the flag again; UDP pings do not.
+    ///
     /// Deciding *when* to tunnel instead of using UDP (`udp::UdpFallbackPolicy`) is the caller's job —
     /// this only performs whichever transport it decides on.
     ///
@@ -617,7 +628,8 @@ impl<W: AsyncWrite + Unpin> ConnectionWriter<W> {
         self.write.send(&mut self.stream, &self.limits, message_type, message).await
     }
 
-    /// Sends `payload` as a TCP `UDPTunnel` message; see [`Connection::send_udp_tunnel`].
+    /// Sends `payload` as a TCP `UDPTunnel` message; the payload is a plaintext packet, see
+    /// [`Connection::send_udp_tunnel`].
     pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), SendError> {
         self.write.send_payload(&mut self.stream, MessageType::UdpTunnel.into(), payload).await
     }

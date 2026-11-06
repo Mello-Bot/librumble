@@ -15,6 +15,16 @@
 //! responsibility as `Connection` not calling `TcpStream::connect` itself. See this module's tests for
 //! a real two-`UdpSocket` round trip demonstrating the intended usage loop end to end.
 //!
+//! ## UDP is encrypted, the TCP tunnel is not
+//! `encode_audio_frame`, `encode_ping`, `decode_packet` and `decode_packet_raw` are for the **UDP
+//! socket only**: they OCB2-encrypt and decrypt. A `UDPTunnel` payload is plaintext: upstream copies
+//! it unencrypted into the message and the server decodes it without decryption
+//! (`ServerHandler.cpp:333-353, 674-684`; `Server.cpp:1780-1800`), because TCP is already inside TLS.
+//! Use `encode_tunnel_audio_frame_into`, `decode_tunnel_packet_raw` and `decode_tunnel_packet` for it.
+//! The tunnel functions never touch the crypto state. An encrypted packet and a plaintext one cannot be
+//! told apart reliably (an OCB2 packet starts with an IV byte that is `0` or `1` in 2 of 256 cases, and
+//! prost accepts many byte strings as an `Audio`), so the transport decides which decoder applies.
+//!
 //! ## Wire-format mode is decided once per session, not per packet
 //! PORTING.md §5.1 frames detection as "per-packet, not a persistent mode," describing `libmumble`'s
 //! own low-level `Peer.cpp` heuristic (which has no access to a negotiated protocol version at all).
@@ -41,7 +51,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
 
 use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
@@ -53,9 +63,21 @@ use crate::voice_crypto::{DecryptError, EncryptError, VoiceCryptState};
 /// so decode buffers never truncate a legitimately large frame, not a tuned/typical value (Mumble
 /// itself typically uses 10-60ms frames).
 const MAX_OPUS_FRAME_SAMPLES: usize = (codec::SAMPLE_RATE as usize / 1000) * 120;
-/// A generous upper bound for one encoded Opus frame's byte size — Mumble's actual frames are far
-/// smaller (tens to low hundreds of bytes) but this avoids the encoder ever truncating output.
+/// Size of the Opus encode scratch buffer, generous so the encoder is never starved; the part of it
+/// handed to the encoder is [`MAX_OPUS_PAYLOAD`].
 const MAX_OPUS_PACKET_BYTES: usize = 4000;
+
+/// The largest UDP-format voice packet (type byte plus protobuf) a Murmur server accepts, whether
+/// tunnelled over TCP or sent over UDP before encryption (`MumbleProtocol.h:68`). A larger tunnel
+/// payload is dropped by the server without any reply.
+pub const MAX_UDP_PACKET_SIZE: usize = 1024;
+
+/// The largest Opus payload of one frame, as the official client's encode buffer
+/// (`AudioInput.h:197`). Both encoders of [`VoiceSession`] hand the Opus encoder this much space, so a
+/// bitrate above `MAX_OPUS_PAYLOAD * 8 / frame duration` (384 kb/s at 20 ms) is silently limited by
+/// libopus. With the other fields of an `Audio` message the packet stays below
+/// [`MAX_UDP_PACKET_SIZE`] (at most 984 bytes).
+pub const MAX_OPUS_PAYLOAD: usize = 960;
 
 /// §5.1's two UDP wire formats, resolved once per session (see module docs for why not per-packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +397,8 @@ pub struct VoiceSession {
     /// Same reasoning as `opus_decode_scratch`, for [`Self::encode_audio_frame`]'s Opus-encode target
     /// ([`MAX_OPUS_PACKET_BYTES`]).
     opus_encode_scratch: Vec<u8>,
+    /// The `opus_data` buffer that [`Self::encode_tunnel_audio_frame_into`] moves through its message.
+    tunnel_payload: Vec<u8>,
 }
 
 impl VoiceSession {
@@ -397,6 +421,7 @@ impl VoiceSession {
                 format: wire_format_for(server_version),
                 opus_decode_scratch: vec![0i16; MAX_OPUS_FRAME_SAMPLES],
                 opus_encode_scratch: vec![0u8; MAX_OPUS_PACKET_BYTES],
+                tunnel_payload: Vec::new(),
             }),
             CryptSetupUpdate::ServerInitiatedDecryptIvResync { .. } | CryptSetupUpdate::UnexpectedShape => {
                 Err(VoiceSessionError::NotAnInitialKeyExchange)
@@ -457,12 +482,13 @@ impl VoiceSession {
         self.encoder.set_preset(preset)
     }
 
-    /// Encodes `pcm` (mono, `Encoder::channels()`-interleaved) as one outgoing Opus/`Audio` frame and
-    /// OCB2-encrypts it, ready to send as a UDP datagram or a TCP `UDPTunnel` payload (identical bytes
-    /// either way, §5.1 — the caller decides which transport and, in the tunnel case, wraps this in a
-    /// `Message::UdpTunnel`/`MessageType::UdpTunnel` frame via `Connection::send_raw`... actually via
-    /// the raw `tcp`/`message` layer, since `UdpTunnel`'s payload is these exact bytes verbatim, not a
-    /// `prost::Message` — see `message::Message::UdpTunnel`'s docs).
+    /// Encodes `pcm` (`Encoder::channels()`-interleaved) as one outgoing Opus/`Audio` frame and
+    /// OCB2-encrypts it, ready to send as a **UDP datagram**.
+    ///
+    /// The result is encrypted and therefore **not** a valid `UDPTunnel` payload: tunnel voice through
+    /// TCP with [`Self::encode_tunnel_audio_frame_into`].
+    ///
+    /// The Opus payload is at most [`MAX_OPUS_PAYLOAD`] bytes.
     ///
     /// `target`: 0 = normal talking, `2^5 - 1` = server loopback, anything else a previously-registered
     /// `VoiceTarget` (§4.3). `sender_session` is deliberately not a parameter — proto3's default `0` is
@@ -478,9 +504,7 @@ impl VoiceSession {
             return Err(VoiceSessionError::LegacySendingNotSupported);
         }
 
-        self.opus_encode_scratch.resize(MAX_OPUS_PACKET_BYTES, 0);
-        let len = self.encoder.encode_i16(pcm, &mut self.opus_encode_scratch)?;
-
+        let len = self.encode_opus(pcm)?;
         let audio = mumble_proto::udp::Audio {
             header: Some(mumble_proto::udp::audio::Header::Target(target)),
             frame_number,
@@ -489,7 +513,65 @@ impl VoiceSession {
             ..Default::default()
         };
         let plaintext = udp::encode(&udp::UdpMessage::Audio(audio));
+        debug_assert!(plaintext.len() <= MAX_UDP_PACKET_SIZE);
         Ok(self.crypt.encrypt(&plaintext)?.into())
+    }
+
+    /// Encodes `pcm` as one Opus `Audio` frame **without encryption**, for a TCP `UDPTunnel` message, and
+    /// appends it to `out`.
+    ///
+    /// One call produces one tunnel payload: the caller sends exactly the bytes appended by one call
+    /// (two payloads in one buffer would be merged by protobuf, losing a frame), for example with
+    /// `Connection::send_udp_tunnel`. On error `out` is left exactly as it was. The crypto state is not
+    /// touched. The payload is at most [`MAX_UDP_PACKET_SIZE`] bytes, as the server drops larger ones.
+    ///
+    /// Arguments as for [`Self::encode_audio_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceSessionError::LegacySendingNotSupported`] on a session negotiated as `Legacy`, and
+    /// [`VoiceSessionError::Opus`] when the encoder rejects `pcm` (for example a wrong frame size).
+    pub fn encode_tunnel_audio_frame_into(
+        &mut self,
+        pcm: &[i16],
+        target: u32,
+        frame_number: u64,
+        is_terminator: bool,
+        out: &mut BytesMut,
+    ) -> Result<(), VoiceSessionError> {
+        if self.format != WireFormat::Protobuf {
+            return Err(VoiceSessionError::LegacySendingNotSupported);
+        }
+
+        let len = self.encode_opus(pcm)?;
+        // The payload buffer lives in the session and is moved through the message, so a steady stream of
+        // frames allocates nothing once it has grown.
+        let mut opus_data = std::mem::take(&mut self.tunnel_payload);
+        opus_data.clear();
+        opus_data.extend_from_slice(&self.opus_encode_scratch[..len]);
+        let message = udp::UdpMessage::Audio(mumble_proto::udp::Audio {
+            header: Some(mumble_proto::udp::audio::Header::Target(target)),
+            frame_number,
+            opus_data,
+            is_terminator,
+            ..Default::default()
+        });
+
+        let start = out.len();
+        udp::encode_into(&message, out);
+        debug_assert!(out.len() - start <= MAX_UDP_PACKET_SIZE);
+        if let udp::UdpMessage::Audio(audio) = message {
+            self.tunnel_payload = audio.opus_data;
+        }
+        Ok(())
+    }
+
+    /// Encodes `pcm` with the session's encoder into the scratch buffer and returns the byte count.
+    /// The encoder is given [`MAX_OPUS_PAYLOAD`] bytes, like the official client, and fits the frame into
+    /// them.
+    fn encode_opus(&mut self, pcm: &[i16]) -> Result<usize, VoiceSessionError> {
+        self.opus_encode_scratch.resize(MAX_OPUS_PACKET_BYTES, 0);
+        Ok(self.encoder.encode_i16(pcm, &mut self.opus_encode_scratch[..MAX_OPUS_PAYLOAD])?)
     }
 
     /// Encodes+encrypts one outgoing UDP-protobuf `Ping` (§6.1 point 6 — sent alongside, not instead
@@ -500,10 +582,18 @@ impl VoiceSession {
         Ok(self.crypt.encrypt(&plaintext)?.into())
     }
 
-    /// Decrypts one incoming UDP-format packet (from a real socket, or an unwrapped
-    /// `Message::UdpTunnel` payload — identical bytes either way, §5.1) and dispatches it.
+    /// Decrypts one incoming UDP-format packet from a **real UDP socket** and dispatches it.
+    ///
+    /// A `Message::UdpTunnel` payload is plaintext and must go through [`Self::decode_tunnel_packet`]
+    /// instead.
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
-        match self.decode_packet_raw(packet)? {
+        let raw = self.decode_packet_raw(packet)?;
+        self.decode_raw_event(raw)
+    }
+
+    /// Runs the Opus decode of an already parsed event.
+    fn decode_raw_event(&mut self, raw: RawVoiceEvent) -> Result<VoiceEvent, VoiceSessionError> {
+        match raw {
             RawVoiceEvent::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
                 let pcm = self.decode_opus_payload(sender_session, &opus_data)?;
                 Ok(VoiceEvent::Audio { sender_session, frame_number, context, pcm, is_terminator })
@@ -527,6 +617,39 @@ impl VoiceSession {
     pub fn decode_packet_raw(&mut self, packet: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
         let plaintext = self.crypt.decrypt(packet)?;
         self.parse_plaintext(&plaintext)
+    }
+
+    /// Parses a `Message::UdpTunnel` payload (plaintext) without decoding Opus; the tunnel counterpart of
+    /// [`Self::decode_packet_raw`]. The crypto state is not touched.
+    ///
+    /// Stricter than the UDP decoders, as the official client and the server are: a payload of one byte
+    /// or less, and a protobuf `Audio` without `opus_data`, are errors
+    /// (`MumbleProtocol.cpp:608-611, 909-911`).
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, does not parse, or is an
+    /// `Audio` without Opus data.
+    pub fn decode_tunnel_packet_raw(&self, payload: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
+        if payload.len() <= 1 {
+            return Err(VoiceSessionError::UnrecognizedPacket);
+        }
+        let event = self.parse_plaintext(payload)?;
+        if self.format == WireFormat::Protobuf {
+            if let RawVoiceEvent::Audio { opus_data, .. } = &event {
+                if opus_data.is_empty() {
+                    return Err(VoiceSessionError::UnrecognizedPacket);
+                }
+            }
+        }
+        Ok(event)
+    }
+
+    /// Like [`Self::decode_tunnel_packet_raw`] with the per-sender Opus decode of
+    /// [`Self::decode_packet`], for a client that plays the audio.
+    pub fn decode_tunnel_packet(&mut self, payload: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
+        let raw = self.decode_tunnel_packet_raw(payload)?;
+        self.decode_raw_event(raw)
     }
 
     /// Drops the Opus decoder of `sender_session`, so the next packet from that session starts from a
@@ -1219,6 +1342,234 @@ mod tests {
                 assert_eq!(codec, udp::legacy::LegacyVoiceCodec::CeltAlpha);
             }
             other => panic!("expected RawVoiceEvent::UnsupportedLegacyCodec, got {other:?}"),
+        }
+    }
+
+    // ---- TCP tunnel: plaintext voice, packet size ----
+
+    const FRAME_SAMPLES_20MS: usize = (codec::SAMPLE_RATE as usize / 1000) * 20;
+
+    /// Deterministic noise (xorshift64, fixed seed), full-scale, so Opus needs its maximum bitrate.
+    fn loud_noise(samples: usize) -> Vec<i16> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..samples)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 48) as u16 as i16
+            })
+            .collect()
+    }
+
+    /// A session pair whose encoders are stereo, at the highest bitrate Opus accepts, constant bitrate.
+    fn stereo_max_bitrate_pair() -> (VoiceSession, VoiceSession) {
+        let (mut client, server) = session_pair(Some(&modern_server_version()));
+        client.encoder = Encoder::new(2, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
+        client.set_encoder_bitrate(codec::Bitrate::Bits(510_000)).unwrap();
+        client.encoder.toggle_vbr(false).unwrap();
+        (client, server)
+    }
+
+    fn tunnel_payload_of(session: &mut VoiceSession, pcm: &[i16], frame_number: u64, terminator: bool) -> BytesMut {
+        let mut out = BytesMut::new();
+        session.encode_tunnel_audio_frame_into(pcm, 0, frame_number, terminator, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn tunnel_frame_is_plain_udp_format() {
+        let (mut client, _server) = session_pair(Some(&modern_server_version()));
+        let mut out = BytesMut::new();
+        client.encode_tunnel_audio_frame_into(&sine_wave_i16(FRAME_SAMPLES_20MS), 5, 11, true, &mut out).unwrap();
+
+        match udp::decode(&out).unwrap() {
+            udp::UdpMessage::Audio(audio) => {
+                assert_eq!(audio.header, Some(mumble_proto::udp::audio::Header::Target(5)));
+                assert_eq!(audio.frame_number, 11);
+                assert!(audio.is_terminator);
+                assert_eq!(codec::packet_channels(&audio.opus_data).unwrap(), 1);
+                assert_eq!(
+                    codec::packet_samples(&audio.opus_data, codec::SAMPLE_RATE).unwrap(),
+                    FRAME_SAMPLES_20MS as u32
+                );
+            }
+            other => panic!("expected Audio, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encrypted_frame_is_not_a_plain_tunnel_payload() {
+        // The encrypted output of `encode_audio_frame` for the fixed key and nonces of `session_pair`
+        // starts with an IV byte and ends in an authentication tag: it is not the UDP format, so it must
+        // not be sent through the tunnel (the documented use before the tunnel encoder existed).
+        let (mut client, _server) = session_pair(Some(&modern_server_version()));
+        let packet = client.encode_audio_frame(&sine_wave_i16(FRAME_SAMPLES_20MS), 0, 1, false).unwrap();
+        assert!(udp::decode(&packet).is_err());
+    }
+
+    #[test]
+    fn tunnel_encode_leaves_crypt_state_untouched() {
+        let (mut client, _server) = session_pair(Some(&modern_server_version()));
+        let iv = client.crypt_state().encrypt_iv();
+        let counters = |s: &VoiceSession| {
+            (s.crypt_state().good(), s.crypt_state().late(), s.crypt_state().lost(), s.crypt_state().resync())
+        };
+        let before = counters(&client);
+
+        tunnel_payload_of(&mut client, &sine_wave_i16(FRAME_SAMPLES_20MS), 1, false);
+
+        assert_eq!(client.crypt_state().encrypt_iv(), iv);
+        assert_eq!(counters(&client), before);
+    }
+
+    #[test]
+    fn tunnel_encode_error_leaves_out_unchanged() {
+        let (mut legacy, _server) = session_pair(Some(&ancient_server_version()));
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        let err = legacy.encode_tunnel_audio_frame_into(&[0i16; 960], 0, 1, false, &mut out).unwrap_err();
+        assert!(matches!(err, VoiceSessionError::LegacySendingNotSupported));
+        assert_eq!(&out[..], b"prefix");
+
+        // An encoder error (a PCM length that is not a valid Opus frame size) leaves `out` alone too.
+        let (mut client, _server) = session_pair(Some(&modern_server_version()));
+        let err = client.encode_tunnel_audio_frame_into(&[0i16; 10], 0, 1, false, &mut out).unwrap_err();
+        assert!(matches!(err, VoiceSessionError::Opus(_)));
+        assert_eq!(&out[..], b"prefix");
+    }
+
+    #[test]
+    fn two_calls_append_two_payloads() {
+        let (mut client, _server) = session_pair(Some(&modern_server_version()));
+        let pcm = sine_wave_i16(FRAME_SAMPLES_20MS);
+        let mut both = BytesMut::new();
+        client.encode_tunnel_audio_frame_into(&pcm, 0, 1, false, &mut both).unwrap();
+        let first_len = both.len();
+        client.encode_tunnel_audio_frame_into(&pcm, 0, 2, true, &mut both).unwrap();
+
+        for (payload, frame_number) in [(&both[..first_len], 1), (&both[first_len..], 2)] {
+            match udp::decode(payload).unwrap() {
+                udp::UdpMessage::Audio(audio) => assert_eq!(audio.frame_number, frame_number),
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_frame_never_exceeds_max_udp_packet_size() {
+        let (mut client, _server) = stereo_max_bitrate_pair();
+        let pcm = loud_noise(FRAME_SAMPLES_20MS * 2);
+        let mut out = BytesMut::new();
+        let mut largest_opus = 0;
+        for frame_number in 0..20 {
+            out.clear();
+            client.encode_tunnel_audio_frame_into(&pcm, 0, frame_number, false, &mut out).unwrap();
+            assert!(out.len() <= MAX_UDP_PACKET_SIZE, "tunnel payload of {} bytes", out.len());
+            match udp::decode(&out).unwrap() {
+                udp::UdpMessage::Audio(audio) => {
+                    assert!(
+                        audio.opus_data.len() <= MAX_OPUS_PAYLOAD,
+                        "opus payload of {} bytes",
+                        audio.opus_data.len()
+                    );
+                    largest_opus = largest_opus.max(audio.opus_data.len());
+                }
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+        // The input really drives the encoder to the cap, so the test exercises it.
+        assert!(largest_opus > 900, "largest opus payload was only {largest_opus} bytes");
+    }
+
+    #[test]
+    fn udp_frame_respects_opus_cap() {
+        let (mut client, mut server) = stereo_max_bitrate_pair();
+        let pcm = loud_noise(FRAME_SAMPLES_20MS * 2);
+        for frame_number in 0..20 {
+            let packet = client.encode_audio_frame(&pcm, 0, frame_number, false).unwrap();
+            assert!(packet.len() - crate::voice_crypto::WIRE_HEADER_LEN <= MAX_UDP_PACKET_SIZE);
+            match server.decode_packet_raw(&packet).unwrap() {
+                RawVoiceEvent::Audio { opus_data, .. } => assert!(opus_data.len() <= MAX_OPUS_PAYLOAD),
+                other => panic!("expected Audio, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_decode_parses_plaintext_and_leaves_crypt_state_untouched() {
+        let (mut client, server) = session_pair(Some(&modern_server_version()));
+        let payload = tunnel_payload_of(&mut client, &sine_wave_i16(FRAME_SAMPLES_20MS), 4, true);
+        let iv = server.crypt_state().encrypt_iv();
+
+        match server.decode_tunnel_packet_raw(&payload).unwrap() {
+            RawVoiceEvent::Audio { frame_number, context, opus_data, is_terminator, .. } => {
+                assert_eq!(frame_number, 4);
+                assert_eq!(context, 0);
+                assert!(!opus_data.is_empty());
+                assert!(is_terminator);
+            }
+            other => panic!("expected Audio, got {other:?}"),
+        }
+        assert_eq!(server.crypt_state().encrypt_iv(), iv);
+        assert_eq!(server.crypt_state().good(), 0);
+        assert_eq!(server.crypt_state().resync(), 0);
+
+        let ping = udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 99, ..Default::default() }));
+        assert_eq!(server.decode_tunnel_packet_raw(&ping).unwrap(), RawVoiceEvent::Ping { timestamp: 99 });
+    }
+
+    #[test]
+    fn tunnel_decode_rejects_short_and_empty_audio() {
+        let (_client, server) = session_pair(Some(&modern_server_version()));
+        for short in [&[][..], &[0][..], &[1][..]] {
+            assert!(matches!(server.decode_tunnel_packet_raw(short), Err(VoiceSessionError::UnrecognizedPacket)));
+        }
+
+        let empty_audio =
+            udp::encode(&udp::UdpMessage::Audio(mumble_proto::udp::Audio { frame_number: 3, ..Default::default() }));
+        assert!(empty_audio.len() > 1);
+        assert!(matches!(server.decode_tunnel_packet_raw(&empty_audio), Err(VoiceSessionError::UnrecognizedPacket)));
+        // The UDP decoders keep accepting what they accepted before (the stricter rule is tunnel-only).
+        assert!(matches!(server.parse_plaintext(&empty_audio), Ok(RawVoiceEvent::Audio { .. })));
+    }
+
+    #[test]
+    fn tunnel_decode_of_one_encrypted_vector_fails() {
+        // Proves only that this one encrypted packet is rejected; an encrypted packet cannot be told
+        // apart from plaintext in general (see the module docs), so the transport picks the decoder.
+        let (mut client, server) = session_pair(Some(&modern_server_version()));
+        let packet = client.encode_audio_frame(&sine_wave_i16(FRAME_SAMPLES_20MS), 0, 1, false).unwrap();
+        assert!(server.decode_tunnel_packet_raw(&packet).is_err());
+    }
+
+    #[test]
+    fn tunnel_round_trip_decodes_pcm() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        let payload = tunnel_payload_of(&mut client, &sine_wave_i16(FRAME_SAMPLES_20MS), 8, false);
+        match server.decode_tunnel_packet(&payload).unwrap() {
+            VoiceEvent::Audio { frame_number, pcm, is_terminator, .. } => {
+                assert_eq!(frame_number, 8);
+                assert_eq!(pcm.len(), FRAME_SAMPLES_20MS);
+                assert!(!is_terminator);
+            }
+            other => panic!("expected Audio, got {other:?}"),
+        }
+        let ping = udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 5, ..Default::default() }));
+        assert_eq!(server.decode_tunnel_packet(&ping).unwrap(), VoiceEvent::Ping { timestamp: 5 });
+    }
+
+    #[test]
+    fn a_large_tunnel_frame_leaves_no_residue_in_the_next_one() {
+        let (mut client, server) = session_pair(Some(&modern_server_version()));
+        let big = tunnel_payload_of(&mut client, &loud_noise(FRAME_SAMPLES_20MS), 1, false);
+        let small = tunnel_payload_of(&mut client, &[0i16; FRAME_SAMPLES_20MS], 2, true);
+        assert!(small.len() < big.len());
+        match server.decode_tunnel_packet_raw(&small).unwrap() {
+            RawVoiceEvent::Audio { opus_data, frame_number, .. } => {
+                assert_eq!(frame_number, 2);
+                assert_eq!(codec::packet_samples(&opus_data, codec::SAMPLE_RATE).unwrap(), FRAME_SAMPLES_20MS as u32);
+            }
+            other => panic!("expected Audio, got {other:?}"),
         }
     }
 }

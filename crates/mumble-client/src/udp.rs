@@ -7,7 +7,7 @@
 //! 1-byte-type + protobuf-message encoding (§5.1's `udp::NetHeader`), so this module doesn't need to
 //! know which transport a given buffer came from.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message as _;
 
 #[cfg(feature = "legacy-udp")]
@@ -97,6 +97,25 @@ pub fn encode(message: &UdpMessage) -> Bytes {
     }
 }
 
+/// Appends the whole protobuf-format UDP payload of `message` (type byte + protobuf bytes) to `out`.
+///
+/// The bytes appended are exactly those of [`encode`]. Nothing else in `out` is touched, so a caller
+/// that reuses one buffer for every packet gets no allocation once the buffer has grown to the largest
+/// packet.
+pub fn encode_into(message: &UdpMessage, out: &mut BytesMut) {
+    match message {
+        UdpMessage::Audio(audio) => encode_typed_into(UdpMessageType::Audio, audio, out),
+        UdpMessage::Ping(ping) => encode_typed_into(UdpMessageType::Ping, ping, out),
+    }
+}
+
+fn encode_typed_into<M: prost::Message>(type_id: UdpMessageType, message: &M, out: &mut BytesMut) {
+    out.reserve(1 + message.encoded_len());
+    out.put_u8(type_id as u8);
+    // `BytesMut` grows without bound and its capacity was reserved above, so encoding cannot fail.
+    message.encode(out).expect("BytesMut grows on demand, so encoding cannot run out of space");
+}
+
 /// Writes the type byte and `message`'s protobuf encoding into one buffer directly (`Message::encode`
 /// appends into an existing `BufMut`), rather than encoding into its own `Vec` first and copying that
 /// into a second buffer alongside the type byte -- one allocation instead of two per outgoing datagram.
@@ -112,6 +131,10 @@ fn encode_typed<M: prost::Message>(type_id: UdpMessageType, message: &M) -> Byte
 /// line 344-346) — the client always *tries* UDP, and falls back to wrapping the outgoing packet in a
 /// TCP `UDPTunnel` message if the user has forced TCP mode, or UDP hasn't been confirmed reachable for
 /// this server yet.
+///
+/// The two transports carry different bytes: a UDP datagram is OCB2-encrypted
+/// (`VoiceSession::encode_audio_frame`), a tunnel payload is the plaintext of this module's format
+/// (`VoiceSession::encode_tunnel_audio_frame_into`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UdpFallbackPolicy {
     /// Mirrors `NetworkConfig::TcpModeEnabled()` — the user has forced TCP-tunnel mode.
@@ -134,6 +157,34 @@ impl UdpFallbackPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_into_matches_encode() {
+        let messages = [
+            UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 42, ..Default::default() }),
+            UdpMessage::Audio(mumble_proto::udp::Audio {
+                header: Some(mumble_proto::udp::audio::Header::Target(3)),
+                frame_number: 9,
+                opus_data: vec![1, 2, 3, 4],
+                is_terminator: true,
+                ..Default::default()
+            }),
+        ];
+        for message in &messages {
+            let mut out = BytesMut::new();
+            encode_into(message, &mut out);
+            assert_eq!(out.as_ref(), encode(message).as_ref());
+        }
+    }
+
+    #[test]
+    fn encode_into_appends_after_existing_bytes() {
+        let message = UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 7, ..Default::default() });
+        let mut out = BytesMut::from(&b"keep"[..]);
+        encode_into(&message, &mut out);
+        assert_eq!(&out[..4], b"keep");
+        assert_eq!(&out[4..], encode(&message).as_ref());
+    }
 
     #[test]
     fn ping_round_trips_through_encode_decode() {
