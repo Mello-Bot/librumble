@@ -1,0 +1,299 @@
+//! The client-initiated handshake state driver (PORTING.md §6.1).
+//!
+//! `libmumble` itself doesn't implement this sequencing — it only provides transport/framing. This
+//! module reconstructs the sequence from upstream's real desktop client
+//! (`mumble/src/mumble/ServerHandler.cpp`, `Messages.cpp`), since that's the authoritative behavior a
+//! Rust client must replicate.
+//!
+//! No TLS yet (STEP 4) and no internal timeout: per PORTING.md §10, there's no need for a
+//! timeout-callback mechanism in an async model — wrap `perform_handshake` in
+//! `tokio::time::timeout(...)` at the call site instead.
+
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::message::{self, Message, MessageError};
+use crate::tcp::MessageType;
+
+/// The `version_v2` wire blob's bit layout, confirmed against upstream `mumble/src/Version.h:24-42`
+/// and `libmumble/include/mumble/Types.hpp:79-103` (same layout; the fork calls the fourth field
+/// "extra" where upstream calls it "reserved/unused" — cosmetic, unused either way): big-endian
+/// 16-bit fields, `major << 48 | minor << 32 | patch << 16`.
+pub const fn pack_version_v2(major: u16, minor: u16, patch: u16) -> u64 {
+    ((major as u64) << 48) | ((minor as u64) << 32) | ((patch as u64) << 16)
+}
+
+/// The Mumble **wire protocol** version this port implements compatibility with — **not** this
+/// crate's own package version (`CARGO_PKG_VERSION`), which is an unrelated number a server never
+/// sees or cares about. A connecting client's reported `version_v2` is the one thing a real Mumble
+/// server actually branches on to decide legacy-compatibility behavior (confirmed directly against
+/// upstream: `MumbleProtocol.h`'s `PROTOBUF_INTRODUCTION_VERSION = Version::fromComponents(1, 5, 0)`
+/// gates the protobuf-vs-legacy TCP framing choice, and `murmur/Messages.cpp` has several more
+/// `m_version <`/`>=` gates against real historical release numbers like `1.2.1`/`1.4.0`) — so
+/// reporting an unrelated low number here (e.g. this crate's own early `0.x` package version) would
+/// make a real server believe it's talking to a genuinely ancient, pre-protobuf client and apply
+/// legacy fallbacks this port doesn't need or expect. `1.5.0` mirrors exactly what `libmumble` itself
+/// reports (`libmumble/src/Lib.cpp:20-22`'s hardcoded `{1, 5, 0}`), i.e. the version at which the
+/// current protobuf-based wire format (§4, §5 — the only format this port speaks) was introduced.
+pub const PROTOCOL_VERSION: (u16, u16, u16) = (1, 5, 0);
+
+/// Client identity sent in the `Version` message (§6.1 point 2).
+#[derive(Debug, Clone)]
+pub struct ClientInfo {
+    pub release: String,
+    pub os: String,
+    pub os_version: String,
+    /// Mirrors `bHideOS`: when set, `os`/`os_version` are omitted from the `Version` message.
+    pub hide_os: bool,
+    /// The packed `major.minor.patch.extra` version blob (`version_v2`) — see [`PROTOCOL_VERSION`]'s
+    /// docs for why this must be a protocol-compatibility version, not this crate's own release
+    /// number. `version_v1` (the legacy 32-bit blob) is deliberately left unset — §4.3 documents
+    /// readers must already prefer `version_v2` when present.
+    pub version_v2: u64,
+}
+
+impl Default for ClientInfo {
+    /// Defaults `version_v2` to [`PROTOCOL_VERSION`] rather than `0` — an all-zero `version_v2`
+    /// would itself misreport this client as pre-dating every real Mumble release, tripping every
+    /// server-side legacy-compatibility gate at once, which is exactly the failure mode this default
+    /// exists to avoid.
+    fn default() -> Self {
+        Self {
+            release: String::new(),
+            os: String::new(),
+            os_version: String::new(),
+            hide_os: false,
+            version_v2: pack_version_v2(PROTOCOL_VERSION.0, PROTOCOL_VERSION.1, PROTOCOL_VERSION.2),
+        }
+    }
+}
+
+/// Credentials/session parameters sent in the `Authenticate` message.
+#[derive(Debug, Clone, Default)]
+pub struct Credentials {
+    pub username: String,
+    pub password: Option<String>,
+    pub tokens: Vec<String>,
+}
+
+fn build_version_message(info: &ClientInfo) -> mumble_proto::tcp::Version {
+    let mut version = mumble_proto::tcp::Version {
+        version_v2: Some(info.version_v2),
+        release: Some(info.release.clone()),
+        ..Default::default()
+    };
+    if !info.hide_os {
+        version.os = Some(info.os.clone());
+        version.os_version = Some(info.os_version.clone());
+    }
+    version
+}
+
+fn build_authenticate_message(credentials: &Credentials) -> mumble_proto::tcp::Authenticate {
+    mumble_proto::tcp::Authenticate {
+        username: Some(credentials.username.clone()),
+        password: credentials.password.clone(),
+        tokens: credentials.tokens.clone(),
+        // The client always advertises Opus support (§6.1 point 2); this port doesn't implement the
+        // legacy CELT/Speex codecs (§5.2's scope decision), so `celt_versions` stays empty.
+        opus: Some(true),
+        ..Default::default()
+    }
+}
+
+/// What the handshake produced once `ServerSync` is received: the client's own session ID plus
+/// whatever `CryptSetup`/`ChannelState`/`UserState` arrived along the way. §6.1 point 3 notes
+/// `ChannelState`/`UserState` are a standing state-update stream, not a one-shot burst — the ones
+/// collected here are only whatever happened to arrive before `ServerSync`; a real client keeps
+/// handling them for the connection's lifetime, which is out of this step's scope (STEP 8).
+#[derive(Debug, Clone, Default)]
+pub struct HandshakeOutcome {
+    pub session: u32,
+    pub max_bandwidth: Option<u32>,
+    pub welcome_text: Option<String>,
+    pub permissions: Option<u64>,
+    pub crypt_setup: Option<mumble_proto::tcp::CryptSetup>,
+    /// The server's own `Version` message — confirmed against upstream (`mumble/src/murmur/
+    /// Server.cpp:1516-1527`, `Server::encrypted()`) that the server sends this unprompted, right
+    /// after the TLS handshake completes, independent of whatever order it arrives relative to the
+    /// client's own `Version`/`Authenticate`. Previously silently discarded here (fell through this
+    /// loop's catch-all) until `voice::VoiceSession` needed it to decide the UDP wire-format mode
+    /// (protobuf vs. legacy, §5.1) the same way upstream's real client does — by comparing the
+    /// server's negotiated version against a threshold, not per-packet content-sniffing.
+    pub server_version: Option<mumble_proto::tcp::Version>,
+    pub channel_states: Vec<mumble_proto::tcp::ChannelState>,
+    pub user_states: Vec<mumble_proto::tcp::UserState>,
+}
+
+#[derive(Debug)]
+pub enum HandshakeError {
+    Message(MessageError),
+    /// The server sent `Reject` instead of completing the handshake (§6.2). Purely presentational
+    /// upstream — no reject type triggers an automatic retry.
+    Rejected(mumble_proto::tcp::Reject),
+}
+
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HandshakeError::Message(e) => write!(f, "{e}"),
+            HandshakeError::Rejected(reject) => write!(f, "server rejected connection: {reject:?}"),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            HandshakeError::Message(e) => Some(e),
+            HandshakeError::Rejected(_) => None,
+        }
+    }
+}
+
+impl From<MessageError> for HandshakeError {
+    fn from(e: MessageError) -> Self {
+        HandshakeError::Message(e)
+    }
+}
+
+/// Runs the client-initiated handshake to completion over an already-connected stream (plain TCP for
+/// now; a TLS stream satisfies the same bounds once STEP 4 wraps one).
+///
+/// Sends `Version` then `Authenticate` immediately, without waiting for anything from the server
+/// (§6.1 point 2), then reads messages until either `Reject` (→ `Err`) or `ServerSync` (→ `Ok`, §6.1
+/// point 5) arrives. `CryptSetup`/`ChannelState`/`UserState` seen along the way are accumulated;
+/// anything else doesn't block the sequence.
+pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    client_info: &ClientInfo,
+    credentials: &Credentials,
+) -> Result<HandshakeOutcome, HandshakeError> {
+    message::write_message(stream, MessageType::Version, &build_version_message(client_info)).await?;
+    message::write_message(stream, MessageType::Authenticate, &build_authenticate_message(credentials)).await?;
+
+    let mut outcome = HandshakeOutcome::default();
+
+    loop {
+        match message::read_message(stream).await? {
+            Message::Reject(reject) => return Err(HandshakeError::Rejected(reject)),
+            Message::Version(version) => outcome.server_version = Some(version),
+            Message::CryptSetup(crypt_setup) => outcome.crypt_setup = Some(crypt_setup),
+            Message::ChannelState(channel_state) => outcome.channel_states.push(channel_state),
+            Message::UserState(user_state) => outcome.user_states.push(user_state),
+            Message::ServerSync(server_sync) => {
+                outcome.session = server_sync.session.unwrap_or_default();
+                outcome.max_bandwidth = server_sync.max_bandwidth;
+                outcome.welcome_text = server_sync.welcome_text;
+                outcome.permissions = server_sync.permissions;
+                return Ok(outcome);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{client_info, credentials};
+
+    #[test]
+    fn pack_version_v2_matches_the_confirmed_bit_layout() {
+        // major=1, minor=5, patch=0 -- verified against upstream `mumble/src/Version.h:24-42` and
+        // `libmumble/include/mumble/Types.hpp:79-103` (identical 16/16/16/16 big-endian layout).
+        assert_eq!(pack_version_v2(1, 5, 0), 0x0001_0005_0000_0000);
+        assert_eq!(pack_version_v2(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn client_info_default_reports_protocol_version_not_zero() {
+        // Regression test: `version_v2` must default to a real protocol-compatibility version
+        // (`PROTOCOL_VERSION`, matching what `libmumble` itself reports), not 0 -- an all-zero
+        // `version_v2` would misreport this client as pre-dating every real Mumble release and trip
+        // every server-side legacy-compatibility gate at once (confirmed these gates are real:
+        // upstream `murmur/Messages.cpp` branches on thresholds like `1.2.1`/`1.4.0`/`1.5.0`).
+        let info = ClientInfo::default();
+        assert_ne!(info.version_v2, 0);
+        assert_eq!(info.version_v2, pack_version_v2(PROTOCOL_VERSION.0, PROTOCOL_VERSION.1, PROTOCOL_VERSION.2));
+    }
+
+    #[tokio::test]
+    async fn handshake_completes_on_server_sync_and_collects_updates_along_the_way() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+
+        message::write_message(&mut server, MessageType::Version, &mumble_proto::tcp::Version {
+            version_v2: Some(pack_version_v2(1, 5, 735)),
+            release: Some("1.5.735".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        message::write_message(&mut server, MessageType::CryptSetup, &mumble_proto::tcp::CryptSetup {
+            key: Some(vec![1, 2, 3]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        message::write_message(&mut server, MessageType::ChannelState, &mumble_proto::tcp::ChannelState {
+            channel_id: Some(0),
+            name: Some("Root".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        message::write_message(&mut server, MessageType::UserState, &mumble_proto::tcp::UserState {
+            session: Some(7),
+            name: Some("alice".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        message::write_message(&mut server, MessageType::ServerSync, &mumble_proto::tcp::ServerSync {
+            session: Some(7),
+            max_bandwidth: Some(72000),
+            welcome_text: Some("hi".into()),
+            permissions: Some(0xF),
+        })
+        .await
+        .unwrap();
+
+        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+
+        assert_eq!(outcome.session, 7);
+        assert_eq!(outcome.max_bandwidth, Some(72000));
+        assert_eq!(outcome.welcome_text.as_deref(), Some("hi"));
+        assert_eq!(outcome.permissions, Some(0xF));
+        assert_eq!(outcome.crypt_setup.unwrap().key, Some(vec![1, 2, 3]));
+        assert_eq!(outcome.server_version.unwrap().version_v2, Some(pack_version_v2(1, 5, 735)));
+        assert_eq!(outcome.channel_states.len(), 1);
+        assert_eq!(outcome.user_states.len(), 1);
+
+        // The client must have sent Version then Authenticate, in that order, without waiting.
+        let first = message::read_message(&mut server).await.unwrap();
+        assert!(matches!(first, Message::Version(_)));
+        let second = message::read_message(&mut server).await.unwrap();
+        match second {
+            Message::Authenticate(auth) => {
+                assert_eq!(auth.username.as_deref(), Some("alice"));
+                assert_eq!(auth.opus, Some(true));
+            }
+            other => panic!("expected Authenticate, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_fails_on_reject() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+
+        message::write_message(&mut server, MessageType::Reject, &mumble_proto::tcp::Reject {
+            reason: Some("server full".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
+
+        assert!(matches!(err, HandshakeError::Rejected(reject) if reject.reason.as_deref() == Some("server full")));
+    }
+}

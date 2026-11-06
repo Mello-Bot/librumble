@@ -1,0 +1,478 @@
+//! The outer OCB2 nonce-management/resync/history/wire-framing layer (PORTING.md §7.5) that sits
+//! above `mumble_crypto::CryptOcb2`'s pure primitive. This is protocol/session state, not a crypto
+//! primitive (§7.6), so it lives here rather than in `mumble-crypto`.
+//!
+//! **Confirmed byte-for-byte equivalent to upstream's real implementation**
+//! (`mumble/src/crypto/CryptStateOCB2.cpp::{encrypt,decrypt}`) despite living in `libmumble`'s
+//! `examples/ExampleServer/User.{hpp,cpp}` — not a toy simplification, the actual protocol (§7.5).
+//! This module is a from-scratch Rust port of that exact logic, read directly from source (not just
+//! PORTING.md's summary) given how intricate the reorder/loss/resync branching is.
+//!
+//! ## On-wire UDP voice packet layout (§7.5)
+//! ```text
+//! byte 0:    nonce low byte (the sender's current encrypt-nonce/IV, low byte only)
+//! bytes 1-3: tag[0..3]      (first 3 of the full 16-byte OCB2 tag -- truncated, a deliberate
+//!                            4-byte-total-overhead trade-off, not a bug)
+//! bytes 4..: OCB2-encrypted payload (protobuf Audio/Ping, or legacy voice/ping payload, §5)
+//! ```
+
+use mumble_crypto::{CryptOcb2, KEY_SIZE, NONCE_SIZE, TAG_SIZE};
+
+/// Wire framing overhead: 1 nonce byte + 3 truncated tag bytes.
+pub const WIRE_HEADER_LEN: usize = 4;
+/// `Mumble::Protocol::MAX_UDP_PACKET_SIZE` (`mumble/src/mumble/ServerHandler.cpp:229`) minus
+/// [`WIRE_HEADER_LEN`] (`libmumble/examples/ExampleServer/User.cpp:179`).
+pub const MAX_PLAINTEXT_LEN: usize = 1020;
+/// The protocol's max UDP voice packet size, header included.
+pub const MAX_PACKET_LEN: usize = MAX_PLAINTEXT_LEN + WIRE_HEADER_LEN;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptError {
+    /// `plaintext.len() > MAX_PLAINTEXT_LEN` (`User.cpp:179`).
+    PlaintextTooLarge,
+    /// An empty plaintext produces an empty encrypted view, which the fork rejects outright
+    /// (`User.cpp:193-196`).
+    EmptyPlaintext,
+}
+
+impl std::fmt::Display for EncryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EncryptError::PlaintextTooLarge => write!(f, "plaintext exceeds {MAX_PLAINTEXT_LEN} bytes"),
+            EncryptError::EmptyPlaintext => write!(f, "plaintext must not be empty"),
+        }
+    }
+}
+
+impl std::error::Error for EncryptError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecryptError {
+    /// Fewer than [`WIRE_HEADER_LEN`] bytes (`User.cpp:78-80`).
+    TooShort,
+    /// Rejected: an unrecognized nonce-byte relationship (too far out of order to classify), an
+    /// exact duplicate (per the decrypt-history check), or the OCB2 primitive's own authentication
+    /// failure (tag mismatch or counter-cryptanalysis reject, §7.4). The fork does not distinguish
+    /// any of these cases either (all paths `return {}`) — a caller must treat this as "drop the
+    /// packet," never inspect further to decide otherwise.
+    Rejected,
+}
+
+impl std::fmt::Display for DecryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecryptError::TooShort => write!(f, "packet shorter than the {WIRE_HEADER_LEN}-byte wire header"),
+            DecryptError::Rejected => write!(f, "packet rejected (out of order, duplicate, or authentication failure)"),
+        }
+    }
+}
+
+impl std::error::Error for DecryptError {}
+
+/// Ripple-increments `bytes` as a little-endian multi-byte counter, starting at index 0: increment
+/// the first byte; if it wrapped to 0, carry into the next byte; and so on
+/// (`for (auto &byte : nonce) if (++byte) break;`).
+fn ripple_increment(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        *b = b.wrapping_add(1);
+        if *b != 0 {
+            break;
+        }
+    }
+}
+
+/// Ripple-decrements `bytes` the same way, in reverse: decrement the first byte; if its value
+/// *before* decrementing was already 0 (i.e. it just wrapped to 0xFF), borrow from the next byte
+/// (`for (...) if (nonce[i]--) break;` -- `nonce[i]--` is a post-decrement, so the check is against
+/// the pre-decrement value).
+fn ripple_decrement(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        let before = *b;
+        *b = b.wrapping_sub(1);
+        if before != 0 {
+            break;
+        }
+    }
+}
+
+/// One direction's (encrypt-only or decrypt-only) OCB2 session state: the primitive, its running
+/// 16-byte nonce, and — for the decrypt direction — the reorder/loss/duplicate bookkeeping. Mirrors
+/// the fork's `User` class's crypto-relevant fields (`m_encrypt`/`m_decrypt`, `m_encryptNonce`/
+/// `m_decryptNonce`, `m_decryptHistory`, `m_good`/`m_late`/`m_lost`) — scoped down to just the
+/// crypto/nonce concern, not `User`'s broader session state (channel membership etc., out of scope
+/// here).
+///
+/// `ZeroizeOnDrop`: `encrypt`/`decrypt` are skipped (not `zeroize::Zeroize` themselves — their own
+/// `Aes128` round-key schedule already self-zeroizes on drop via `mumble-crypto`'s `aes` `"zeroize"`
+/// feature, see `CryptOcb2`'s doc); the running nonces and replay-history buffer are actual key/IV
+/// material that was relying on plain `Drop` (freed, not zeroed) until now.
+#[derive(zeroize::ZeroizeOnDrop)]
+pub struct VoiceCryptState {
+    #[zeroize(skip)]
+    encrypt: CryptOcb2,
+    #[zeroize(skip)]
+    decrypt: CryptOcb2,
+    encrypt_nonce: [u8; NONCE_SIZE],
+    decrypt_nonce: [u8; NONCE_SIZE],
+    /// Indexed by the nonce low byte; stores the epoch low byte (`nonce[1]`) last seen at that
+    /// position, for replay detection (`m_decryptHistory`, a 256-entry `array<uint8_t,256>`).
+    decrypt_history: [u8; 256],
+    good: u32,
+    late: u32,
+    lost: u32,
+    /// §6.1 point 4's server-initiated "decrypt-IV resync" `CryptSetup` shape, applied via
+    /// `apply_decrypt_iv_resync`. STEP_6's notes said the fork's own `User` class (this port's
+    /// primary reference) has no such counter, since the fork example never implements the
+    /// resync-request flow at all -- but *upstream's real* `CryptState` does track it
+    /// (`mumble/src/crypto/CryptState.h:21`, bumped at the exact call site,
+    /// `mumble/src/mumble/Messages.cpp:1088`), so it belongs here once that flow is actually wired up
+    /// (`voice::VoiceSession`, added once a concrete downstream caller needed the full voice path).
+    resync: u32,
+}
+
+impl VoiceCryptState {
+    /// `key` is shared by both directions (`CryptSetup.key`, §6.1 point 4); `encrypt_nonce`/
+    /// `decrypt_nonce` are the initial per-direction nonces (`CryptSetup.client_nonce`/
+    /// `server_nonce`, exchanged during the handshake).
+    pub fn new(key: &[u8; KEY_SIZE], encrypt_nonce: [u8; NONCE_SIZE], decrypt_nonce: [u8; NONCE_SIZE]) -> Self {
+        Self {
+            encrypt: CryptOcb2::new(key),
+            decrypt: CryptOcb2::new(key),
+            encrypt_nonce,
+            decrypt_nonce,
+            decrypt_history: [0; 256],
+            good: 0,
+            late: 0,
+            lost: 0,
+            resync: 0,
+        }
+    }
+
+    /// Wire-visible connection-quality telemetry (§4.3/§6.1 point 6's `good`/`late`/`lost`/`resync`
+    /// `Ping`/`UserStats` fields) -- this per-packet bookkeeping is not cosmetic.
+    pub fn good(&self) -> u32 {
+        self.good
+    }
+    pub fn late(&self) -> u32 {
+        self.late
+    }
+    pub fn lost(&self) -> u32 {
+        self.lost
+    }
+    pub fn resync(&self) -> u32 {
+        self.resync
+    }
+
+    /// This side's current encrypt IV (the full running 16-byte encrypt nonce) -- needed to build the
+    /// client-initiated `CryptSetup` reply upstream sends when it receives an unrecognized `CryptSetup`
+    /// shape from the server (`mumble/src/mumble/Messages.cpp:1096-1098`: `mpcs.set_client_nonce(csCrypt->
+    /// getEncryptIV())`), i.e. `voice::build_decrypt_iv_reply`.
+    pub fn encrypt_iv(&self) -> [u8; NONCE_SIZE] {
+        self.encrypt_nonce
+    }
+
+    /// Applies §6.1 point 4's server-initiated "decrypt-IV resync" shape: wholesale-replaces the
+    /// running decrypt nonce with `server_nonce` and bumps `resync`. Mirrors upstream's
+    /// `CryptStateOCB2::setDecryptIV` (`mumble/src/crypto/CryptStateOCB2.cpp:86-91`) exactly -- a raw
+    /// copy, confirmed to touch no other state (`decrypt_history`, `good`/`late`/`lost` are all left
+    /// alone; upstream's implementation is a plain `memcpy`, nothing else).
+    pub fn apply_decrypt_iv_resync(&mut self, server_nonce: &[u8; NONCE_SIZE]) {
+        self.decrypt_nonce = *server_nonce;
+        self.resync += 1;
+    }
+
+    /// Encrypts `plaintext` and returns the full on-wire packet (nonce byte + truncated tag +
+    /// ciphertext), ready to send. Always advances the encrypt nonce by exactly one, ripple-carried
+    /// across all 16 bytes (`User.cpp:183-187`) -- unconditional, unlike the decrypt side's
+    /// reorder-aware reconstruction.
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, EncryptError> {
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(EncryptError::PlaintextTooLarge);
+        }
+        if plaintext.is_empty() {
+            return Err(EncryptError::EmptyPlaintext);
+        }
+
+        ripple_increment(&mut self.encrypt_nonce);
+
+        // Encrypted in place at its final wire offset rather than into a separate ciphertext buffer
+        // that then gets copied in -- one allocation instead of two for every outgoing voice packet.
+        let mut packet = vec![0u8; WIRE_HEADER_LEN + plaintext.len()];
+        let mut tag = [0u8; TAG_SIZE];
+        self.encrypt.encrypt(&self.encrypt_nonce, plaintext, &mut packet[WIRE_HEADER_LEN..], &mut tag);
+
+        packet[0] = self.encrypt_nonce[0];
+        packet[1..WIRE_HEADER_LEN].copy_from_slice(&tag[..3]);
+        Ok(packet)
+    }
+
+    /// Decrypts an on-wire packet, reconstructing the full 16-byte nonce from the received low byte
+    /// plus locally tracked state, classifying it as in-order/late/lost/duplicate/unrecognized along
+    /// the way (`User.cpp:76-174`), and updating `good`/`late`/`lost` and the replay-detection
+    /// history on success.
+    pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, DecryptError> {
+        if packet.len() < WIRE_HEADER_LEN {
+            return Err(DecryptError::TooShort);
+        }
+
+        let nonce_byte = packet[0];
+        let tag = &packet[1..4];
+        let ciphertext = &packet[4..];
+
+        let prev_nonce = self.decrypt_nonce;
+        let mut restore = false;
+        let mut late_delta: i32 = 0;
+        let mut lost_delta: i32 = 0;
+
+        if self.decrypt_nonce[0].wrapping_add(1) == nonce_byte {
+            // The expected in-order case. (`nonce_byte == self.decrypt_nonce[0]` is impossible here
+            // since `x+1 != x (mod 256)` always -- the fork's corresponding `else return {}` branch
+            // is unreachable dead code, not replicated.)
+            if nonce_byte > self.decrypt_nonce[0] {
+                self.decrypt_nonce[0] = nonce_byte;
+            } else {
+                self.decrypt_nonce[0] = nonce_byte;
+                ripple_increment(&mut self.decrypt_nonce[1..]);
+            }
+        } else {
+            let mut diff = nonce_byte as i32 - self.decrypt_nonce[0] as i32;
+            if diff > 128 {
+                diff -= 256;
+            } else if diff < -128 {
+                diff += 256;
+            }
+
+            if nonce_byte < self.decrypt_nonce[0] && diff > -30 && diff < 0 {
+                // Late packet, no wraparound: don't permanently move the running nonce forward.
+                late_delta = 1;
+                lost_delta = -1;
+                self.decrypt_nonce[0] = nonce_byte;
+                restore = true;
+            } else if nonce_byte > self.decrypt_nonce[0] && diff > -30 && diff < 0 {
+                // Late packet, but byte 0 already wrapped since it was sent: also walk the epoch
+                // back by one to match where the sender's counter actually was.
+                late_delta = 1;
+                lost_delta = -1;
+                self.decrypt_nonce[0] = nonce_byte;
+                ripple_decrement(&mut self.decrypt_nonce[1..]);
+                restore = true;
+            } else if nonce_byte > self.decrypt_nonce[0] && diff > 0 {
+                // Some packets were lost; permanently advance.
+                lost_delta = nonce_byte as i32 - self.decrypt_nonce[0] as i32 - 1;
+                self.decrypt_nonce[0] = nonce_byte;
+            } else if nonce_byte < self.decrypt_nonce[0] && diff > 0 {
+                // Lost packets, and wrapped around.
+                lost_delta = 256 - self.decrypt_nonce[0] as i32 + nonce_byte as i32 - 1;
+                self.decrypt_nonce[0] = nonce_byte;
+                ripple_increment(&mut self.decrypt_nonce[1..]);
+            } else {
+                return Err(DecryptError::Rejected);
+            }
+
+            // Duplicate-suppression via history, checked (and only checked) for the out-of-order
+            // paths above -- reject before even attempting the AES/OCB decrypt.
+            if self.decrypt_history[self.decrypt_nonce[0] as usize] == self.decrypt_nonce[1] {
+                self.decrypt_nonce = prev_nonce;
+                return Err(DecryptError::Rejected);
+            }
+        }
+
+        let mut plaintext = vec![0u8; ciphertext.len()];
+        if self.decrypt.decrypt(&self.decrypt_nonce, ciphertext, &mut plaintext, tag).is_err() {
+            self.decrypt_nonce = prev_nonce;
+            return Err(DecryptError::Rejected);
+        }
+
+        self.decrypt_history[self.decrypt_nonce[0] as usize] = self.decrypt_nonce[1];
+
+        if restore {
+            self.decrypt_nonce = prev_nonce;
+        }
+
+        self.good += 1;
+        self.late = self.late.wrapping_add(late_delta as u32);
+        self.lost = self.lost.wrapping_add(lost_delta as u32);
+
+        Ok(plaintext)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Epoch byte (index 1) starts at 1, not 0. This isn't just arbitrary test setup: with a
+    // zero-initialized `decrypt_history` array, an epoch byte of 0 is indistinguishable from "this
+    // nonce-low-byte position has never been visited," so the very first out-of-order packet to hit
+    // any given low byte within the first lap (before any epoch increment) would collide with
+    // `decrypt_history`'s zero-initialized default and be spuriously rejected as a duplicate -- a
+    // real, non-obvious property of the *actual* algorithm (confirmed against
+    // `libmumble/examples/ExampleServer/User.cpp:147`, not something this port introduced or should
+    // "fix"), not something these tests are set up to exercise. Starting the epoch at a nonzero value
+    // sidesteps it so these tests can isolate the property they actually target; see STEP_6.md's
+    // notes.
+    fn pair() -> (VoiceCryptState, VoiceCryptState) {
+        let key = [0x77; KEY_SIZE];
+        let mut a_to_b_nonce = [0x00; NONCE_SIZE];
+        a_to_b_nonce[1] = 1;
+        let mut b_to_a_nonce = [0x00; NONCE_SIZE];
+        b_to_a_nonce[1] = 1;
+
+        // `a` encrypts with the nonce `b` decrypts with, and vice versa -- mirroring how a real
+        // client/server pair share one key but track independent per-direction nonce state.
+        let a = VoiceCryptState::new(&key, a_to_b_nonce, b_to_a_nonce);
+        let b = VoiceCryptState::new(&key, b_to_a_nonce, a_to_b_nonce);
+        (a, b)
+    }
+
+    #[test]
+    fn in_order_packets_all_decrypt_and_count_as_good() {
+        let (mut sender, mut receiver) = pair();
+
+        for i in 0..5u8 {
+            // Deliberately never all-zero: an all-zero-except-last-byte block in the "second-to-last
+            // full block" position would trigger encrypt's counter-cryptanalysis "flip a bit"
+            // mitigation (§7.4 point 2), which *deliberately* corrupts 1 bit as an accepted trade-off
+            // -- see `mumble_crypto`'s own dedicated test for that property. This test is about
+            // ordinary in-order bookkeeping, not that edge case, so it avoids triggering it.
+            let plaintext = vec![i + 1; 40];
+            let packet = sender.encrypt(&plaintext).unwrap();
+            let decrypted = receiver.decrypt(&packet).unwrap();
+            assert_eq!(decrypted, plaintext);
+        }
+
+        assert_eq!(receiver.good(), 5);
+        assert_eq!(receiver.late(), 0);
+        assert_eq!(receiver.lost(), 0);
+    }
+
+    #[test]
+    fn a_lost_packet_is_counted_and_does_not_break_the_stream() {
+        let (mut sender, mut receiver) = pair();
+
+        let _dropped = sender.encrypt(&[1u8; 20]).unwrap(); // never delivered to receiver
+        let delivered = sender.encrypt(&[2u8; 20]).unwrap();
+
+        let decrypted = receiver.decrypt(&delivered).unwrap();
+        assert_eq!(decrypted, vec![2u8; 20]);
+        assert_eq!(receiver.good(), 1);
+        assert_eq!(receiver.lost(), 1);
+    }
+
+    #[test]
+    fn an_out_of_order_but_recent_packet_is_accepted_as_late_and_does_not_move_state_forward() {
+        let (mut sender, mut receiver) = pair();
+
+        let first = sender.encrypt(&[1u8; 10]).unwrap();
+        let second = sender.encrypt(&[2u8; 10]).unwrap();
+
+        // Deliver second before first (reordered).
+        receiver.decrypt(&second).unwrap();
+        let decrypted_first = receiver.decrypt(&first).unwrap();
+
+        assert_eq!(decrypted_first, vec![1u8; 10]);
+        assert_eq!(receiver.good(), 2);
+        assert_eq!(receiver.late(), 1);
+        // lost was optimistically counted as 1 when `second` arrived out of turn, then walked back
+        // by 1 when `first` turned out to just be late -- net 0.
+        assert_eq!(receiver.lost(), 0);
+    }
+
+    #[test]
+    fn an_exact_duplicate_packet_is_rejected() {
+        let (mut sender, mut receiver) = pair();
+
+        let packet = sender.encrypt(&[9u8; 10]).unwrap();
+        receiver.decrypt(&packet).unwrap();
+
+        assert_eq!(receiver.decrypt(&packet), Err(DecryptError::Rejected));
+        assert_eq!(receiver.good(), 1);
+    }
+
+    #[test]
+    fn a_replayed_late_packet_is_rejected_by_the_history_check() {
+        let (mut sender, mut receiver) = pair();
+
+        let first = sender.encrypt(&[1u8; 10]).unwrap();
+        let second = sender.encrypt(&[2u8; 10]).unwrap();
+
+        receiver.decrypt(&second).unwrap();
+        receiver.decrypt(&first).unwrap(); // accepted as late
+
+        // Replaying the same "late" packet again must be rejected by decrypt_history, not silently
+        // reprocessed.
+        assert_eq!(receiver.decrypt(&first), Err(DecryptError::Rejected));
+    }
+
+    #[test]
+    fn a_tampered_packet_is_rejected_and_does_not_advance_state() {
+        let (mut sender, mut receiver) = pair();
+
+        let mut packet = sender.encrypt(&[5u8; 10]).unwrap();
+        let last = packet.len() - 1;
+        packet[last] ^= 1;
+
+        assert_eq!(receiver.decrypt(&packet), Err(DecryptError::Rejected));
+        assert_eq!(receiver.good(), 0);
+
+        // A legitimate next packet must still decrypt fine afterward -- the rejected attempt must
+        // not have corrupted the receiver's nonce state.
+        let next = sender.encrypt(&[6u8; 10]).unwrap();
+        assert!(receiver.decrypt(&next).is_ok());
+    }
+
+    #[test]
+    fn decrypt_rejects_a_too_short_packet() {
+        let (_, mut receiver) = pair();
+        assert_eq!(receiver.decrypt(&[1, 2, 3]), Err(DecryptError::TooShort));
+    }
+
+    #[test]
+    fn encrypt_rejects_oversized_and_empty_plaintext() {
+        let (mut sender, _) = pair();
+        assert_eq!(sender.encrypt(&vec![0u8; MAX_PLAINTEXT_LEN + 1]), Err(EncryptError::PlaintextTooLarge));
+        assert_eq!(sender.encrypt(&[]), Err(EncryptError::EmptyPlaintext));
+        assert!(sender.encrypt(&vec![0u8; MAX_PLAINTEXT_LEN]).is_ok());
+    }
+
+    #[test]
+    fn nonce_byte_wraparound_ripples_into_the_epoch() {
+        let (mut sender, mut receiver) = pair();
+
+        for i in 0..256u32 {
+            let packet = sender.encrypt(&[(i % 256) as u8; 8]).unwrap();
+            receiver.decrypt(&packet).unwrap();
+        }
+
+        assert_eq!(receiver.good(), 256);
+        assert_eq!(receiver.lost(), 0);
+    }
+
+    #[test]
+    fn apply_decrypt_iv_resync_replaces_the_decrypt_nonce_and_bumps_resync_only() {
+        let (mut sender, mut receiver) = pair();
+
+        // Establish a real in-order stream first, so `good`/`late`/`lost` are non-zero -- the resync
+        // must not touch them (upstream's `setDecryptIV` is a plain nonce memcpy, nothing else).
+        for i in 0..3u8 {
+            let packet = sender.encrypt(&[i + 1; 8]).unwrap();
+            receiver.decrypt(&packet).unwrap();
+        }
+        let (good_before, late_before, lost_before) = (receiver.good(), receiver.late(), receiver.lost());
+        assert_eq!(receiver.resync(), 0);
+
+        // The server "tells" the receiver to resync its decrypt IV to the sender's current encrypt IV
+        // -- exactly what a real server-initiated `CryptSetup { server_nonce }` resync conveys.
+        let new_iv = sender.encrypt_iv();
+        receiver.apply_decrypt_iv_resync(&new_iv);
+
+        assert_eq!(receiver.resync(), 1);
+        assert_eq!(receiver.good(), good_before);
+        assert_eq!(receiver.late(), late_before);
+        assert_eq!(receiver.lost(), lost_before);
+
+        // And the stream keeps working afterward: the next packet the sender emits decrypts fine.
+        let next = sender.encrypt(&[9u8; 8]).unwrap();
+        assert_eq!(receiver.decrypt(&next).unwrap(), vec![9u8; 8]);
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "mumble-crypto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# "zeroize": zeroizes the AES-128 round-key schedule (`CryptOcb2`'s only field) on drop instead of
+# leaving it to plain deallocation — see `CryptOcb2`'s own doc.
+aes = { version = "0.9.1", features = ["zeroize"] }
+subtle = "2.6.1"
+getrandom = "0.4.3"

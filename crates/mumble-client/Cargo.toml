@@ -1,0 +1,34 @@
+[package]
+name = "mumble-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mumble-proto = { path = "../mumble-proto" }
+mumble-crypto = { path = "../mumble-crypto" }
+mumble-server = { path = "../mumble-server", optional = true }
+tokio = { version = "1.53.1", features = ["io-util"] }
+bytes = "1.12.1"
+prost = "0.14.4"
+rustls = { version = "0.23.42", optional = true }
+tokio-rustls = { version = "0.26.4", optional = true }
+opus = "0.3.1"
+# Was only ever available transitively (via aws-lc-rs) — made direct so `voice_crypto::VoiceCryptState`
+# can zeroize its nonce/replay-history buffers on drop instead of relying on plain `Drop`.
+zeroize = { version = "1.9.0", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["rt", "macros", "net", "time"] }
+
+[features]
+default = ["rustls", "legacy-udp"]
+server = ["dep:mumble-server"]
+rustls = ["dep:rustls", "dep:tokio-rustls"]
+openssl = []
+legacy-udp = []
+
+[[example]]
+name = "live_compat"
+required-features = ["rustls"]

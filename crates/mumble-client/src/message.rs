@@ -1,0 +1,313 @@
+//! Bridges `tcp::Frame`'s raw bytes into typed protobuf messages (PORTING.md §4.3's catalog),
+//! dispatched by the `MessageType` wire ID (§4.2).
+//!
+//! Every wire type in the 0..=26 catalog decodes into its own `Message` variant — there used to be a
+//! narrower "only decode what's called" policy here, but that meant each not-yet-decoded type was
+//! only discovered missing when a downstream consumer (`rumble`) hit it live against a real server
+//! (`PermissionDenied`, then `ServerConfig`), one at a time. Decoding the full catalog up front is
+//! mechanical and has no real cost — `MessageType::try_from` already enumerates every valid ID, and
+//! every proto message here is a plain `prost::Message` impl — so there is no reason to keep
+//! rationing it out reactively. `Other(Frame)` remains only for a wire ID *outside* the known 0..=26
+//! range (a future protocol extension neither this port nor the reference sources know about yet).
+//!
+//! `UdpTunnel` is the one entry that deliberately does **not** follow the same
+//! decode-via-`prost::Message` pattern as everything else — see its variant doc for why.
+
+use bytes::Bytes;
+use prost::Message as _;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::tcp::{self, Frame, FramingError, MessageType};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    Version(mumble_proto::tcp::Version),
+    /// The raw UDP-format bytes (§5.1's `udp::NetHeader`-tagged protobuf `Audio`/`Ping`, or the
+    /// legacy varint format) tunneled inside a TCP frame — deliberately **not** decoded via
+    /// `mumble_proto::tcp::UdpTunnel::decode`, even though that struct exists in the generated proto
+    /// code. Confirmed directly: the proto's own doc comment on `UDPTunnel` reads "Not used. Not even
+    /// for tunneling UDP through TCP," and PORTING.md §5.1 confirms a real server puts the raw
+    /// UDP-format bytes directly as this TCP frame's payload, not wrapped in a serialized
+    /// `UdpTunnel { packet: bytes }` message. Decoding it as that protobuf struct would attempt to
+    /// protobuf-parse bytes that were never protobuf-encoded in that shape. Pass this straight to
+    /// `udp::decode` (or `udp::legacy`), exactly as a real UDP-socket payload would be.
+    UdpTunnel(Bytes),
+    Authenticate(mumble_proto::tcp::Authenticate),
+    Ping(mumble_proto::tcp::Ping),
+    Reject(mumble_proto::tcp::Reject),
+    ServerSync(mumble_proto::tcp::ServerSync),
+    ChannelRemove(mumble_proto::tcp::ChannelRemove),
+    ChannelState(mumble_proto::tcp::ChannelState),
+    UserRemove(mumble_proto::tcp::UserRemove),
+    UserState(mumble_proto::tcp::UserState),
+    BanList(mumble_proto::tcp::BanList),
+    TextMessage(mumble_proto::tcp::TextMessage),
+    PermissionDenied(mumble_proto::tcp::PermissionDenied),
+    Acl(mumble_proto::tcp::Acl),
+    QueryUsers(mumble_proto::tcp::QueryUsers),
+    CryptSetup(mumble_proto::tcp::CryptSetup),
+    ContextActionModify(mumble_proto::tcp::ContextActionModify),
+    ContextAction(mumble_proto::tcp::ContextAction),
+    UserList(mumble_proto::tcp::UserList),
+    VoiceTarget(mumble_proto::tcp::VoiceTarget),
+    PermissionQuery(mumble_proto::tcp::PermissionQuery),
+    CodecVersion(mumble_proto::tcp::CodecVersion),
+    UserStats(mumble_proto::tcp::UserStats),
+    RequestBlob(mumble_proto::tcp::RequestBlob),
+    ServerConfig(mumble_proto::tcp::ServerConfig),
+    SuggestConfig(mumble_proto::tcp::SuggestConfig),
+    PluginDataTransmission(mumble_proto::tcp::PluginDataTransmission),
+    /// A wire ID outside the known 0..=26 range (§4.2) — carries the raw frame through unchanged.
+    Other(Frame),
+}
+
+#[derive(Debug)]
+pub enum MessageError {
+    Framing(FramingError),
+    Decode(prost::DecodeError),
+}
+
+impl std::fmt::Display for MessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MessageError::Framing(e) => write!(f, "{e}"),
+            MessageError::Decode(e) => write!(f, "failed to decode message payload: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for MessageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            MessageError::Framing(e) => Some(e),
+            MessageError::Decode(e) => Some(e),
+        }
+    }
+}
+
+impl From<FramingError> for MessageError {
+    fn from(e: FramingError) -> Self {
+        MessageError::Framing(e)
+    }
+}
+
+impl From<prost::DecodeError> for MessageError {
+    fn from(e: prost::DecodeError) -> Self {
+        MessageError::Decode(e)
+    }
+}
+
+/// Reads and decodes exactly one message.
+pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, MessageError> {
+    let frame = tcp::read_frame(reader).await?;
+    let message_type = MessageType::try_from(frame.type_id);
+
+    Ok(match message_type {
+        Ok(MessageType::Version) => Message::Version(mumble_proto::tcp::Version::decode(frame.payload)?),
+        Ok(MessageType::UdpTunnel) => Message::UdpTunnel(frame.payload),
+        Ok(MessageType::Authenticate) => {
+            Message::Authenticate(mumble_proto::tcp::Authenticate::decode(frame.payload)?)
+        }
+        Ok(MessageType::Ping) => Message::Ping(mumble_proto::tcp::Ping::decode(frame.payload)?),
+        Ok(MessageType::Reject) => Message::Reject(mumble_proto::tcp::Reject::decode(frame.payload)?),
+        Ok(MessageType::ServerSync) => Message::ServerSync(mumble_proto::tcp::ServerSync::decode(frame.payload)?),
+        Ok(MessageType::ChannelRemove) => {
+            Message::ChannelRemove(mumble_proto::tcp::ChannelRemove::decode(frame.payload)?)
+        }
+        Ok(MessageType::ChannelState) => {
+            Message::ChannelState(mumble_proto::tcp::ChannelState::decode(frame.payload)?)
+        }
+        Ok(MessageType::UserRemove) => Message::UserRemove(mumble_proto::tcp::UserRemove::decode(frame.payload)?),
+        Ok(MessageType::UserState) => Message::UserState(mumble_proto::tcp::UserState::decode(frame.payload)?),
+        Ok(MessageType::BanList) => Message::BanList(mumble_proto::tcp::BanList::decode(frame.payload)?),
+        Ok(MessageType::TextMessage) => Message::TextMessage(mumble_proto::tcp::TextMessage::decode(frame.payload)?),
+        Ok(MessageType::PermissionDenied) => {
+            Message::PermissionDenied(mumble_proto::tcp::PermissionDenied::decode(frame.payload)?)
+        }
+        Ok(MessageType::Acl) => Message::Acl(mumble_proto::tcp::Acl::decode(frame.payload)?),
+        Ok(MessageType::QueryUsers) => Message::QueryUsers(mumble_proto::tcp::QueryUsers::decode(frame.payload)?),
+        Ok(MessageType::CryptSetup) => Message::CryptSetup(mumble_proto::tcp::CryptSetup::decode(frame.payload)?),
+        Ok(MessageType::ContextActionModify) => {
+            Message::ContextActionModify(mumble_proto::tcp::ContextActionModify::decode(frame.payload)?)
+        }
+        Ok(MessageType::ContextAction) => {
+            Message::ContextAction(mumble_proto::tcp::ContextAction::decode(frame.payload)?)
+        }
+        Ok(MessageType::UserList) => Message::UserList(mumble_proto::tcp::UserList::decode(frame.payload)?),
+        Ok(MessageType::VoiceTarget) => Message::VoiceTarget(mumble_proto::tcp::VoiceTarget::decode(frame.payload)?),
+        Ok(MessageType::PermissionQuery) => {
+            Message::PermissionQuery(mumble_proto::tcp::PermissionQuery::decode(frame.payload)?)
+        }
+        Ok(MessageType::CodecVersion) => {
+            Message::CodecVersion(mumble_proto::tcp::CodecVersion::decode(frame.payload)?)
+        }
+        Ok(MessageType::UserStats) => Message::UserStats(mumble_proto::tcp::UserStats::decode(frame.payload)?),
+        Ok(MessageType::RequestBlob) => Message::RequestBlob(mumble_proto::tcp::RequestBlob::decode(frame.payload)?),
+        Ok(MessageType::ServerConfig) => {
+            Message::ServerConfig(mumble_proto::tcp::ServerConfig::decode(frame.payload)?)
+        }
+        Ok(MessageType::SuggestConfig) => {
+            Message::SuggestConfig(mumble_proto::tcp::SuggestConfig::decode(frame.payload)?)
+        }
+        Ok(MessageType::PluginDataTransmission) => {
+            Message::PluginDataTransmission(mumble_proto::tcp::PluginDataTransmission::decode(frame.payload)?)
+        }
+        Err(_) => Message::Other(frame),
+    })
+}
+
+/// Encodes `message` and writes it as one frame tagged `message_type`.
+pub async fn write_message<W: AsyncWrite + Unpin, M: prost::Message>(
+    writer: &mut W,
+    message_type: MessageType,
+    message: &M,
+) -> Result<(), MessageError> {
+    let payload = message.encode_to_vec();
+    tcp::write_frame(writer, message_type.into(), &payload).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_then_read_round_trips_a_typed_message() {
+        let mut buf: Vec<u8> = Vec::new();
+        let sent = mumble_proto::tcp::Ping {
+            timestamp: Some(123),
+            good: Some(4),
+            ..Default::default()
+        };
+        write_message(&mut buf, MessageType::Ping, &sent).await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let received = read_message(&mut cursor).await.unwrap();
+
+        assert_eq!(received, Message::Ping(sent));
+    }
+
+    #[tokio::test]
+    async fn write_then_read_round_trips_permission_denied() {
+        let mut buf: Vec<u8> = Vec::new();
+        let sent = mumble_proto::tcp::PermissionDenied {
+            r#type: Some(mumble_proto::tcp::permission_denied::DenyType::Permission as i32),
+            reason: Some("no".to_string()),
+            ..Default::default()
+        };
+        write_message(&mut buf, MessageType::PermissionDenied, &sent).await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let received = read_message(&mut cursor).await.unwrap();
+
+        assert_eq!(received, Message::PermissionDenied(sent));
+    }
+
+    /// Round-trips `message` through `write_message`/`read_message` and asserts it comes back as
+    /// `wrap(message)` — `wrap` is a `Message` tuple-variant constructor (e.g. `Message::BanList`),
+    /// which Rust lets us pass directly as a `fn(M) -> Message`. Shared by every "does this wire ID
+    /// decode to its own variant, not `Other`" test below, so each one stays a one-liner.
+    async fn round_trip<M: prost::Message + Clone + PartialEq + std::fmt::Debug + Default>(
+        message_type: MessageType,
+        wrap: fn(M) -> Message,
+    ) {
+        let mut buf: Vec<u8> = Vec::new();
+        write_message(&mut buf, message_type, &M::default()).await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let received = read_message(&mut cursor).await.unwrap();
+
+        assert_eq!(received, wrap(M::default()));
+    }
+
+    // The rest of the 27-entry catalog (§4.3) that STEP_8's original pass left as `Message::Other`,
+    // and that a downstream consumer (`rumble`) then discovered missing one at a time in real use
+    // (`PermissionDenied`, then `ServerConfig`) -- decoding the full catalog up front (see this
+    // module's doc comment) means there's nothing left for a third such discovery to find.
+    #[tokio::test]
+    async fn write_then_read_round_trips_the_remaining_catalog_entries() {
+        round_trip(MessageType::BanList, Message::BanList).await;
+        round_trip(MessageType::Acl, Message::Acl).await;
+        round_trip(MessageType::QueryUsers, Message::QueryUsers).await;
+        round_trip(MessageType::ContextActionModify, Message::ContextActionModify).await;
+        round_trip(MessageType::ContextAction, Message::ContextAction).await;
+        round_trip(MessageType::UserList, Message::UserList).await;
+        round_trip(MessageType::VoiceTarget, Message::VoiceTarget).await;
+        round_trip(MessageType::PermissionQuery, Message::PermissionQuery).await;
+        round_trip(MessageType::CodecVersion, Message::CodecVersion).await;
+        round_trip(MessageType::UserStats, Message::UserStats).await;
+        round_trip(MessageType::RequestBlob, Message::RequestBlob).await;
+        round_trip(MessageType::ServerConfig, Message::ServerConfig).await;
+        round_trip(MessageType::SuggestConfig, Message::SuggestConfig).await;
+        round_trip(MessageType::PluginDataTransmission, Message::PluginDataTransmission).await;
+    }
+
+    #[tokio::test]
+    async fn udp_tunnel_is_passed_through_as_raw_bytes_not_decoded_as_a_protobuf_message() {
+        // Deliberately NOT valid protobuf encoding of `mumble_proto::tcp::UdpTunnel` -- these are the
+        // kind of bytes a real UDP-format payload (§5.1's 1-byte `NetHeader` tag + protobuf `Audio`/
+        // `Ping`) actually looks like. If this ever decoded via `UdpTunnel::decode` instead of a raw
+        // passthrough, this specific input would either fail to parse or -- worse -- silently
+        // "succeed" with meaningless field values, which is exactly the failure mode this variant's
+        // docs warn about.
+        let raw_udp_format_bytes: &[u8] = &[0x00, 0xAB, 0xCD, 0xEF];
+
+        let mut buf: Vec<u8> = Vec::new();
+        tcp::write_frame(&mut buf, MessageType::UdpTunnel.into(), raw_udp_format_bytes).await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let received = read_message(&mut cursor).await.unwrap();
+
+        assert_eq!(received, Message::UdpTunnel(Bytes::from_static(raw_udp_format_bytes)));
+    }
+
+    #[tokio::test]
+    async fn every_known_message_type_id_decodes_to_a_named_variant_never_other() {
+        // Guards the property this whole module was reorganized around: every valid wire ID (0..=26)
+        // must decode to *some* named `Message` variant, never silently fall through to `Other` --
+        // `Other` is reserved for wire IDs outside the known range entirely (§4.2). An empty payload
+        // decodes fine for every catalog entry (every field is `optional`/`repeated`, or a `required`
+        // field that prost defaults rather than rejects when absent), so this only needs to check
+        // which variant came back, not any particular field value -- that's what the round-trip tests
+        // above are for.
+        for id in 0..=26u16 {
+            let mut buf: Vec<u8> = Vec::new();
+            tcp::write_frame(&mut buf, id, &[]).await.unwrap();
+
+            let mut cursor: &[u8] = &buf;
+            let received = read_message(&mut cursor).await.unwrap();
+
+            assert!(!matches!(received, Message::Other(_)), "wire ID {id} decoded to Other, expected a named variant");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_message_passes_through_unrecognized_type_ids_as_other() {
+        let mut buf: Vec<u8> = Vec::new();
+        tcp::write_frame(&mut buf, 200, b"opaque").await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let received = read_message(&mut cursor).await.unwrap();
+
+        match received {
+            Message::Other(frame) => {
+                assert_eq!(frame.type_id, 200);
+                assert_eq!(frame.payload.as_ref(), b"opaque".as_slice());
+            }
+            other => panic!("expected Message::Other, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_message_surfaces_decode_errors_for_known_types() {
+        let mut buf: Vec<u8> = Vec::new();
+        // Field-1 varint tag followed by a truncated (continuation-bit-set) varint: not a valid
+        // encoding of any message, so `Ping::decode` must fail rather than silently defaulting.
+        tcp::write_frame(&mut buf, MessageType::Ping.into(), &[0x08, 0xFF]).await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let err = read_message(&mut cursor).await.unwrap_err();
+
+        assert!(matches!(err, MessageError::Decode(_)));
+    }
+}
