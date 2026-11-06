@@ -1402,7 +1402,7 @@ mod tests {
     fn encrypted_frame_is_not_a_plain_tunnel_payload() {
         // The encrypted output of `encode_audio_frame` for the fixed key and nonces of `session_pair`
         // starts with an IV byte and ends in an authentication tag: it is not the UDP format, so it must
-        // not be sent through the tunnel (the documented use before the tunnel encoder existed).
+        // not be sent through the tunnel.
         let (mut client, _server) = session_pair(Some(&modern_server_version()));
         let packet = client.encode_audio_frame(&sine_wave_i16(FRAME_SAMPLES_20MS), 0, 1, false).unwrap();
         assert!(udp::decode(&packet).is_err());
