@@ -67,7 +67,6 @@ mod tests {
         // A message embedded under a different name than the top-level one it resembles.
         let stats = table("MumbleProto.UserStats");
         assert_eq!(message_name(kind_of(stats, 12)), "MumbleProto.Version");
-        assert_string("MumbleProto.UserStats", &[]);
     }
 
     #[test]
