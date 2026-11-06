@@ -74,8 +74,8 @@ pub(crate) fn fields_for(message_type: MessageType) -> Option<&'static MessageFi
 /// Re-encodes `payload`, a message described by `fields`, so that strict decoding accepts what the C++
 /// protobuf runtime accepts.
 ///
-/// - A known `string` field with invalid UTF-8 gets U+FFFD in place of each invalid sequence
-///   ([`String::from_utf8_lossy`]).
+/// - A known `string` field with invalid UTF-8 gets U+FFFD in place of each invalid sequence, as
+///   [`String::from_utf8_lossy`] writes it.
 /// - A known field with a wire type other than the expected one (a group included) is dropped.
 /// - Embedded messages are repaired recursively, with their new length.
 /// - Unknown fields are copied, unknown groups included (up to the depth limit).
@@ -95,8 +95,7 @@ fn rewrite(fields: &MessageFields, payload: &[u8], depth: u32) -> Result<Option<
     if depth >= RECURSION_LIMIT {
         return Err(Malformed);
     }
-    let mut out = Vec::with_capacity(payload.len());
-    let mut changed = false;
+    let mut out = Output { payload, buf: None };
     let mut rest = payload;
 
     while !rest.is_empty() {
@@ -137,42 +136,113 @@ fn rewrite(fields: &MessageFields, payload: &[u8], depth: u32) -> Result<Option<
         let raw = &field_start[..field_start.len() - rest.len()];
 
         let Some((_, kind)) = fields.fields.iter().find(|(n, _)| *n == number) else {
-            out.extend_from_slice(raw);
+            out.keep(raw);
             continue;
         };
 
+        // Where the field starts in `payload`, for `Output::change`.
+        let offset = payload.len() - field_start.len();
         match kind {
             FieldKind::String if wire == WIRE_LEN => match std::str::from_utf8(body) {
-                Ok(_) => out.extend_from_slice(raw),
+                Ok(_) => out.keep(raw),
                 Err(_) => {
-                    let text = String::from_utf8_lossy(body);
-                    out.extend_from_slice(&raw[..key_len]);
-                    encode_varint(text.len() as u64, &mut out);
-                    out.extend_from_slice(text.as_bytes());
-                    changed = true;
+                    // The replacement text is written straight into the output in one pass, so a large
+                    // field is never held a second time as a `String`. Its length is not known before
+                    // the pass, so the length prefix is a fixed-width varint patched afterwards.
+                    let buf = out.change(offset);
+                    buf.extend_from_slice(&raw[..key_len]);
+                    // Worst case, every byte is invalid and becomes three bytes. Only the written part is
+                    // ever touched, and the buffer does not regrow (and copy) while it is filled.
+                    buf.reserve(PADDED_LENGTH_LEN + REPLACEMENT.len() * body.len());
+                    let length_at = buf.len();
+                    buf.extend_from_slice(&[0; PADDED_LENGTH_LEN]);
+                    write_lossy(body, buf);
+                    let length = buf.len() - length_at - PADDED_LENGTH_LEN;
+                    patch_padded_length(&mut buf[length_at..length_at + PADDED_LENGTH_LEN], length);
                 }
             },
-            FieldKind::Bytes if wire == WIRE_LEN => out.extend_from_slice(raw),
+            FieldKind::Bytes if wire == WIRE_LEN => out.keep(raw),
             FieldKind::Message(inner) if wire == WIRE_LEN => match rewrite(inner, body, depth + 1)? {
-                None => out.extend_from_slice(raw),
+                None => out.keep(raw),
                 Some(fixed) => {
-                    out.extend_from_slice(&raw[..key_len]);
-                    encode_varint(fixed.len() as u64, &mut out);
-                    out.extend_from_slice(&fixed);
-                    changed = true;
+                    let buf = out.change(offset);
+                    buf.extend_from_slice(&raw[..key_len]);
+                    encode_varint(fixed.len() as u64, buf);
+                    buf.extend_from_slice(&fixed);
                 }
             },
             FieldKind::Scalar { wire: expected, packable } if wire == *expected || (*packable && wire == WIRE_LEN) => {
-                out.extend_from_slice(raw);
+                out.keep(raw);
             }
             // A known field with an unexpected wire type: the C++ runtime keeps it as an unknown field and
             // no reader looks at it.
-            _ => changed = true,
+            _ => {
+                out.change(offset);
+            }
         }
     }
 
-    Ok(changed.then_some(out))
+    Ok(out.buf)
 }
+
+/// The repaired encoding under construction. Nothing is copied while every field is kept: the buffer
+/// starts at the first change, with the unchanged prefix of the payload, so a payload that needs no
+/// repair allocates nothing.
+struct Output<'a> {
+    payload: &'a [u8],
+    buf: Option<Vec<u8>>,
+}
+
+impl Output<'_> {
+    /// Keeps the bytes of one unchanged field.
+    fn keep(&mut self, raw: &[u8]) {
+        if let Some(buf) = &mut self.buf {
+            buf.extend_from_slice(raw);
+        }
+    }
+
+    /// Marks the payload as changed from the field that starts at `offset` and returns the buffer, which
+    /// holds everything before that field when this is the first change.
+    fn change(&mut self, offset: usize) -> &mut Vec<u8> {
+        self.buf.get_or_insert_with(|| {
+            let mut buf = Vec::with_capacity(self.payload.len());
+            buf.extend_from_slice(&self.payload[..offset]);
+            buf
+        })
+    }
+}
+
+/// The width of the length prefix written for a repaired string: a varint padded to this many bytes
+/// (non-canonical, which every protobuf decoder accepts). Four bytes carry up to 2^28 - 1, above any
+/// repaired string of a frame of at most `PROTOCOL_MAX_PAYLOAD_LEN` bytes (3 bytes of U+FFFD per
+/// invalid byte).
+const PADDED_LENGTH_LEN: usize = 4;
+
+/// Writes `length` into `slot` as a varint padded to `slot.len()` bytes.
+fn patch_padded_length(slot: &mut [u8], mut length: usize) {
+    let last = slot.len() - 1;
+    for (index, byte) in slot.iter_mut().enumerate() {
+        // The low seven bits; the cast cannot truncate.
+        let bits = (length & 0x7f) as u8;
+        *byte = if index < last { bits | 0x80 } else { bits };
+        length >>= 7;
+    }
+    debug_assert_eq!(length, 0, "length exceeds the padded varint");
+}
+
+/// Appends `bytes` read as UTF-8 to `out`, each invalid sequence replaced by U+FFFD: the same text as
+/// [`String::from_utf8_lossy`], without the intermediate string.
+fn write_lossy(bytes: &[u8], out: &mut Vec<u8>) {
+    for chunk in bytes.utf8_chunks() {
+        out.extend_from_slice(chunk.valid().as_bytes());
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice(REPLACEMENT.as_bytes());
+        }
+    }
+}
+
+/// U+FFFD in UTF-8.
+const REPLACEMENT: &str = "\u{FFFD}";
 
 /// Splits `length` bytes off the front of `rest`.
 fn take<'a>(rest: &mut &'a [u8], length: usize) -> Result<&'a [u8], Malformed> {
@@ -255,6 +325,38 @@ mod tests {
         payload.extend_from_slice(wire_prefix);
         payload.extend_from_slice(&[3, 0x68, 0xff, 0xfe]);
         payload
+    }
+
+    #[test]
+    fn direct_lossy_text_equals_from_utf8_lossy() {
+        let samples: [&[u8]; 9] = [
+            b"",
+            b"plain",
+            "h\u{e9}llo \u{1F600}".as_bytes(),
+            &[0xff],
+            &[0xff, 0xfe, 0x68],
+            &[0x68, 0xc3],
+            &[0xe2, 0x82],
+            &[0xf0, 0x9f, 0x98, 0x41],
+            &[0xed, 0xa0, 0x80, 0x61, 0xc0, 0xaf],
+        ];
+        for sample in samples {
+            let expected = String::from_utf8_lossy(sample);
+            let mut out = Vec::new();
+            write_lossy(sample, &mut out);
+            assert_eq!(out, expected.as_bytes(), "{sample:02x?}");
+        }
+    }
+
+    #[test]
+    fn padded_length_round_trips_as_a_varint() {
+        for length in [0usize, 1, 127, 128, 300, 16_383, 16_384, 1 << 21, (1 << 28) - 1] {
+            let mut slot = [0u8; PADDED_LENGTH_LEN];
+            patch_padded_length(&mut slot, length);
+            let mut cursor = &slot[..];
+            assert_eq!(decode_varint(&mut cursor).unwrap(), length as u64);
+            assert!(cursor.is_empty(), "the padded varint is read whole");
+        }
     }
 
     #[test]
