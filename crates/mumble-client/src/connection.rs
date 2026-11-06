@@ -29,6 +29,22 @@
 //! is slow adds one more frame to the backlog ([`Connection::pending_len`]). Send from a task that never
 //! cancels a send where that matters.
 //!
+//! # Server limits and rejected sends
+//!
+//! The connection tracks the text and image limits of the server itself ([`ServerTextLimits`]): it starts
+//! at [`ServerTextLimits::CLIENT_DEFAULT`] and every `ServerConfig` it reads, full or partial, before
+//! `ServerSync` as well as after, updates the fields it carries, before the event reaches the caller.
+//! The two halves of a split connection share the tracker, so a `ServerConfig` read by the
+//! [`ConnectionReader`] applies to the [`ConnectionWriter`]. [`Connection::server_limits`] returns a
+//! snapshot, e.g. to split a long message before sending it.
+//!
+//! Every `send_*` returns `Result<(), SendError>`. A message over a limit (or an encoded payload above the
+//! protocol maximum) is refused with [`SendError::Rejected`]: **nothing is written, the connection is
+//! intact and fully usable**. Only [`SendError::Failed`] (an I/O or encoding failure) means the
+//! connection is broken; [`SendError::is_fatal`] tells the two apart. Between `ServerSync` and the
+//! `ServerConfig` that follows it the stricter client defaults apply, so a send issued in that window can be
+//! refused locally although the server would take it.
+//!
 //! [`Connection::into_split`] turns the connection into a [`ConnectionReader`] and a
 //! [`ConnectionWriter`] that can live in separate tasks. This crate spawns nothing itself.
 //!
@@ -38,13 +54,16 @@
 //! between frames, an EOF inside a frame, or the `UnexpectedEof` a TLS stream reports when the server
 //! drops the TCP connection without a `close_notify` (a kick, a ban or a timeout does this).
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
+use crate::limits::{LimitExceeded, OutgoingMessage, ServerTextLimits};
 use crate::message::{self, Message, MessageError};
 use crate::ping::{self, PingStats};
-use crate::tcp::{FrameLimit, FrameReader, FramingError, MessageType};
+use crate::tcp::{FrameLimit, FrameReader, FramingError, MessageType, PayloadTooLarge};
 
 /// Errors a `Connection` can produce after the handshake has already completed successfully — every
 /// such failure is a `MessageError` (framing or decode), so this is a plain alias rather than a
@@ -98,11 +117,108 @@ fn io_error(e: std::io::Error) -> Error {
     MessageError::Framing(FramingError::Io(e))
 }
 
-/// Decodes the next frame of `reader` into an [`Event`]. Cancel-safe: the only `.await` is the
-/// reader's own.
-async fn next_event_from<R: AsyncRead + Unpin>(reader: &mut FrameReader, stream: &mut R) -> Result<Event, Error> {
+fn frame_too_large(e: PayloadTooLarge) -> SendError {
+    SendError::Rejected(LimitExceeded::FrameTooLarge { length: e.length })
+}
+
+/// Why a `send_*` did not send.
+///
+/// The rule for callers: only [`SendError::Failed`] ends the connection. A [`SendError::Rejected`]
+/// message was refused before anything was encoded or written, so the connection carries on exactly as
+/// before and the caller may report the rejection and continue.
+#[derive(Debug)]
+pub enum SendError {
+    /// Refused before anything was written: the message is over a limit the server announced, or its
+    /// encoded payload is above the protocol maximum. The connection is intact and fully usable. Not
+    /// fatal.
+    Rejected(LimitExceeded),
+    /// An I/O or encoding failure: the connection must be considered broken.
+    Failed(MessageError),
+}
+
+impl SendError {
+    /// Whether the connection is broken. `false` for [`SendError::Rejected`], `true` for
+    /// [`SendError::Failed`].
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, SendError::Failed(_))
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::Rejected(e) => write!(f, "message refused locally, nothing was sent: {e}"),
+            SendError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SendError::Rejected(e) => Some(e),
+            SendError::Failed(e) => Some(e),
+        }
+    }
+}
+
+impl From<MessageError> for SendError {
+    fn from(e: MessageError) -> Self {
+        SendError::Failed(e)
+    }
+}
+
+impl From<LimitExceeded> for SendError {
+    fn from(e: LimitExceeded) -> Self {
+        SendError::Rejected(e)
+    }
+}
+
+/// The server limits a connection tracks, shared between the halves of a split connection.
+///
+/// The lock is held only for one field update or one check, never across an `.await`. The critical
+/// sections do not panic, so a poisoned lock cannot hold a torn value and is recovered.
+#[derive(Debug, Clone)]
+struct SharedLimits(Arc<Mutex<ServerTextLimits>>);
+
+impl SharedLimits {
+    fn new(limits: ServerTextLimits) -> Self {
+        Self(Arc::new(Mutex::new(limits)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ServerTextLimits> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> ServerTextLimits {
+        *self.lock()
+    }
+
+    /// Applies a `ServerConfig` event to the limits; other messages are ignored.
+    fn observe(&self, message: &Message) {
+        if let Message::ServerConfig(config) = message {
+            self.lock().apply_server_config(config);
+        }
+    }
+
+    fn check<M: OutgoingMessage>(&self, message: &M) -> Result<(), LimitExceeded> {
+        message.check_limits(&self.lock())
+    }
+}
+
+/// Decodes the next frame of `reader` into an [`Event`], applying a `ServerConfig` to `limits` before
+/// returning it. Cancel-safe: the only `.await` is the reader's own.
+async fn next_event_from<R: AsyncRead + Unpin>(
+    reader: &mut FrameReader,
+    stream: &mut R,
+    limits: &SharedLimits,
+) -> Result<Event, Error> {
     match reader.read_frame(stream).await {
-        Ok(Some(frame)) => Ok(Event::Message(Box::new(message::decode_frame(frame)?))),
+        Ok(Some(frame)) => {
+            let message = message::decode_frame(frame)?;
+            limits.observe(&message);
+            Ok(Event::Message(Box::new(message)))
+        }
         Ok(None) => Ok(Event::Closed),
         Err(FramingError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Event::Closed),
         Err(e) => Err(e.into()),
@@ -141,26 +257,29 @@ impl WriteBuffer {
         stream.flush().await.map_err(io_error)
     }
 
-    /// Encodes `message` after any pending tail and writes it.
-    async fn send<W: AsyncWrite + Unpin, M: prost::Message>(
+    /// Checks `message` against the tracked limits, encodes it after any pending tail and writes it.
+    /// A rejection happens before anything is encoded: `out` and the stream stay untouched.
+    async fn send<W: AsyncWrite + Unpin, M: OutgoingMessage>(
         &mut self,
         stream: &mut W,
+        limits: &SharedLimits,
         message_type: MessageType,
         message: &M,
-    ) -> Result<(), Error> {
-        message::encode_frame_into(&mut self.out, message_type, message).map_err(FramingError::from)?;
-        self.drain(stream).await
+    ) -> Result<(), SendError> {
+        limits.check(message)?;
+        message::encode_frame_into(&mut self.out, message_type, message).map_err(frame_too_large)?;
+        Ok(self.drain(stream).await?)
     }
 
-    /// Like [`WriteBuffer::send`] for an opaque payload.
+    /// Like [`WriteBuffer::send`] for an opaque payload, which carries no text limit.
     async fn send_payload<W: AsyncWrite + Unpin>(
         &mut self,
         stream: &mut W,
         type_id: u16,
         payload: &[u8],
-    ) -> Result<(), Error> {
-        message::encode_raw_frame_into(&mut self.out, type_id, payload).map_err(FramingError::from)?;
-        self.drain(stream).await
+    ) -> Result<(), SendError> {
+        message::encode_raw_frame_into(&mut self.out, type_id, payload).map_err(frame_too_large)?;
+        Ok(self.drain(stream).await?)
     }
 
     /// Writes the pending tail, then shuts the write side down (for TLS: `close_notify`).
@@ -186,6 +305,7 @@ pub struct Connection<S> {
     stream: S,
     reader: FrameReader,
     write: WriteBuffer,
+    limits: SharedLimits,
 }
 
 impl<S> std::fmt::Debug for Connection<S> {
@@ -222,8 +342,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         options: ConnectionOptions,
     ) -> Result<(Self, HandshakeOutcome), HandshakeError> {
         let mut reader = FrameReader::new(options.frame_limit);
-        let outcome = handshake::perform_buffered_handshake(&mut stream, &mut reader, client_info, credentials).await?;
-        Ok((Connection { stream, reader, write: WriteBuffer::new() }, outcome))
+        let mut limits = ServerTextLimits::CLIENT_DEFAULT;
+        let outcome =
+            handshake::perform_buffered_handshake(&mut stream, &mut reader, &mut limits, client_info, credentials)
+                .await?;
+        let limits = SharedLimits::new(limits);
+        Ok((Connection { stream, reader, write: WriteBuffer::new(), limits }, outcome))
     }
 
     /// Reads and decodes exactly one incoming item: either the next control message, or `Closed` if
@@ -237,8 +361,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ///
     /// A [`FramingError::PayloadTooLarge`] when a frame header announces more than the frame limit
     /// (the error repeats on every further call), other I/O errors, and decode errors.
+    ///
+    /// A `ServerConfig` updates [`Connection::server_limits`] before it is returned.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
-        next_event_from(&mut self.reader, &mut self.stream).await
+        next_event_from(&mut self.reader, &mut self.stream, &self.limits).await
+    }
+
+    /// A snapshot of the text and image limits the connection tracks: the client defaults until the
+    /// server's `ServerConfig`, then what the server announced. See the module docs.
+    pub fn server_limits(&self) -> ServerTextLimits {
+        self.limits.snapshot()
     }
 
     /// The largest incoming frame payload accepted.
@@ -258,9 +390,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// concerns become plain caller-side `Duration`s in an async model, not callbacks this type polls.
     ///
     /// Cancellation: see the module docs; a cancelled send may still be delivered later.
-    pub async fn send_ping(&mut self, timestamp: u64, stats: &PingStats) -> Result<(), Error> {
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Rejected`] (not fatal, nothing written) or [`SendError::Failed`] (fatal).
+    pub async fn send_ping(&mut self, timestamp: u64, stats: &PingStats) -> Result<(), SendError> {
         let ping = ping::build_ping_message(timestamp, stats);
-        self.write.send(&mut self.stream, MessageType::Ping, &ping).await
+        self.write.send(&mut self.stream, &self.limits, MessageType::Ping, &ping).await
     }
 
     /// Sends a `TextMessage` (§4.3) — one of the handful of actions this port treats as always
@@ -268,18 +404,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// build convenience wrappers for at all (§10: no business-logic layer beyond the wire protocol
     /// itself; a caller sends any other outgoing message type via `send_raw`).
     ///
+    /// The text is checked against [`Connection::server_limits`] first; an over-limit message is refused
+    /// with [`SendError::Rejected`] and nothing is written.
+    ///
     /// Cancellation: see the module docs; a cancelled send may still be delivered later.
-    pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), Error> {
-        self.write.send(&mut self.stream, MessageType::TextMessage, message).await
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Rejected`] (not fatal, nothing written) or [`SendError::Failed`] (fatal).
+    pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), SendError> {
+        self.write.send(&mut self.stream, &self.limits, MessageType::TextMessage, message).await
     }
 
     /// Encodes and sends any other outgoing control message by its wire type — the escape hatch for
     /// every message this type has no dedicated `send_*` helper for, so `Connection` never needs to
     /// grow one-off wrappers for the rest of the 27-entry catalog (§4.3) to stay a complete client.
     ///
+    /// The message is checked with [`OutgoingMessage::check_limits`] against
+    /// [`Connection::server_limits`] before it is encoded (a `UserState` comment or texture, a
+    /// `ChannelState` description); an over-limit message is refused with [`SendError::Rejected`] and
+    /// nothing is written.
+    ///
     /// Cancellation: see the module docs; a cancelled send may still be delivered later.
-    pub async fn send_raw<M: prost::Message>(&mut self, message_type: MessageType, message: &M) -> Result<(), Error> {
-        self.write.send(&mut self.stream, message_type, message).await
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Rejected`] (not fatal, nothing written) or [`SendError::Failed`] (fatal).
+    pub async fn send_raw<M: OutgoingMessage>(
+        &mut self,
+        message_type: MessageType,
+        message: &M,
+    ) -> Result<(), SendError> {
+        self.write.send(&mut self.stream, &self.limits, message_type, message).await
     }
 
     /// Sends `payload` as a TCP `UDPTunnel` message (§4.2 ID 1, `MessageType::UdpTunnel`) — the raw
@@ -292,10 +448,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// this only performs whichever transport it decides on.
     ///
     /// A payload above [`crate::tcp::PROTOCOL_MAX_PAYLOAD_LEN`] is refused with
-    /// [`FramingError::PayloadTooLarge`] and nothing is written.
+    /// [`SendError::Rejected`] with [`LimitExceeded::FrameTooLarge`] and nothing is written.
     ///
     /// Cancellation: see the module docs; a cancelled send may still be delivered later.
-    pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), Error> {
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Rejected`] (not fatal, nothing written) or [`SendError::Failed`] (fatal).
+    pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), SendError> {
         self.write.send_payload(&mut self.stream, MessageType::UdpTunnel.into(), payload).await
     }
 
@@ -322,12 +482,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// the writer. The halves share the stream through `tokio::io::split`: **the stream is closed only
     /// when both halves are dropped**, so dropping one of them closes nothing. A supervisor must drop
     /// or abort both tasks when either ends, or call [`ConnectionWriter::shutdown`] to end the write
-    /// side.
+    /// side. The halves share the tracked server limits.
     pub fn into_split(self) -> (ConnectionReader<ReadHalf<S>>, ConnectionWriter<WriteHalf<S>>) {
         let (read_half, write_half) = tokio::io::split(self.stream);
         (
-            ConnectionReader { stream: read_half, reader: self.reader },
-            ConnectionWriter { stream: write_half, write: self.write },
+            ConnectionReader { stream: read_half, reader: self.reader, limits: self.limits.clone() },
+            ConnectionWriter { stream: write_half, write: self.write, limits: self.limits },
         )
     }
 
@@ -346,6 +506,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 pub struct ConnectionReader<R> {
     stream: R,
     reader: FrameReader,
+    limits: SharedLimits,
 }
 
 impl<R> std::fmt::Debug for ConnectionReader<R> {
@@ -361,8 +522,15 @@ impl<R: AsyncRead + Unpin> ConnectionReader<R> {
     /// Reads and decodes exactly one incoming item; see [`Connection::next_event`].
     ///
     /// **Cancel-safe**: dropping the future loses nothing.
+    ///
+    /// A `ServerConfig` updates the limits shared with the [`ConnectionWriter`] before it is returned.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
-        next_event_from(&mut self.reader, &mut self.stream).await
+        next_event_from(&mut self.reader, &mut self.stream, &self.limits).await
+    }
+
+    /// A snapshot of the tracked server limits; see [`Connection::server_limits`].
+    pub fn server_limits(&self) -> ServerTextLimits {
+        self.limits.snapshot()
     }
 
     /// The largest incoming frame payload accepted.
@@ -383,6 +551,7 @@ impl<R: AsyncRead + Unpin> ConnectionReader<R> {
 pub struct ConnectionWriter<W> {
     stream: W,
     write: WriteBuffer,
+    limits: SharedLimits,
 }
 
 impl<W> std::fmt::Debug for ConnectionWriter<W> {
@@ -393,24 +562,34 @@ impl<W> std::fmt::Debug for ConnectionWriter<W> {
 
 impl<W: AsyncWrite + Unpin> ConnectionWriter<W> {
     /// Sends one TCP keepalive `Ping`; see [`Connection::send_ping`].
-    pub async fn send_ping(&mut self, timestamp: u64, stats: &PingStats) -> Result<(), Error> {
+    pub async fn send_ping(&mut self, timestamp: u64, stats: &PingStats) -> Result<(), SendError> {
         let ping = ping::build_ping_message(timestamp, stats);
-        self.write.send(&mut self.stream, MessageType::Ping, &ping).await
+        self.write.send(&mut self.stream, &self.limits, MessageType::Ping, &ping).await
     }
 
     /// Sends a `TextMessage`; see [`Connection::send_text_message`].
-    pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), Error> {
-        self.write.send(&mut self.stream, MessageType::TextMessage, message).await
+    pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), SendError> {
+        self.write.send(&mut self.stream, &self.limits, MessageType::TextMessage, message).await
     }
 
     /// Encodes and sends any other outgoing control message; see [`Connection::send_raw`].
-    pub async fn send_raw<M: prost::Message>(&mut self, message_type: MessageType, message: &M) -> Result<(), Error> {
-        self.write.send(&mut self.stream, message_type, message).await
+    pub async fn send_raw<M: OutgoingMessage>(
+        &mut self,
+        message_type: MessageType,
+        message: &M,
+    ) -> Result<(), SendError> {
+        self.write.send(&mut self.stream, &self.limits, message_type, message).await
     }
 
     /// Sends `payload` as a TCP `UDPTunnel` message; see [`Connection::send_udp_tunnel`].
-    pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), Error> {
+    pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), SendError> {
         self.write.send_payload(&mut self.stream, MessageType::UdpTunnel.into(), payload).await
+    }
+
+    /// A snapshot of the tracked server limits, kept current by the [`ConnectionReader`]; see
+    /// [`Connection::server_limits`].
+    pub fn server_limits(&self) -> ServerTextLimits {
+        self.limits.snapshot()
     }
 
     /// Writes whatever a cancelled `send_*` left unwritten, then flushes the stream.
@@ -1046,12 +1225,12 @@ mod tests {
 
         let too_big = vec![0u8; tcp::PROTOCOL_MAX_PAYLOAD_LEN as usize + 1];
         let err = connection.send_udp_tunnel(&too_big).await.unwrap_err();
-        assert!(
-            matches!(err, MessageError::Framing(FramingError::PayloadTooLarge(n)) if n == tcp::PROTOCOL_MAX_PAYLOAD_LEN + 1)
-        );
-        let big_text = mumble_proto::tcp::TextMessage { message: "x".repeat(too_big.len()), ..Default::default() };
-        let err = connection.send_text_message(&big_text).await.unwrap_err();
-        assert!(matches!(err, MessageError::Framing(FramingError::PayloadTooLarge(_))));
+        assert!(matches!(err, SendError::Rejected(LimitExceeded::FrameTooLarge { length }) if length == too_big.len()));
+        assert!(!err.is_fatal());
+        // A message without a text limit, so only the frame cap can refuse it.
+        let big_data = mumble_proto::tcp::PluginDataTransmission { data: Some(too_big), ..Default::default() };
+        let err = connection.send_raw(MessageType::PluginDataTransmission, &big_data).await.unwrap_err();
+        assert!(matches!(err, SendError::Rejected(LimitExceeded::FrameTooLarge { .. })));
 
         assert_eq!(controls.write_calls(), before, "nothing may reach the stream");
         assert_eq!(connection.pending_len(), 0, "nothing may be left in the buffer");
@@ -1077,7 +1256,8 @@ mod tests {
         let (mut connection, server_io) = handshaken(4096).await;
         drop(server_io);
         let err = connection.send_ping(1, &PingStats::default()).await.unwrap_err();
-        assert!(matches!(err, MessageError::Framing(FramingError::Io(_))));
+        assert!(matches!(err, SendError::Failed(MessageError::Framing(FramingError::Io(_)))));
+        assert!(err.is_fatal());
     }
 
     // ---- split (L7) ----------------------------------------------------------------------------
@@ -1238,5 +1418,238 @@ mod tests {
         // The server can still talk to the reader half.
         server_io.write_all(&encoded(MessageType::ChannelState, &channel_state(8, "reply"))).await.unwrap();
         assert_eq!(expect_channel_state(reader.next_event().await.unwrap()).name.as_deref(), Some("reply"));
+    }
+
+    // ---- server limits and rejected sends (L2b) ------------------------------------------------
+
+    fn server_config_frame(config: mumble_proto::tcp::ServerConfig) -> Vec<u8> {
+        encoded(MessageType::ServerConfig, &config)
+    }
+
+    fn limits_config(
+        allow_html: Option<bool>,
+        message_length: Option<u32>,
+        image_message_length: Option<u32>,
+    ) -> mumble_proto::tcp::ServerConfig {
+        mumble_proto::tcp::ServerConfig { allow_html, message_length, image_message_length, ..Default::default() }
+    }
+
+    async fn expect_server_config(event: Event) -> mumble_proto::tcp::ServerConfig {
+        match event {
+            Event::Message(message) => match *message {
+                Message::ServerConfig(config) => config,
+                other => panic!("expected ServerConfig, got {other:?}"),
+            },
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_start_at_the_client_defaults() {
+        let (connection, _server_io) = handshaken(4096).await;
+        assert_eq!(connection.server_limits(), ServerTextLimits::CLIENT_DEFAULT);
+        let (reader, writer) = connection.into_split();
+        assert_eq!(reader.server_limits(), ServerTextLimits::CLIENT_DEFAULT);
+        assert_eq!(writer.server_limits(), ServerTextLimits::CLIENT_DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn a_server_config_after_server_sync_updates_the_limits() {
+        let (mut connection, mut server_io) = handshaken(4096).await;
+        let config = limits_config(Some(false), Some(100), Some(1_048_576));
+        server_io.write_all(&server_config_frame(config.clone())).await.unwrap();
+
+        // The event is delivered unchanged, and the limits are already updated when it is.
+        assert_eq!(expect_server_config(connection.next_event().await.unwrap()).await, config);
+        let mut expected = ServerTextLimits::CLIENT_DEFAULT;
+        expected.apply_server_config(&config);
+        assert_eq!(connection.server_limits(), expected);
+        assert!(!connection.server_limits().allow_html());
+        assert_eq!(connection.server_limits().message_length().map(std::num::NonZeroU32::get), Some(100));
+    }
+
+    #[tokio::test]
+    async fn a_partial_live_server_config_updates_only_its_fields() {
+        let (mut connection, mut server_io) = handshaken(4096).await;
+        server_io.write_all(&server_config_frame(limits_config(Some(false), Some(100), Some(2000)))).await.unwrap();
+        connection.next_event().await.unwrap();
+        let full = connection.server_limits();
+
+        let partial = mumble_proto::tcp::ServerConfig { message_length: Some(300), ..Default::default() };
+        server_io.write_all(&server_config_frame(partial.clone())).await.unwrap();
+        assert_eq!(expect_server_config(connection.next_event().await.unwrap()).await, partial);
+
+        let updated = connection.server_limits();
+        assert_eq!(updated.message_length().map(std::num::NonZeroU32::get), Some(300));
+        assert_eq!(updated.allow_html(), full.allow_html());
+        assert_eq!(updated.image_message_length(), full.image_message_length());
+    }
+
+    #[tokio::test]
+    async fn a_server_config_before_server_sync_is_applied() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            tcp::read_frame(&mut server_io).await.unwrap();
+            tcp::read_frame(&mut server_io).await.unwrap();
+            let mut reply = server_config_frame(limits_config(Some(false), Some(64), Some(0)));
+            reply.extend(server_sync_frame());
+            server_io.write_all(&reply).await.unwrap();
+            server_io
+        });
+        let (connection, outcome) = Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap();
+        let _server_io = server.await.unwrap();
+
+        assert_eq!(outcome.session, 42);
+        let limits = connection.server_limits();
+        assert!(!limits.allow_html());
+        assert_eq!(limits.message_length().map(std::num::NonZeroU32::get), Some(64));
+        assert_eq!(limits.image_message_length(), None);
+    }
+
+    #[tokio::test]
+    async fn an_over_limit_text_message_is_rejected_and_nothing_is_written() {
+        let (mut connection, _server_io, controls) = handshaken_wire().await;
+        let before = controls.write_calls();
+
+        // 6000 units over the client default of 5000, no markup.
+        let err = connection.send_text_message(&text(&"x".repeat(6000))).await.unwrap_err();
+        assert!(matches!(err, SendError::Rejected(LimitExceeded::TextTooLong { length: 6000, limit: 5000 })));
+        assert!(!err.is_fatal());
+        assert_eq!(controls.write_calls(), before, "nothing may reach the stream");
+        assert_eq!(connection.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_connection_stays_usable_after_a_rejection() {
+        let (mut connection, mut server_io) = handshaken(1 << 16).await;
+        connection.send_text_message(&text(&"x".repeat(6000))).await.unwrap_err();
+
+        connection.send_ping(7, &PingStats::default()).await.unwrap();
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::Ping(ping) => assert_eq!(ping.timestamp, Some(7)),
+            other => panic!("the rejected message must not have been written, got {other:?}"),
+        }
+
+        server_io.write_all(&encoded(MessageType::ChannelState, &channel_state(5, "still here"))).await.unwrap();
+        assert_eq!(expect_channel_state(connection.next_event().await.unwrap()).name.as_deref(), Some("still here"));
+        connection.send_text_message(&text("short")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rejection_leaves_a_pending_tail_untouched() {
+        let (mut connection, mut server_io, controls) = handshaken_wire().await;
+        controls.trickle(true);
+        poll_then_drop(connection.send_text_message(&text("tail")), 1);
+        let pending = connection.pending_len();
+        assert!(pending > 0);
+
+        connection.send_text_message(&text(&"x".repeat(6000))).await.unwrap_err();
+        assert_eq!(connection.pending_len(), pending, "a rejection neither drains nor extends the buffer");
+
+        controls.trickle(false);
+        connection.flush_pending().await.unwrap();
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::TextMessage(received) => assert_eq!(received.message, "tail"),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_limits_announced_by_the_server_decide_what_is_rejected() {
+        let (mut connection, mut server_io) = handshaken(1 << 16).await;
+        server_io.write_all(&server_config_frame(limits_config(Some(false), Some(10), None))).await.unwrap();
+        connection.next_event().await.unwrap();
+
+        connection.send_text_message(&text("0123456789")).await.unwrap();
+        assert!(matches!(
+            connection.send_text_message(&text("01234567890")).await.unwrap_err(),
+            SendError::Rejected(LimitExceeded::TextTooLong { length: 11, limit: 10 })
+        ));
+
+        // Lifting the limit live makes the same text acceptable.
+        server_io.write_all(&server_config_frame(limits_config(None, Some(0), Some(0)))).await.unwrap();
+        connection.next_event().await.unwrap();
+        connection.send_text_message(&text("01234567890")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_raw_rejects_an_over_limit_comment_texture_and_description() {
+        let (mut connection, _server_io, controls) = handshaken_wire().await;
+        let before = controls.write_calls();
+
+        let comment = mumble_proto::tcp::UserState { comment: Some("x".repeat(6000)), ..Default::default() };
+        let err = connection.send_raw(MessageType::UserState, &comment).await.unwrap_err();
+        assert!(matches!(err, SendError::Rejected(LimitExceeded::TextTooLong { .. })));
+
+        let texture = mumble_proto::tcp::UserState { texture: Some(vec![0; 131_073]), ..Default::default() };
+        let err = connection.send_raw(MessageType::UserState, &texture).await.unwrap_err();
+        assert!(matches!(err, SendError::Rejected(LimitExceeded::TextureTooLarge { length: 131_073, limit: 131_072 })));
+
+        let description = mumble_proto::tcp::ChannelState { description: Some("x".repeat(6000)), ..Default::default() };
+        let err = connection.send_raw(MessageType::ChannelState, &description).await.unwrap_err();
+        assert!(matches!(err, SendError::Rejected(LimitExceeded::TextTooLong { .. })));
+
+        assert_eq!(controls.write_calls(), before, "nothing may reach the stream");
+
+        // Within the limits the same messages go out.
+        let ok = mumble_proto::tcp::UserState { comment: Some("fine".into()), ..Default::default() };
+        connection.send_raw(MessageType::UserState, &ok).await.unwrap();
+        assert!(controls.write_calls() > before);
+    }
+
+    #[tokio::test]
+    async fn a_server_config_read_by_the_reader_half_applies_to_the_writer_half() {
+        let (connection, mut server_io) = handshaken(1 << 16).await;
+        let (mut reader, mut writer) = connection.into_split();
+
+        let long = "x".repeat(6000);
+        assert!(matches!(
+            writer.send_text_message(&text(&long)).await.unwrap_err(),
+            SendError::Rejected(LimitExceeded::TextTooLong { .. })
+        ));
+
+        server_io.write_all(&server_config_frame(limits_config(None, Some(7000), None))).await.unwrap();
+        // The reader runs in its own task; the writer judges by what it announced.
+        let reader_task = tokio::spawn(async move {
+            reader.next_event().await.unwrap();
+            reader
+        });
+        let reader = reader_task.await.unwrap();
+        assert_eq!(writer.server_limits(), reader.server_limits());
+
+        let writer_task = tokio::spawn(async move {
+            writer.send_text_message(&text(&long)).await.unwrap();
+            writer
+        });
+        let _writer = writer_task.await.unwrap();
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::TextMessage(received) => assert_eq!(received.message.len(), 6000),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_io_failure_is_fatal() {
+        let (connection, server_io) = handshaken(4096).await;
+        let (_reader, mut writer) = connection.into_split();
+        drop(server_io);
+        let err = writer.send_text_message(&text("hello")).await.unwrap_err();
+        assert!(matches!(err, SendError::Failed(MessageError::Framing(FramingError::Io(_)))));
+        assert!(err.is_fatal());
+    }
+
+    #[test]
+    fn rejection_display_names_the_limit() {
+        let rejected = SendError::Rejected(LimitExceeded::TextTooLong { length: 6000, limit: 5000 });
+        let shown = rejected.to_string();
+        assert!(shown.contains("6000") && shown.contains("5000"), "{shown}");
+        assert!(shown.contains("nothing was sent"), "{shown}");
+
+        let frame = SendError::Rejected(LimitExceeded::FrameTooLarge { length: 9_000_000 });
+        assert!(frame.to_string().contains("9000000"));
+
+        let failed = SendError::Failed(MessageError::Framing(FramingError::Io(io::ErrorKind::BrokenPipe.into())));
+        assert!(!failed.to_string().contains("refused locally"));
+        assert!(std::error::Error::source(&failed).is_some());
     }
 }

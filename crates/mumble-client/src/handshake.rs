@@ -12,6 +12,7 @@
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+use crate::limits::ServerTextLimits;
 use crate::message::{self, Message, MessageError};
 use crate::tcp::{FrameReader, FramingError, MessageType, HEADER_LEN};
 
@@ -243,7 +244,13 @@ async fn send_handshake_messages<S: AsyncWrite + Unpin>(
 }
 
 /// Reads messages from `source` until `Reject` (`Err`) or `ServerSync` (`Ok`, §6.1 point 5).
-async fn collect_outcome<M: MessageSource>(source: &mut M) -> Result<HandshakeOutcome, HandshakeError> {
+///
+/// A `ServerConfig` seen before `ServerSync` is applied to `limits`; the caller keeps tracking the same
+/// value afterwards.
+async fn collect_outcome<M: MessageSource>(
+    source: &mut M,
+    limits: &mut ServerTextLimits,
+) -> Result<HandshakeOutcome, HandshakeError> {
     let mut outcome = HandshakeOutcome::default();
 
     loop {
@@ -253,6 +260,7 @@ async fn collect_outcome<M: MessageSource>(source: &mut M) -> Result<HandshakeOu
             Message::CryptSetup(crypt_setup) => outcome.crypt_setup = Some(crypt_setup),
             Message::ChannelState(channel_state) => outcome.channel_states.push(channel_state),
             Message::UserState(user_state) => outcome.user_states.push(user_state),
+            Message::ServerConfig(config) => limits.apply_server_config(&config),
             Message::ServerSync(server_sync) => {
                 outcome.session = server_sync.session.unwrap_or_default();
                 outcome.max_bandwidth = server_sync.max_bandwidth;
@@ -283,19 +291,23 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     credentials: &Credentials,
 ) -> Result<HandshakeOutcome, HandshakeError> {
     send_handshake_messages(stream, client_info, credentials).await?;
-    collect_outcome(&mut ExactSource(stream)).await
+    // The limits are only tracked by a `Connection`; a bare stream has nobody to hand them to.
+    let mut limits = ServerTextLimits::CLIENT_DEFAULT;
+    collect_outcome(&mut ExactSource(stream), &mut limits).await
 }
 
 /// The handshake of a `Connection`: like [`perform_handshake`], but reading through `reader`, so the
-/// frame limit applies and bytes read past `ServerSync` stay buffered in `reader`.
+/// frame limit applies and bytes read past `ServerSync` stay buffered in `reader`. A `ServerConfig` that
+/// arrives before `ServerSync` is applied to `limits`.
 pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     reader: &mut FrameReader,
+    limits: &mut ServerTextLimits,
     client_info: &ClientInfo,
     credentials: &Credentials,
 ) -> Result<HandshakeOutcome, HandshakeError> {
     send_handshake_messages(stream, client_info, credentials).await?;
-    collect_outcome(&mut BufferedSource { stream, reader }).await
+    collect_outcome(&mut BufferedSource { stream, reader }, limits).await
 }
 
 #[cfg(test)]
