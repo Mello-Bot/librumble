@@ -422,4 +422,97 @@ mod tests {
         assert!(matches!(connection.next_event().await.unwrap(), Event::Message(_)));
         assert_eq!(connection.next_event().await.unwrap(), Event::Closed);
     }
+
+    #[tokio::test]
+    async fn split_halves_work_concurrently_over_tls() {
+        use crate::connection::Event;
+        use crate::ping::PingStats;
+        use tokio::io::AsyncWriteExt;
+
+        // Frames of 50 000 bytes span several 16 KiB TLS records in each direction, over a transport
+        // small enough that neither side can finish writing before the other reads.
+        const LEN: usize = 50_000;
+        let (connection, server_tls) = tls_connection(4096).await;
+        let (mut reader, mut writer) = connection.into_split();
+        let (mut server_read, mut server_write) = tokio::io::split(server_tls);
+
+        let client_reader = tokio::spawn(async move {
+            match reader.next_event().await.unwrap() {
+                Event::Message(message) => *message,
+                Event::Closed => panic!("closed early"),
+            }
+        });
+        let client_writer = tokio::spawn(async move {
+            let long = mumble_proto::tcp::TextMessage { message: "t".repeat(LEN), ..Default::default() };
+            writer.send_text_message(&long).await.unwrap();
+            writer.send_ping(9, &PingStats::default()).await.unwrap();
+            writer
+        });
+        let server_reader = tokio::spawn(async move {
+            let text = crate::message::read_message(&mut server_read).await.unwrap();
+            let ping = crate::message::read_message(&mut server_read).await.unwrap();
+            (text, ping)
+        });
+        let server_writer = tokio::spawn(async move {
+            crate::message::write_message(&mut server_write, tcp::MessageType::ChannelState, &big_channel_state(LEN))
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+            server_write
+        });
+
+        let timeout = std::time::Duration::from_secs(10);
+        match tokio::time::timeout(timeout, client_reader).await.unwrap().unwrap() {
+            crate::message::Message::ChannelState(state) => assert_eq!(state.name.map(|n| n.len()), Some(LEN)),
+            other => panic!("expected ChannelState, got {other:?}"),
+        }
+        let (text, ping) = tokio::time::timeout(timeout, server_reader).await.unwrap().unwrap();
+        match text {
+            crate::message::Message::TextMessage(text) => assert_eq!(text.message.len(), LEN),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+        assert!(matches!(ping, crate::message::Message::Ping(p) if p.timestamp == Some(9)));
+        let _writer = client_writer.await.unwrap();
+        let _server_write = server_writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_writes_the_pending_tail_then_close_notify() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        use tokio::io::AsyncReadExt;
+
+        // A transport of 1 KiB and a 300 KB message: the send cannot finish while the server is not reading.
+        let (mut connection, mut server_tls) = tls_connection(1024).await;
+        let long = mumble_proto::tcp::TextMessage { message: "z".repeat(300_000), ..Default::default() };
+        {
+            let mut send = std::pin::pin!(connection.send_text_message(&long));
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..8 {
+                assert!(send.as_mut().poll(&mut cx).is_pending(), "the send must be stuck behind the server");
+            }
+        }
+        assert!(connection.pending_len() > 0, "the cancelled send leaves a tail");
+
+        let server = async {
+            let message = crate::message::read_message(&mut server_tls).await.unwrap();
+            let mut byte = [0u8; 1];
+            let after = server_tls.read(&mut byte).await;
+            (message, after)
+        };
+        let (shutdown, (message, after)) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(connection.shutdown(), server)
+        })
+        .await
+        .unwrap();
+        shutdown.unwrap();
+
+        match message {
+            crate::message::Message::TextMessage(received) => assert_eq!(received.message.len(), 300_000),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+        // A `close_notify` is a clean end of stream, not `UnexpectedEof`.
+        assert_eq!(after.unwrap(), 0);
+        assert_eq!(connection.pending_len(), 0);
+    }
 }

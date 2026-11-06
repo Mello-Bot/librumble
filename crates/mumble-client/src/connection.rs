@@ -17,17 +17,20 @@
 //! `Result` does the same per read, so a redundant success-carrying `Event` variant would just be
 //! `Result` reinvented one layer up.
 //!
-//! # Reading and writing
+//! # Reading, writing and splitting
 //!
-//! Reading goes through a buffer: [`Connection::next_event`] is
+//! Reading goes through a buffer: [`Connection::next_event`] and [`ConnectionReader::next_event`] are
 //! **cancel-safe**, so a `select!` arm that drops the future loses no byte. Incoming frames are bounded
 //! by a [`FrameLimit`] (default: the protocol maximum). Writing encodes each message into one reused
 //! buffer and writes it with a single call. Dropping a `send_*` future half-way leaves the unwritten
-//! tail in that buffer; the next `send_*` or [`Connection::flush_pending`]
+//! tail in that buffer; the next `send_*`, [`Connection::flush_pending`] or [`Connection::shutdown`]
 //! writes it first, so the stream never carries a torn frame. Consequences, which every `send_*` repeats:
 //! a send that was cancelled may still be delivered later, and each further cancellation while the peer
 //! is slow adds one more frame to the backlog ([`Connection::pending_len`]). Send from a task that never
 //! cancels a send where that matters.
+//!
+//! [`Connection::into_split`] turns the connection into a [`ConnectionReader`] and a
+//! [`ConnectionWriter`] that can live in separate tasks. This crate spawns nothing itself.
 //!
 //! # End of the connection
 //!
@@ -36,7 +39,7 @@
 //! drops the TCP connection without a `close_notify` (a kick, a ban or a timeout does this).
 
 use bytes::BytesMut;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
 use crate::message::{self, Message, MessageError};
@@ -158,6 +161,12 @@ impl WriteBuffer {
     ) -> Result<(), Error> {
         message::encode_raw_frame_into(&mut self.out, type_id, payload).map_err(FramingError::from)?;
         self.drain(stream).await
+    }
+
+    /// Writes the pending tail, then shuts the write side down (for TLS: `close_notify`).
+    async fn shutdown<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) -> Result<(), Error> {
+        self.drain(stream).await?;
+        stream.shutdown().await.map_err(io_error)
     }
 }
 
@@ -301,12 +310,123 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.write.len()
     }
 
+    /// Writes the pending tail, then shuts the write side down: for a TLS stream this sends
+    /// `close_notify`, and the peer reads a clean EOF.
+    pub async fn shutdown(&mut self) -> Result<(), Error> {
+        self.write.shutdown(&mut self.stream).await
+    }
+
+    /// Splits the connection into a reader and a writer half that can be used from separate tasks.
+    ///
+    /// Bytes already buffered for reading stay with the reader, and a pending write tail stays with
+    /// the writer. The halves share the stream through `tokio::io::split`: **the stream is closed only
+    /// when both halves are dropped**, so dropping one of them closes nothing. A supervisor must drop
+    /// or abort both tasks when either ends, or call [`ConnectionWriter::shutdown`] to end the write
+    /// side.
+    pub fn into_split(self) -> (ConnectionReader<ReadHalf<S>>, ConnectionWriter<WriteHalf<S>>) {
+        let (read_half, write_half) = tokio::io::split(self.stream);
+        (
+            ConnectionReader { stream: read_half, reader: self.reader },
+            ConnectionWriter { stream: write_half, write: self.write },
+        )
+    }
+
     /// Unwraps back to the underlying stream (e.g. to shut it down explicitly, or hand it off).
     /// Bytes read from the stream but not yet returned by `next_event`, and bytes of a cancelled send
     /// not yet written, are discarded. Dropping a `Connection` instead simply drops the stream, which
     /// is a clean disconnect for both `tokio::net::TcpStream` and `TlsStream`.
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+/// The reading half of a split [`Connection`]; see [`Connection::into_split`].
+///
+/// `Debug` prints the buffered length and the frame limit, never contents.
+pub struct ConnectionReader<R> {
+    stream: R,
+    reader: FrameReader,
+}
+
+impl<R> std::fmt::Debug for ConnectionReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionReader")
+            .field("buffered_len", &self.reader.buffered_len())
+            .field("frame_limit", &self.reader.limit())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: AsyncRead + Unpin> ConnectionReader<R> {
+    /// Reads and decodes exactly one incoming item; see [`Connection::next_event`].
+    ///
+    /// **Cancel-safe**: dropping the future loses nothing.
+    pub async fn next_event(&mut self) -> Result<Event, Error> {
+        next_event_from(&mut self.reader, &mut self.stream).await
+    }
+
+    /// The largest incoming frame payload accepted.
+    pub fn frame_limit(&self) -> FrameLimit {
+        self.reader.limit()
+    }
+
+    /// Changes the frame limit; see [`Connection::set_frame_limit`].
+    pub fn set_frame_limit(&mut self, limit: FrameLimit) {
+        self.reader.set_limit(limit);
+    }
+}
+
+/// The writing half of a split [`Connection`]; see [`Connection::into_split`].
+///
+/// Every `send_*` behaves as on [`Connection`], including the cancellation semantics of the module
+/// docs. `Debug` prints the pending length, never contents.
+pub struct ConnectionWriter<W> {
+    stream: W,
+    write: WriteBuffer,
+}
+
+impl<W> std::fmt::Debug for ConnectionWriter<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionWriter").field("pending_len", &self.write.len()).finish_non_exhaustive()
+    }
+}
+
+impl<W: AsyncWrite + Unpin> ConnectionWriter<W> {
+    /// Sends one TCP keepalive `Ping`; see [`Connection::send_ping`].
+    pub async fn send_ping(&mut self, timestamp: u64, stats: &PingStats) -> Result<(), Error> {
+        let ping = ping::build_ping_message(timestamp, stats);
+        self.write.send(&mut self.stream, MessageType::Ping, &ping).await
+    }
+
+    /// Sends a `TextMessage`; see [`Connection::send_text_message`].
+    pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), Error> {
+        self.write.send(&mut self.stream, MessageType::TextMessage, message).await
+    }
+
+    /// Encodes and sends any other outgoing control message; see [`Connection::send_raw`].
+    pub async fn send_raw<M: prost::Message>(&mut self, message_type: MessageType, message: &M) -> Result<(), Error> {
+        self.write.send(&mut self.stream, message_type, message).await
+    }
+
+    /// Sends `payload` as a TCP `UDPTunnel` message; see [`Connection::send_udp_tunnel`].
+    pub async fn send_udp_tunnel(&mut self, payload: &[u8]) -> Result<(), Error> {
+        self.write.send_payload(&mut self.stream, MessageType::UdpTunnel.into(), payload).await
+    }
+
+    /// Writes whatever a cancelled `send_*` left unwritten, then flushes the stream.
+    pub async fn flush_pending(&mut self) -> Result<(), Error> {
+        self.write.drain(&mut self.stream).await
+    }
+
+    /// Bytes encoded but not yet written; see [`Connection::pending_len`].
+    pub fn pending_len(&self) -> usize {
+        self.write.len()
+    }
+
+    /// Writes the pending tail, then shuts the write side down (for TLS: `close_notify`). The read side
+    /// of the stream stays open until the reader half is dropped as well.
+    pub async fn shutdown(&mut self) -> Result<(), Error> {
+        self.write.shutdown(&mut self.stream).await
     }
 }
 
@@ -319,7 +439,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use tokio::io::{DuplexStream, ReadBuf};
+    use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf};
 
     use super::*;
     use crate::tcp;
@@ -797,6 +917,12 @@ mod tests {
         assert!(shown.contains(&format!("pending_len: {}", connection.pending_len())), "{shown}");
         assert!(shown.contains("frame_limit"), "{shown}");
         assert!(!shown.contains("MARKER") && !shown.contains("83, 69, 67"), "{shown}");
+
+        let (reader, writer) = connection.into_split();
+        let (shown_reader, shown_writer) = (format!("{reader:?}"), format!("{writer:?}"));
+        assert!(shown_reader.contains(&format!("buffered_len: {}", bytes.len() - 1)), "{shown_reader}");
+        assert!(shown_writer.contains(&format!("pending_len: {}", writer.pending_len())), "{shown_writer}");
+        assert!(!shown_reader.contains("MARKER") && !shown_writer.contains("MARKER"));
     }
 
     #[test]
@@ -952,5 +1078,165 @@ mod tests {
         drop(server_io);
         let err = connection.send_ping(1, &PingStats::default()).await.unwrap_err();
         assert!(matches!(err, MessageError::Framing(FramingError::Io(_))));
+    }
+
+    // ---- split (L7) ----------------------------------------------------------------------------
+
+    #[test]
+    fn split_halves_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Connection<DuplexStream>>();
+        assert_send::<ConnectionReader<ReadHalf<DuplexStream>>>();
+        assert_send::<ConnectionWriter<WriteHalf<DuplexStream>>>();
+    }
+
+    #[tokio::test]
+    async fn split_halves_read_and_write_from_separate_tasks() {
+        let (connection, server_io) = handshaken(1 << 12).await;
+        let (mut reader, mut writer) = connection.into_split();
+        let (mut server_read, mut server_write) = tokio::io::split(server_io);
+
+        let reader_task = tokio::spawn(async move {
+            let mut names = Vec::new();
+            loop {
+                match reader.next_event().await.unwrap() {
+                    Event::Message(message) => match *message {
+                        Message::ChannelState(state) => names.push(state.name.unwrap()),
+                        other => panic!("unexpected {other:?}"),
+                    },
+                    Event::Closed => return names,
+                }
+            }
+        });
+        let writer_task = tokio::spawn(async move {
+            for i in 0..20u64 {
+                writer.send_ping(i, &PingStats::default()).await.unwrap();
+                writer.send_text_message(&text(&format!("message {i}"))).await.unwrap();
+            }
+            writer
+        });
+        let server_reader = tokio::spawn(async move {
+            let mut pings = 0;
+            let mut texts = 0;
+            for _ in 0..40 {
+                match message::read_message(&mut server_read).await.unwrap() {
+                    Message::Ping(_) => pings += 1,
+                    Message::TextMessage(_) => texts += 1,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            (pings, texts)
+        });
+        let server_writer = tokio::spawn(async move {
+            for i in 0..20u32 {
+                let state = channel_state(i, &format!("channel {i}"));
+                server_write.write_all(&encoded(MessageType::ChannelState, &state)).await.unwrap();
+            }
+            server_write.shutdown().await.unwrap();
+        });
+
+        assert_eq!(server_reader.await.unwrap(), (20, 20));
+        server_writer.await.unwrap();
+        let names = reader_task.await.unwrap();
+        assert_eq!(names.len(), 20);
+        assert_eq!(names[19], "channel 19");
+        let _writer = writer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_keeps_bytes_buffered_before_the_split() {
+        let (mut connection, mut server_io) = handshaken(1 << 16).await;
+        let mut both = encoded(MessageType::ChannelState, &channel_state(1, "first"));
+        both.extend(encoded(MessageType::ChannelState, &channel_state(2, "second")));
+        server_io.write_all(&both).await.unwrap();
+
+        expect_channel_state(connection.next_event().await.unwrap());
+        assert!(connection.reader.buffered_len() > 0, "the second frame was read ahead");
+
+        // The server stays silent from here on: the second frame can only come from the buffer.
+        let (mut reader, _writer) = connection.into_split();
+        let event = tokio::time::timeout(Duration::from_secs(5), reader.next_event()).await.unwrap().unwrap();
+        assert_eq!(expect_channel_state(event).name.as_deref(), Some("second"));
+        assert_eq!(reader.frame_limit(), FrameLimit::PROTOCOL_MAX);
+        reader.set_frame_limit(FrameLimit::MIN);
+        assert_eq!(reader.frame_limit(), FrameLimit::MIN);
+    }
+
+    #[tokio::test]
+    async fn split_keeps_a_pending_write_tail() {
+        let (mut connection, mut server_io, controls) = handshaken_wire().await;
+        controls.trickle(true);
+        poll_then_drop(connection.send_text_message(&text("tail survives the split")), 1);
+        let pending = connection.pending_len();
+        assert!(pending > 0);
+
+        let (_reader, mut writer) = connection.into_split();
+        assert_eq!(writer.pending_len(), pending);
+        writer.send_ping(3, &PingStats::default()).await.unwrap();
+
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::TextMessage(received) => assert_eq!(received.message, "tail survives the split"),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+        assert!(matches!(message::read_message(&mut server_io).await.unwrap(), Message::Ping(_)));
+    }
+
+    #[tokio::test]
+    async fn dropping_one_half_keeps_the_stream_open() {
+        let (connection, mut server_io) = handshaken(4096).await;
+        let (reader, mut writer) = connection.into_split();
+
+        // The reader half goes away; the writer still works and the server sees no EOF.
+        drop(reader);
+        writer.send_ping(1, &PingStats::default()).await.unwrap();
+        assert!(matches!(message::read_message(&mut server_io).await.unwrap(), Message::Ping(_)));
+        let eof = tokio::time::timeout(Duration::from_millis(100), message::read_message(&mut server_io)).await;
+        assert!(eof.is_err(), "the stream must stay open while one half lives");
+
+        // Only when the last half is dropped does the server read EOF.
+        drop(writer);
+        let err = message::read_message(&mut server_io).await.unwrap_err();
+        assert!(matches!(err, MessageError::Framing(FramingError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_writer_half_keeps_reading_possible() {
+        let (connection, mut server_io) = handshaken(4096).await;
+        let (mut reader, writer) = connection.into_split();
+        drop(writer);
+        server_io.write_all(&encoded(MessageType::ChannelState, &channel_state(4, "still readable"))).await.unwrap();
+        let event = reader.next_event().await.unwrap();
+        assert_eq!(expect_channel_state(event).name.as_deref(), Some("still readable"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_writes_the_pending_tail_then_ends_the_stream() {
+        let (mut connection, mut server_io, controls) = handshaken_wire().await;
+        controls.trickle(true);
+        poll_then_drop(connection.send_text_message(&text("last words")), 1);
+        assert!(connection.pending_len() > 0);
+
+        connection.shutdown().await.unwrap();
+        assert_eq!(connection.pending_len(), 0);
+
+        match message::read_message(&mut server_io).await.unwrap() {
+            Message::TextMessage(received) => assert_eq!(received.message, "last words"),
+            other => panic!("expected TextMessage, got {other:?}"),
+        }
+        let mut rest = Vec::new();
+        assert_eq!(server_io.read_to_end(&mut rest).await.unwrap(), 0, "a clean end of stream follows the tail");
+    }
+
+    #[tokio::test]
+    async fn writer_shutdown_ends_the_write_side_only() {
+        let (connection, mut server_io) = handshaken(4096).await;
+        let (mut reader, mut writer) = connection.into_split();
+        writer.shutdown().await.unwrap();
+
+        let mut rest = Vec::new();
+        assert_eq!(server_io.read_to_end(&mut rest).await.unwrap(), 0);
+        // The server can still talk to the reader half.
+        server_io.write_all(&encoded(MessageType::ChannelState, &channel_state(8, "reply"))).await.unwrap();
+        assert_eq!(expect_channel_state(reader.next_event().await.unwrap()).name.as_deref(), Some("reply"));
     }
 }
