@@ -12,6 +12,21 @@ A from-scratch Rust implementation of the Mumble client protocol, split into sma
 Unpublished and early-stage: the protocol layers are implemented and have been checked against a real
 Mumble 1.5 server, but the API may still change. Design notes and per-step logs live in `porting/`.
 
+Suitable as the base of a long-running client or bot:
+
+- Incoming frames are bounded (`FrameLimit`, default the protocol maximum `0x7fffff`, adjustable per
+  connection) and `next_event` is cancel-safe, so it can sit in a `select!` arm.
+- Each message is written from one reused buffer with a single write call; a connection splits into a reader
+  and a writer half for separate tasks (`Connection::into_split`).
+- The connection tracks the server's text and image limits and refuses an over-limit message with a
+  recoverable `SendError::Rejected` (nothing written, connection usable); only `SendError::Failed` is fatal.
+- TLS client certificates are supported (`tls::client_config_with_client_auth`).
+- Secrets (passwords, tokens, voice keys) are redacted in `Debug` output.
+
+Opus is bound through the `opus` 0.4 crate over `opusic-sys`, which vendors and statically links libopus
+1.6.1: building needs a C compiler and CMake, and nothing from the system. The work package log is
+`porting/WP-L01.md`.
+
 A live compatibility check is available as an example; it needs a reachable server:
 
 ```sh
