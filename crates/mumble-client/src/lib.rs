@@ -3,6 +3,7 @@ pub use mumble_proto;
 pub mod codec;
 pub mod connection;
 pub mod handshake;
+pub mod limits;
 pub mod message;
 pub mod ping;
 pub mod tcp;
