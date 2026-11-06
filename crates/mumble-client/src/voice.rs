@@ -63,10 +63,6 @@ use crate::voice_crypto::{DecryptError, EncryptError, VoiceCryptState};
 /// so decode buffers never truncate a legitimately large frame, not a tuned/typical value (Mumble
 /// itself typically uses 10-60ms frames).
 const MAX_OPUS_FRAME_SAMPLES: usize = (codec::SAMPLE_RATE as usize / 1000) * 120;
-/// Size of the Opus encode scratch buffer, generous so the encoder is never starved; the part of it
-/// handed to the encoder is [`MAX_OPUS_PAYLOAD`].
-const MAX_OPUS_PACKET_BYTES: usize = 4000;
-
 /// The largest voice packet a Murmur server accepts (`MumbleProtocol.h:68`). It bounds the bytes as
 /// they travel: a `UDPTunnel` payload (type byte plus protobuf, unencrypted), or a UDP datagram
 /// *after* encryption, which is the plaintext plus the
@@ -398,7 +394,7 @@ pub struct VoiceSession {
     /// buffer only avoids redundant zero-initialization of the scratch space, not the final allocation.
     opus_decode_scratch: Vec<i16>,
     /// Same reasoning as `opus_decode_scratch`, for [`Self::encode_audio_frame`]'s Opus-encode target
-    /// ([`MAX_OPUS_PACKET_BYTES`]).
+    /// ([`MAX_OPUS_PAYLOAD`] bytes).
     opus_encode_scratch: Vec<u8>,
     /// The `opus_data` buffer that [`Self::encode_tunnel_audio_frame_into`] moves through its message.
     tunnel_payload: Vec<u8>,
@@ -423,7 +419,7 @@ impl VoiceSession {
                 decode_channels: DecodeChannels::default(),
                 format: wire_format_for(server_version),
                 opus_decode_scratch: vec![0i16; MAX_OPUS_FRAME_SAMPLES],
-                opus_encode_scratch: vec![0u8; MAX_OPUS_PACKET_BYTES],
+                opus_encode_scratch: vec![0u8; MAX_OPUS_PAYLOAD],
                 tunnel_payload: Vec::new(),
             }),
             CryptSetupUpdate::ServerInitiatedDecryptIvResync { .. } | CryptSetupUpdate::UnexpectedShape => {
@@ -574,8 +570,8 @@ impl VoiceSession {
     /// The encoder is given [`MAX_OPUS_PAYLOAD`] bytes, like the official client, and fits the frame into
     /// them.
     fn encode_opus(&mut self, pcm: &[i16]) -> Result<usize, VoiceSessionError> {
-        self.opus_encode_scratch.resize(MAX_OPUS_PACKET_BYTES, 0);
-        Ok(self.encoder.encode_i16(pcm, &mut self.opus_encode_scratch[..MAX_OPUS_PAYLOAD])?)
+        self.opus_encode_scratch.resize(MAX_OPUS_PAYLOAD, 0);
+        Ok(self.encoder.encode_i16(pcm, &mut self.opus_encode_scratch)?)
     }
 
     /// Encodes+encrypts one outgoing UDP-protobuf `Ping` (§6.1 point 6 — sent alongside, not instead
@@ -1013,7 +1009,7 @@ mod tests {
         let opus_payload = {
             let mut encoder = mono_encoder();
             let pcm = sine_wave_i16((codec::SAMPLE_RATE as usize / 1000) * 20);
-            let mut buf = vec![0u8; MAX_OPUS_PACKET_BYTES];
+            let mut buf = vec![0u8; MAX_OPUS_PAYLOAD];
             let len = encoder.encode_i16(&pcm, &mut buf).unwrap();
             buf.truncate(len);
             buf
@@ -1116,7 +1112,7 @@ mod tests {
         let mut encoder = Encoder::new(channels, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap();
         let mono = sine_wave_i16(FRAME_SAMPLES);
         let pcm: Vec<i16> = if channels == 1 { mono } else { mono.iter().flat_map(|&s| [s, 0]).collect() };
-        let mut out = vec![0u8; MAX_OPUS_PACKET_BYTES];
+        let mut out = vec![0u8; MAX_OPUS_PAYLOAD];
         let len = encoder.encode_i16(&pcm, &mut out).unwrap();
         out.truncate(len);
         out
