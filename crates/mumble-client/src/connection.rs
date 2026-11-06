@@ -450,7 +450,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// UDP socket (§5.1's `voice`/`udp` modules already produce transport-agnostic bytes for exactly
     /// this reason), wrapped in the ordinary TCP frame header instead of sent as a datagram. Unlike
     /// every other outgoing message this type sends, the tunnel payload is not a protobuf message at
-    /// all, so this bypasses `send_raw`'s `M: prost::Message` bound and writes the frame directly.
+    /// all, so this bypasses `send_raw`'s `M: OutgoingMessage` bound and writes the frame directly.
     /// Deciding *when* to tunnel instead of using UDP (`udp::UdpFallbackPolicy`) is the caller's job —
     /// this only performs whichever transport it decides on.
     ///

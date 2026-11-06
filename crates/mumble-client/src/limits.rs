@@ -80,7 +80,7 @@ impl std::error::Error for LimitExceeded {}
 /// The text and image limits of a server, as tracked by an upstream client.
 ///
 /// See the [module documentation](self) for the semantics. The type is `Copy`; its fields are private so
-/// that new limits can be added without breaking callers.
+/// that further limits can be added without breaking callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerTextLimits {
     allow_html: bool,
@@ -137,8 +137,8 @@ impl ServerTextLimits {
     ///
     /// Whitespace simplification follows Qt's `QString::simplified`: leading and trailing whitespace is
     /// removed and each inner run collapses to one space. [`char::is_whitespace`] stands in for
-    /// `QChar::isSpace`; the two differ only for a few exotic separator characters, and the check then
-    /// errs on the side of accepting or of counting one unit more or less than the server.
+    /// `QChar::isSpace`; both cover the same code points (the ASCII whitespace controls, U+0085, U+00A0,
+    /// U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000).
     ///
     /// # Errors
     ///
