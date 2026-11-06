@@ -14,7 +14,7 @@ bytes = "1.12.1"
 prost = "0.14.4"
 rustls = { version = "0.23.42", optional = true }
 tokio-rustls = { version = "0.26.4", optional = true }
-opus = "0.3.1"
+opus = "0.4.0"
 # Was only ever available transitively (via aws-lc-rs) — made direct so `voice_crypto::VoiceCryptState`
 # can zeroize its nonce/replay-history buffers on drop instead of relying on plain `Drop`.
 zeroize = { version = "1.9.0", features = ["derive"] }

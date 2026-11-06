@@ -1,4 +1,5 @@
-//! Opus codec wrapping (PORTING.md §9), built on the `opus` crate (0.3.1).
+//! Opus codec wrapping (PORTING.md §9), built on the `opus` crate (0.4, over
+//! `opusic-sys`, which vendors and statically links libopus 1.6.1). Binding errors are converted to [`OpusError`] at this module's boundary.
 //!
 //! **Deviates from PORTING.md's tentatively-named `audiopus`.** §9 itself flags Opus-CTL coverage as
 //! "not yet confirmed" and tells whoever executes this step to check before committing to a crate —
@@ -79,34 +80,86 @@ impl Bitrate {
     }
 }
 
+/// Failure category of a libopus call, mirroring libopus's error codes without exposing the
+/// binding crate's own types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpusErrorKind {
+    /// One or more invalid or out-of-range arguments.
+    BadArg,
+    /// The output buffer is too small.
+    BufferTooSmall,
+    /// libopus detected an internal error.
+    InternalError,
+    /// The compressed data is corrupted.
+    InvalidPacket,
+    /// Invalid or unsupported request.
+    Unimplemented,
+    /// The encoder or decoder state is invalid.
+    InvalidState,
+    /// A memory allocation failed.
+    AllocFail,
+    /// Any other failure.
+    Unknown,
+}
+
+impl OpusErrorKind {
+    fn description(self) -> &'static str {
+        match self {
+            Self::BadArg => "invalid argument",
+            Self::BufferTooSmall => "buffer too small",
+            Self::InternalError => "internal error",
+            Self::InvalidPacket => "corrupted stream",
+            Self::Unimplemented => "request not implemented",
+            Self::InvalidState => "invalid state",
+            Self::AllocFail => "memory allocation failed",
+            Self::Unknown => "unknown error",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum OpusError {
     /// `channels` was neither 1 (mono) nor 2 (stereo).
     InvalidChannelCount(u8),
-    Opus(opus::Error),
+    /// A libopus call failed: the name of the libopus function and the failure category.
+    Codec { function: &'static str, kind: OpusErrorKind },
 }
 
 impl std::fmt::Display for OpusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OpusError::InvalidChannelCount(n) => write!(f, "invalid channel count {n} (must be 1 or 2)"),
-            OpusError::Opus(e) => write!(f, "{e}"),
+            OpusError::Codec { function, kind } => write!(f, "{function}: {}", kind.description()),
         }
     }
 }
 
-impl std::error::Error for OpusError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            OpusError::InvalidChannelCount(_) => None,
-            OpusError::Opus(e) => Some(e),
-        }
-    }
+impl std::error::Error for OpusError {}
+
+/// Converts the binding crate's error at the module boundary, so swapping the binding never changes
+/// the public error type.
+fn from_binding_error(e: opus::Error) -> OpusError {
+    let kind = match e.code() {
+        opus::ErrorCode::BadArg => OpusErrorKind::BadArg,
+        opus::ErrorCode::BufferTooSmall => OpusErrorKind::BufferTooSmall,
+        opus::ErrorCode::InternalError => OpusErrorKind::InternalError,
+        opus::ErrorCode::InvalidPacket => OpusErrorKind::InvalidPacket,
+        opus::ErrorCode::Unimplemented => OpusErrorKind::Unimplemented,
+        opus::ErrorCode::InvalidState => OpusErrorKind::InvalidState,
+        opus::ErrorCode::AllocFail => OpusErrorKind::AllocFail,
+        opus::ErrorCode::Unknown => OpusErrorKind::Unknown,
+    };
+    OpusError::Codec { function: e.function(), kind }
 }
 
-impl From<opus::Error> for OpusError {
-    fn from(e: opus::Error) -> Self {
-        OpusError::Opus(e)
+/// Private adapter applying [`from_binding_error`] to a binding result.
+trait CodecResult<T> {
+    fn codec(self) -> Result<T, OpusError>;
+}
+
+impl<T> CodecResult<T> for Result<T, opus::Error> {
+    fn codec(self) -> Result<T, OpusError> {
+        self.map_err(from_binding_error)
     }
 }
 
@@ -127,7 +180,7 @@ pub struct Encoder {
 impl Encoder {
     pub fn new(channels: u8, sample_rate: u32, preset: Preset) -> Result<Self, OpusError> {
         let opus_channels = channels_from_u8(channels)?;
-        let inner = opus::Encoder::new(sample_rate, opus_channels, preset.to_application())?;
+        let inner = opus::Encoder::new(sample_rate, opus_channels, preset.to_application()).codec()?;
         Ok(Self { inner, channels })
     }
 
@@ -136,27 +189,27 @@ impl Encoder {
     }
 
     pub fn sample_rate(&mut self) -> Result<u32, OpusError> {
-        Ok(self.inner.get_sample_rate()?)
+        self.inner.get_sample_rate().codec()
     }
 
     pub fn reset(&mut self) -> Result<(), OpusError> {
-        Ok(self.inner.reset_state()?)
+        self.inner.reset_state().codec()
     }
 
     /// Encodes one frame of `f32` PCM (`channels()`-interleaved) into `output`, returning the number
     /// of bytes written.
     pub fn encode_float(&mut self, input: &[f32], output: &mut [u8]) -> Result<usize, OpusError> {
-        Ok(self.inner.encode_float(input, output)?)
+        self.inner.encode_float(input, output).codec()
     }
 
     /// Encodes one frame of `i16` PCM (`channels()`-interleaved) into `output`, returning the number
     /// of bytes written.
     pub fn encode_i16(&mut self, input: &[i16], output: &mut [u8]) -> Result<usize, OpusError> {
-        Ok(self.inner.encode(input, output)?)
+        self.inner.encode(input, output).codec()
     }
 
     pub fn preset(&mut self) -> Result<Preset, OpusError> {
-        Ok(Preset::from_application(self.inner.get_application()?))
+        Ok(Preset::from_application(self.inner.get_application().codec()?))
     }
 
     /// Reconfigures this encoder's application/preset. **Always rebuilds the underlying
@@ -179,45 +232,45 @@ impl Encoder {
         if self.preset()? == preset {
             return Ok(());
         }
-        let bitrate = self.inner.get_bitrate()?;
+        let bitrate = self.inner.get_bitrate().codec()?;
         let opus_channels = channels_from_u8(self.channels)?;
-        let mut rebuilt = opus::Encoder::new(SAMPLE_RATE, opus_channels, preset.to_application())?;
-        rebuilt.set_bitrate(bitrate)?;
+        let mut rebuilt = opus::Encoder::new(SAMPLE_RATE, opus_channels, preset.to_application()).codec()?;
+        rebuilt.set_bitrate(bitrate).codec()?;
         self.inner = rebuilt;
         Ok(())
     }
 
     pub fn bitrate(&mut self) -> Result<Bitrate, OpusError> {
-        Ok(Bitrate::from_opus(self.inner.get_bitrate()?))
+        Ok(Bitrate::from_opus(self.inner.get_bitrate().codec()?))
     }
 
     pub fn set_bitrate(&mut self, bitrate: Bitrate) -> Result<(), OpusError> {
-        Ok(self.inner.set_bitrate(bitrate.to_opus())?)
+        self.inner.set_bitrate(bitrate.to_opus()).codec()
     }
 
     pub fn uses_vbr(&mut self) -> Result<bool, OpusError> {
-        Ok(self.inner.get_vbr()?)
+        self.inner.get_vbr().codec()
     }
 
     pub fn toggle_vbr(&mut self, enable: bool) -> Result<(), OpusError> {
-        Ok(self.inner.set_vbr(enable)?)
+        self.inner.set_vbr(enable).codec()
     }
 
     /// Whether the encoder is currently emitting a discontinuous-transmission (comfort-noise) frame,
     /// i.e. genuine silence (`OPUS_GET_IN_DTX`, `Opus::inDTX()`).
     pub fn in_dtx(&mut self) -> Result<bool, OpusError> {
-        Ok(self.inner.get_in_dtx()?)
+        self.inner.get_in_dtx().codec()
     }
 
     /// Mirrors `Opus::usesPhaseInversion()`/`togglePhaseInversion()`: the underlying CTL is phrased
     /// negatively (`PHASE_INVERSION_DISABLED`), the fork negates it to a positive-sense API, and this
     /// does the same.
     pub fn uses_phase_inversion(&mut self) -> Result<bool, OpusError> {
-        Ok(!self.inner.get_phase_inversion_disabled()?)
+        Ok(!self.inner.get_phase_inversion_disabled().codec()?)
     }
 
     pub fn toggle_phase_inversion(&mut self, enable: bool) -> Result<(), OpusError> {
-        Ok(self.inner.set_phase_inversion_disabled(!enable)?)
+        self.inner.set_phase_inversion_disabled(!enable).codec()
     }
 }
 
@@ -230,7 +283,7 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(channels: u8, sample_rate: u32) -> Result<Self, OpusError> {
         let opus_channels = channels_from_u8(channels)?;
-        let inner = opus::Decoder::new(sample_rate, opus_channels)?;
+        let inner = opus::Decoder::new(sample_rate, opus_channels).codec()?;
         Ok(Self { inner, channels })
     }
 
@@ -239,43 +292,43 @@ impl Decoder {
     }
 
     pub fn sample_rate(&mut self) -> Result<u32, OpusError> {
-        Ok(self.inner.get_sample_rate()?)
+        self.inner.get_sample_rate().codec()
     }
 
     pub fn reset(&mut self) -> Result<(), OpusError> {
-        Ok(self.inner.reset_state()?)
+        self.inner.reset_state().codec()
     }
 
     /// Decodes one Opus packet into `f32` PCM (`channels()`-interleaved), returning the number of
     /// samples written *per channel*. Pass an empty `packet` to indicate packet loss (Opus's own PLC).
     pub fn decode_float(&mut self, packet: &[u8], output: &mut [f32], fec: bool) -> Result<usize, OpusError> {
-        Ok(self.inner.decode_float(packet, output, fec)?)
+        self.inner.decode_float(packet, output, fec).codec()
     }
 
     /// Decodes one Opus packet into `i16` PCM (`channels()`-interleaved), returning the number of
     /// samples written *per channel*. Pass an empty `packet` to indicate packet loss (Opus's own PLC).
     pub fn decode_i16(&mut self, packet: &[u8], output: &mut [i16], fec: bool) -> Result<usize, OpusError> {
-        Ok(self.inner.decode(packet, output, fec)?)
+        self.inner.decode(packet, output, fec).codec()
     }
 
     /// The number of samples per channel encoded in `packet` (`Opus::Decoder::packetSamples`).
     pub fn packet_samples(&self, packet: &[u8]) -> Result<usize, OpusError> {
-        Ok(self.inner.get_nb_samples(packet)?)
+        self.inner.get_nb_samples(packet).codec()
     }
 
     /// Whether the last-decoded packet was a discontinuous-transmission (comfort-noise) frame
     /// (`OPUS_GET_IN_DTX`, `Opus::inDTX()`).
     pub fn in_dtx(&mut self) -> Result<bool, OpusError> {
-        Ok(self.inner.get_in_dtx()?)
+        self.inner.get_in_dtx().codec()
     }
 
     /// See `Encoder::uses_phase_inversion`'s doc comment.
     pub fn uses_phase_inversion(&mut self) -> Result<bool, OpusError> {
-        Ok(!self.inner.get_phase_inversion_disabled()?)
+        Ok(!self.inner.get_phase_inversion_disabled().codec()?)
     }
 
     pub fn toggle_phase_inversion(&mut self, enable: bool) -> Result<(), OpusError> {
-        Ok(self.inner.set_phase_inversion_disabled(!enable)?)
+        self.inner.set_phase_inversion_disabled(!enable).codec()
     }
 }
 
@@ -283,22 +336,22 @@ impl Decoder {
 /// packet's TOC byte, without needing a decoder instance (`Opus::packetChannels`/`packetFrames`/
 /// `packetSamples`/`packetSamplesPerFrame`, `Opus.hpp:36-39`).
 pub fn packet_channels(packet: &[u8]) -> Result<u8, OpusError> {
-    Ok(match opus::packet::get_nb_channels(packet)? {
+    Ok(match opus::packet::get_nb_channels(packet).codec()? {
         opus::Channels::Mono => 1,
         opus::Channels::Stereo => 2,
     })
 }
 
 pub fn packet_frames(packet: &[u8]) -> Result<u32, OpusError> {
-    Ok(opus::packet::get_nb_frames(packet)? as u32)
+    Ok(opus::packet::get_nb_frames(packet).codec()? as u32)
 }
 
 pub fn packet_samples(packet: &[u8], sample_rate: u32) -> Result<u32, OpusError> {
-    Ok(opus::packet::get_nb_samples(packet, sample_rate)? as u32)
+    Ok(opus::packet::get_nb_samples(packet, sample_rate).codec()? as u32)
 }
 
 pub fn packet_samples_per_frame(packet: &[u8], sample_rate: u32) -> Result<u32, OpusError> {
-    Ok(opus::packet::get_samples_per_frame(packet, sample_rate)? as u32)
+    Ok(opus::packet::get_samples_per_frame(packet, sample_rate).codec()? as u32)
 }
 
 #[cfg(test)]
@@ -476,5 +529,27 @@ mod tests {
         let packet_len = encoder.encode_float(&pcm_in, &mut packet).unwrap();
 
         assert_eq!(decoder.packet_samples(&packet[..packet_len]).unwrap(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn decode_into_a_too_small_buffer_reports_buffer_too_small() {
+        // libopus shrinks an encoded packet to fit a small output buffer instead of failing, so the
+        // observable `BufferTooSmall` case is a decode target shorter than the packet's frame.
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let mut decoder = Decoder::new(1, SAMPLE_RATE).unwrap();
+        let mut packet = vec![0u8; 4000];
+        let len = encoder.encode_float(&sine_wave(1, FRAME_SAMPLES), &mut packet).unwrap();
+
+        let mut pcm_out = vec![0f32; 10];
+        let err = decoder.decode_float(&packet[..len], &mut pcm_out, false).unwrap_err();
+        assert!(matches!(err, OpusError::Codec { kind: OpusErrorKind::BufferTooSmall, .. }), "{err:?}");
+        assert!(err.to_string().contains("buffer too small"));
+    }
+
+    #[test]
+    fn encode_into_an_empty_buffer_reports_bad_arg() {
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        let err = encoder.encode_float(&sine_wave(1, FRAME_SAMPLES), &mut []).unwrap_err();
+        assert!(matches!(err, OpusError::Codec { kind: OpusErrorKind::BadArg, .. }), "{err:?}");
     }
 }
