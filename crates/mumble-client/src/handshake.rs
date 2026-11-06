@@ -10,7 +10,7 @@
 //! `tokio::time::timeout(...)` at the call site instead.
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::limits::ServerTextLimits;
 use crate::message::{self, Message, MessageError};
@@ -126,8 +126,29 @@ fn build_version_message(info: &ClientInfo) -> mumble_proto::tcp::Version {
     version
 }
 
-fn build_authenticate_message(credentials: &Credentials) -> mumble_proto::tcp::Authenticate {
-    mumble_proto::tcp::Authenticate {
+/// An `Authenticate` message whose password and tokens are zeroed when it is dropped.
+///
+/// This covers the copy of the secrets that the message owns. Other copies are outside this crate's
+/// reach: the caller's own [`Credentials`], and the plaintext TLS records that rustls keeps while it
+/// encrypts the frame.
+struct SecretAuthenticate(mumble_proto::tcp::Authenticate);
+
+impl SecretAuthenticate {
+    /// Zeroes the password and every token in place and leaves them empty.
+    fn wipe(&mut self) {
+        self.0.password.zeroize();
+        self.0.tokens.zeroize();
+    }
+}
+
+impl Drop for SecretAuthenticate {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+fn build_authenticate_message(credentials: &Credentials) -> SecretAuthenticate {
+    SecretAuthenticate(mumble_proto::tcp::Authenticate {
         username: Some(credentials.username.clone()),
         password: credentials.password.clone(),
         tokens: credentials.tokens.clone(),
@@ -135,7 +156,7 @@ fn build_authenticate_message(credentials: &Credentials) -> mumble_proto::tcp::A
         // legacy CELT/Speex codecs (§5.2's scope decision), so `celt_versions` stays empty.
         opus: Some(true),
         ..Default::default()
-    }
+    })
 }
 
 /// What the handshake produced once `ServerSync` is received: the client's own session ID plus
@@ -246,8 +267,9 @@ impl<S: AsyncRead + Unpin> MessageSource for BufferedSource<'_, S> {
 
 /// Sends `Version` then `Authenticate` without waiting for the server (§6.1 point 2).
 ///
-/// `Authenticate` carries the password and tokens, so it is encoded into a buffer of its exact size that
-/// is zeroed on drop, never into a buffer that outlives the handshake.
+/// `Authenticate` carries the password and tokens, so the message is zeroed when it is dropped and it is
+/// encoded into a buffer of its exact size that is zeroed on drop, never into a buffer that outlives the
+/// handshake.
 async fn send_handshake_messages<S: AsyncWrite + Unpin>(
     stream: &mut S,
     client_info: &ClientInfo,
@@ -259,8 +281,9 @@ async fn send_handshake_messages<S: AsyncWrite + Unpin>(
     stream.write_all(&frame).await.map_err(FramingError::from)?;
 
     let authenticate = build_authenticate_message(credentials);
-    let mut secret_frame = Zeroizing::new(Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&authenticate)));
-    message::encode_frame_into(&mut *secret_frame, MessageType::Authenticate, &authenticate)
+    let mut secret_frame =
+        Zeroizing::new(Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&authenticate.0)));
+    message::encode_frame_into(&mut *secret_frame, MessageType::Authenticate, &authenticate.0)
         .map_err(FramingError::from)?;
     stream.write_all(&secret_frame).await.map_err(FramingError::from)?;
     stream.flush().await.map_err(FramingError::from)?;
@@ -483,6 +506,28 @@ mod tests {
         let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
 
         assert!(matches!(err, HandshakeError::Rejected(reject) if reject.reason.as_deref() == Some("server full")));
+    }
+
+    #[test]
+    fn the_authenticate_message_is_wiped_of_its_secrets() {
+        let credentials = Credentials {
+            username: "alice".into(),
+            password: Some("hunter2-secret".into()),
+            tokens: vec!["token-secret".into(), "another-token".into()],
+        };
+        let mut authenticate = build_authenticate_message(&credentials);
+        assert_eq!(authenticate.0.password.as_deref(), Some("hunter2-secret"));
+        assert_eq!(authenticate.0.tokens.len(), 2);
+
+        authenticate.wipe();
+
+        assert_eq!(authenticate.0.password, None);
+        assert!(authenticate.0.tokens.is_empty());
+        // Only the secrets go; the rest of the message is intact.
+        assert_eq!(authenticate.0.username.as_deref(), Some("alice"));
+        assert_eq!(authenticate.0.opus, Some(true));
+        // The caller's credentials are untouched.
+        assert_eq!(credentials.password.as_deref(), Some("hunter2-secret"));
     }
 
     #[test]
