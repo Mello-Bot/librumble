@@ -52,9 +52,10 @@
 //!
 //! A control message is decoded strictly first. Only when that fails is the payload repaired the way the
 //! C++ protobuf runtime of the official client and of Murmur reads it, and decoded again: a `string` with
-//! invalid UTF-8 gets U+FFFD in place of the invalid bytes, a known field with an unexpected wire type is
-//! ignored, and an unknown group is skipped. Without this, one such field in a message that a server
-//! forwards from another user would end the connection of every recipient. Murmur itself discards unknown
+//! invalid UTF-8 gets U+FFFD in place of the invalid bytes, and a known field with an unexpected wire type
+//! is ignored. (An unknown group is skipped by the strict decoder as well, so it never needs a repair.)
+//! Without this, one such field in a message that a server forwards from another user would end the
+//! connection of every recipient. Murmur itself discards unknown
 //! fields before forwarding, so through it only invalid UTF-8 can arrive. A payload that is structurally
 //! malformed (truncated, an unbalanced group) is not repaired and stays a decode error.
 //! [`Connection::repaired_decodes`] counts the repaired messages, the handshake included.
@@ -421,8 +422,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     /// How many received messages, the handshake included, had to be repaired to decode: they held invalid
-    /// UTF-8 in a string, a known field with an unexpected wire type, or an unknown group (see the module
-    /// docs). A count that keeps rising points at a peer that does not follow the protocol.
+    /// UTF-8 in a string or a known field with an unexpected wire type (see the module docs). An unknown
+    /// group is not a reason: the strict decoder skips it, so such a message is neither repaired nor
+    /// counted. A count that keeps rising points at a peer that does not follow the protocol.
     pub fn repaired_decodes(&self) -> u64 {
         self.repaired_decodes
     }
