@@ -11,13 +11,18 @@
 //! "is this cert trustworthy" question is skipped, not "did the server prove it owns this cert".
 //! `peer_certificates` exposes the chain so a caller can implement fingerprint pinning on top,
 //! mirroring the fork's `Connection::peerCert()` (§8).
+//!
+//! A registered Mumble user is recognised by the TLS client certificate it presents:
+//! [`client_config_with_client_auth`] builds a config carrying one, and [`connect_with_config`]
+//! connects with a config shared between connections.
 
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WantsClientCert;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -62,17 +67,40 @@ impl ServerCertVerifier for AcceptAnyServerCert {
     }
 }
 
-/// Builds a `rustls::ClientConfig` with the accept-any-certificate verifier above and no TLS client
-/// certificate (Mumble's own client-identity certificate, when the user has one, is a separate
-/// application-level concept from `Cert`/`Key` — §3.1 — not TLS client-cert authentication).
-pub fn client_config() -> ClientConfig {
+/// The shared base of both config builders: aws-lc-rs provider, default protocol versions and the
+/// accept-any-certificate verifier; only the client-authentication choice is left open.
+fn config_builder() -> ConfigBuilder<ClientConfig, WantsClientCert> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs supports rustls's default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
-        .with_no_client_auth()
+}
+
+/// Builds a `rustls::ClientConfig` with the accept-any-certificate verifier above and no TLS client
+/// certificate. Use [`client_config_with_client_auth`] to present a registered identity.
+pub fn client_config() -> ClientConfig {
+    config_builder().with_no_client_auth()
+}
+
+/// Builds a `rustls::ClientConfig` like [`client_config`] that also presents a TLS client certificate,
+/// which is how a Mumble server recognises a registered user.
+///
+/// `cert_chain` is the leaf certificate first. `key` may be PKCS#1, PKCS#8 or SEC1 (the aws-lc-rs
+/// provider is always used); its `Debug` output does not print the key. The library stores no key
+/// material beyond what the returned config holds, so a process builds one config per identity, wraps it
+/// in an `Arc` and passes it to [`connect_with_config`] for every connection.
+///
+/// # Errors
+///
+/// The `rustls::Error` the provider reports when the key cannot be parsed or does not match the
+/// certificate.
+pub fn client_config_with_client_auth(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ClientConfig, TlsError> {
+    config_builder().with_client_auth_cert(cert_chain, key)
 }
 
 /// Performs the TLS handshake over an already-TCP-connected stream. Generic over the transport for
@@ -82,7 +110,17 @@ pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
     stream: IO,
     server_name: ServerName<'static>,
 ) -> std::io::Result<TlsStream<IO>> {
-    TlsConnector::from(Arc::new(client_config())).connect(server_name, stream).await
+    connect_with_config(stream, server_name, Arc::new(client_config())).await
+}
+
+/// Like [`connect`], with a caller-built config (see [`client_config_with_client_auth`]), shared between
+/// connections through the `Arc`.
+pub async fn connect_with_config<IO: AsyncRead + AsyncWrite + Unpin>(
+    stream: IO,
+    server_name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+) -> std::io::Result<TlsStream<IO>> {
+    TlsConnector::from(config).connect(server_name, stream).await
 }
 
 /// The peer's certificate chain as presented during the handshake (leaf first), for the caller to
@@ -93,8 +131,9 @@ pub fn peer_certificates<IO>(stream: &TlsStream<IO>) -> Option<&[CertificateDer<
 
 #[cfg(test)]
 mod tests {
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    use rustls::{server::WebPkiClientVerifier, ServerConfig};
+    use rustls::pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
+    use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+    use rustls::{server::WebPkiClientVerifier, DistinguishedName, ServerConfig};
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
@@ -172,5 +211,144 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(outcome.session, 42);
+    }
+
+    // An RSA 2048 key in PKCS#1 form (the layout of a "traditional OpenSSL" PEM) and its self-signed
+    // certificate, subject `CN=example.org`; non-secret test material. Generated once with:
+    //   openssl genrsa -traditional -out rsa.pem 2048
+    //   openssl req -new -x509 -key rsa.pem -subj "/CN=example.org" -days 36500 -outform DER -out client_rsa_cert.der
+    //   openssl rsa -in rsa.pem -traditional -outform DER -out client_rsa_pkcs1_key.der
+    const RSA_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/client_rsa_cert.der");
+    const RSA_KEY_PKCS1_DER: &[u8] = include_bytes!("../tests/fixtures/client_rsa_pkcs1_key.der");
+
+    /// Requires a client certificate and accepts any, like a Mumble server (the certificate only identifies).
+    #[derive(Debug)]
+    struct AcceptAnyClientCert {
+        provider: Arc<CryptoProvider>,
+    }
+
+    impl ClientCertVerifier for AcceptAnyClientCert {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: UnixTime,
+        ) -> Result<ClientCertVerified, TlsError> {
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn client_auth_server_config() -> ServerConfig {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cert = CertificateDer::from(TEST_CERT_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()));
+        ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(AcceptAnyClientCert { provider }))
+            .with_single_cert(vec![cert], key)
+            .expect("test fixture cert/key must be valid")
+    }
+
+    /// Connects `config` to a server that requires a client certificate and returns the certificate
+    /// chain the server saw.
+    async fn presented_client_chain(config: ClientConfig) -> Vec<CertificateDer<'static>> {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let acceptor = TlsAcceptor::from(Arc::new(client_auth_server_config()));
+            let tls = acceptor.accept(server_io).await.unwrap();
+            tls.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default()
+        });
+        let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+        let _client = connect_with_config(client_io, server_name, Arc::new(config)).await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_certificate_is_presented_to_a_server_that_requires_it() {
+        // ECDSA, PKCS#8 (rumble's identity format).
+        let ecdsa_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()));
+        let config =
+            client_config_with_client_auth(vec![CertificateDer::from(TEST_CERT_DER.to_vec())], ecdsa_key).unwrap();
+        let seen = presented_client_chain(config).await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].as_ref(), TEST_CERT_DER);
+
+        // RSA, PKCS#1 (a "traditional OpenSSL" PEM key).
+        let rsa_key = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(RSA_KEY_PKCS1_DER.to_vec()));
+        let config =
+            client_config_with_client_auth(vec![CertificateDer::from(RSA_CERT_DER.to_vec())], rsa_key).unwrap();
+        let seen = presented_client_chain(config).await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].as_ref(), RSA_CERT_DER);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_requires_a_client_certificate_rejects_a_config_without_one() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            TlsAcceptor::from(Arc::new(client_auth_server_config())).accept(server_io).await.is_err()
+        });
+        let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+        // The client side may complete before it learns of the rejection; the server side must fail.
+        let _ = connect(client_io, server_name).await;
+        assert!(server.await.unwrap());
+    }
+
+    #[test]
+    fn a_key_that_does_not_parse_is_an_error() {
+        let key = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(vec![1, 2, 3]));
+        let result = client_config_with_client_auth(vec![CertificateDer::from(RSA_CERT_DER.to_vec())], key);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_mismatching_key_is_an_error() {
+        // RSA certificate with the ECDSA key.
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()));
+        let result = client_config_with_client_auth(vec![CertificateDer::from(RSA_CERT_DER.to_vec())], key);
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_with_config_accepts_a_shared_config() {
+        let config = Arc::new(client_config());
+        for _ in 0..2 {
+            let (client_io, server_io) = tokio::io::duplex(8192);
+            let server = tokio::spawn(async move {
+                TlsAcceptor::from(Arc::new(test_server_config())).accept(server_io).await.unwrap()
+            });
+            let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+            let tls = connect_with_config(client_io, server_name, Arc::clone(&config)).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(peer_certificates(&tls).map(<[_]>::len), Some(1));
+        }
+        assert_eq!(Arc::strong_count(&config), 1);
     }
 }
