@@ -8,7 +8,7 @@
 //! - a known field arriving with an unexpected wire type is an error (C++ keeps it as an unknown field,
 //!   which no reader looks at);
 //! - an unknown group is skipped by prost as well, but only up to its depth limit; the repair copies it
-//!   under the same limit.
+//!   under the same limit (99 nested groups pass, the 100th level is refused).
 //!
 //! [`repair`] re-encodes a payload so that strict decoding accepts it. It is a fallback: the caller decodes
 //! strictly first and repairs only after an error, so a valid payload costs nothing extra and nothing is
@@ -257,7 +257,8 @@ fn take<'a>(rest: &mut &'a [u8], length: usize) -> Result<&'a [u8], Malformed> {
 /// The number of bytes of the group body that starts at `rest` (after its start tag), end-group tag
 /// included. `number` is the field number of the start tag; `depth` is 1 for the outermost group.
 fn scan_group(rest: &[u8], number: u32, depth: u32) -> Result<usize, Malformed> {
-    if depth > RECURSION_LIMIT {
+    // prost rejects the group that would be the 100th level, so the scan does too.
+    if depth >= RECURSION_LIMIT {
         return Err(Malformed);
     }
     let total = rest.len();
@@ -637,9 +638,13 @@ mod tests {
     #[test]
     fn group_scan_depth_is_capped() {
         let table = fields(MessageType::TextMessage);
-        assert!(repair(table, &nested_groups(100), 0).is_some());
-        assert_eq!(repair(table, &nested_groups(101), 0), None);
-        assert!(decode(MessageType::TextMessage, &nested_groups(101)).is_err());
+        // The limit is the one of a real decode: 99 nested groups pass, 100 do not.
+        assert!(repair(table, &nested_groups(99), 0).is_some());
+        assert!(matches!(decode(MessageType::TextMessage, &nested_groups(99)), Ok((_, true))));
+        for nesting in [100, 101] {
+            assert_eq!(repair(table, &nested_groups(nesting), 0), None);
+            assert!(decode(MessageType::TextMessage, &nested_groups(nesting)).is_err());
+        }
     }
 
     #[test]
