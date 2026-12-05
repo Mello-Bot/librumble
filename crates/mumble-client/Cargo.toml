@@ -9,7 +9,7 @@ license.workspace = true
 mumble-proto = { path = "../mumble-proto" }
 mumble-crypto = { path = "../mumble-crypto" }
 mumble-server = { path = "../mumble-server", optional = true }
-tokio = { version = "1.54.1", features = ["io-util"] }
+tokio = { version = "1.54.1", features = ["io-util", "time"] }
 bytes = "1.12.2"
 prost = "0.14.4"
 rustls = { version = "0.23.46", optional = true }
@@ -20,7 +20,7 @@ opus = "0.4.0"
 zeroize = { version = "1.9.0", features = ["derive"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt", "macros", "net", "time"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "net", "time", "test-util"] }
 
 [features]
 default = ["rustls", "legacy-udp"]

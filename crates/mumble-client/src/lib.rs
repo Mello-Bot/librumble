@@ -1,6 +1,7 @@
 pub use mumble_proto;
 
 pub mod codec;
+pub mod connect;
 pub mod connection;
 pub mod handshake;
 mod lenient;

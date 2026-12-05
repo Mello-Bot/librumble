@@ -18,6 +18,10 @@ use crate::tcp::MessageType;
 /// `iPingIntervalMsec`'s default (`mumble/src/mumble/Settings.h:487`).
 pub const PING_INTERVAL: Duration = Duration::from_millis(5000);
 
+/// `iMaxInFlightTCPPings`'s default (`mumble/src/mumble/Settings.h`): a keep-alive tick that finds this many
+/// pings unanswered since the last received `Ping` ends the connection.
+pub const MAX_IN_FLIGHT_PINGS: u32 = 4;
+
 /// Rolling connection-quality counters carried in the TCP `Ping` message (§4.3). All-zero until
 /// STEP 6 wires up the real OCB2 session bookkeeping these are sourced from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
