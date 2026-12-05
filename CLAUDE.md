@@ -15,10 +15,9 @@ The plans, design decisions and work logs of this library belong **in this repos
 step logs (`STEP_*.md`) and work-package logs (`WP-L*.md`). `near` (the Mello backend) and `librumble-bot` may ask
 for library work, but the library's decisions are recorded here.
 
-Some librumble plans and ADRs ended up in the `near` repository by mistake (`docs/plans/WP-L01-*`, `WP-L02-*` and
-their reviews; ADR-0012 and ADR-0015 in `docs/decisions/`). Until they are moved here, clone `near` next to this
-repository (read-only is enough) and read them, with `near`'s `docs/PROGRESS.md`, before starting work. They are the
-most recent records and take priority unless they are wrong; then raise it with the owner.
+Plans and decisions: `porting/plans/` (work-package plans and their reviews, e.g. `WP-L01-*`, `WP-L02-*`) and
+`porting/decisions/` (ADRs, e.g. ADR-0012, ADR-0015; their numbers are kept as stable names). These were moved here from
+the `near` repository on 2026-12-05. New work packages (`WP-L03` onward) are planned here from the start.
 
 Shared behaviour that both `rumble` and `librumble-bot` need belongs here, at the lowest common layer; the upper
 layers align afterwards, when the owner says so.
