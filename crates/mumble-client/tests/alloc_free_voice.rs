@@ -347,3 +347,39 @@ fn baseline_counts_of_the_legacy_decoders() {
     let packets: Vec<_> = (0..ROUNDS).map(|i| rig.server.encrypt(&legacy_celt(7, i as u64)).unwrap()).collect();
     assert_each("legacy decode_packet, CELT", ROUNDS, 1, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Steady state: the new API allocates nothing
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn crypto_into_allocates_nothing() {
+    let mut a = VoiceCryptState::new(&KEY, nonce(1), nonce(3));
+    let mut b = VoiceCryptState::new(&KEY, nonce(3), nonce(1));
+    let mut wire = bytes::BytesMut::with_capacity(mumble_client::voice_crypto::MAX_PACKET_LEN);
+    let mut plain = bytes::BytesMut::with_capacity(mumble_client::voice_crypto::MAX_PLAINTEXT_LEN);
+    let plaintexts: Vec<Vec<u8>> = (1..=50).map(|i| vec![i as u8 | 1; i * 20]).collect();
+    for round in 0..1_000 {
+        let plaintext = &plaintexts[round % plaintexts.len()];
+        let (n, ()) = count(|| {
+            wire.clear();
+            a.encrypt_into(plaintext, &mut wire).unwrap();
+            plain.clear();
+            b.decrypt_into(&wire, &mut plain).unwrap();
+        });
+        assert_eq!(n, 0, "round {round}");
+        assert_eq!(&plain[..], &plaintext[..]);
+    }
+    // Rejected packets: a replay, a tampered one, a too-short one.
+    let (n, ()) = count(|| {
+        plain.clear();
+        assert!(b.decrypt_into(&wire, &mut plain).is_err());
+        let last = wire.len() - 1;
+        wire.clear();
+        a.encrypt_into(&plaintexts[3], &mut wire).unwrap();
+        wire[last.min(10)] ^= 1;
+        assert!(b.decrypt_into(&wire, &mut plain).is_err());
+        assert!(b.decrypt_into(&[1, 2], &mut plain).is_err());
+    });
+    assert_eq!(n, 0);
+}
