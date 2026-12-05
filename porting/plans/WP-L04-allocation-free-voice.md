@@ -1,19 +1,25 @@
 # WP-L04 — librumble: allocation-free voice hot path (caller-buffer APIs)
 
-**Status:** Draft rev. 1, awaiting adversarial review. Decisions D-1 … D-12 (§9) are open; the answers are to be
-recorded in ADR-0051 (number reserved, file not written until the owner has answered).
-**Target repository:** `librumble` (base `9408eff`; its `crates/` tree is identical to `188f1da`, and the voice files
-`voice.rs`, `voice_crypto.rs`, `udp.rs`, `codec.rs` and `mumble-crypto` are unchanged since `d0e8e59`), crates
-`mumble-client` (changed) and `mumble-crypto` (read only, unchanged).
-**Consumers that align afterwards:** `rumble` (branch `wip/core-fixes` at `5509386`, pins librumble `188f1da`) and
+**Status:** Draft rev. 2, awaiting owner decisions. Rev. 2 answers the adversarial review
+`WP-L04-allocation-free-voice.review.md` (0 blocking, 3 major, 8 minor, 2 nits; §10). Decisions D-1 … D-12 (§9) are
+open; the answers are to be recorded in ADR-0051 (number reserved, file not written until the owner has answered).
+**Target repository:** `librumble`, base `main` at `7416705` (WP-L03 merged). Rev. 1 was written against `9408eff`;
+between the two, WP-L03 changed only `Cargo.toml`, `connect.rs`, `connect/dial.rs`, `connection.rs`, `handshake.rs`,
+`lib.rs`, `ping.rs`, `tls.rs` and `examples/l03_check.rs` (`git diff --stat 9408eff 7416705 -- crates`). The voice
+files (`voice.rs`, `voice_crypto.rs`, `udp.rs`, `udp/legacy.rs`, `codec.rs`, `tcp.rs`) and `mumble-crypto` are
+byte-identical at `d0e8e59`, `188f1da`, `9408eff` and `7416705`, so every `src/…` line cited below holds at `7416705`
+(the one exception, `connection.rs`, is cited at its `7416705` line). Crates `mumble-client` (changed) and
+`mumble-crypto` (read only, unchanged).
+**Consumers that align afterwards:** `rumble` (`5509386`, on `origin/main` and `claude/festive-fermat-82mikw`; pins librumble `188f1da`) and
 `librumble-bot` (base `56d1992`, pins `d0e8e59`), each in its own work package and only when the owner says so (§7).
 `near` builds on `librumble-bot` and changes nothing.
 **Compatibility bar:** every change is additive. `rumble` and `librumble-bot` compile and behave unchanged after a pin
 move to this WP's last commit without any code change; the existing allocating functions keep their signatures and
 outputs (byte-identical datagrams, identical decoded events), proven against the base implementation kept as a test
 oracle (§5).
-**Runs in parallel with WP-L03** (implemented in `/home/user/wt-librumble-l03`). The two WPs touch disjoint source files
-(§3.1, §6); the only shared files are `README.md` and the porting log index, edited last.
+**After WP-L03.** WP-L03 is merged (`7416705`); WP-L04 touches none of its source files (§3.1). The only file both
+edit is `README.md` (one "Status" bullet each), so WP-L04 adds its bullet on top of WP-L03's. WP-L03's APIs
+(`connect::Timeouts`, `ping::KeepAlive`, `Connection::establish`, `connect_host`) are not used or changed here.
 **Origin:**
 - rumble STEP 9.4 §6 (`rumble@5509386:planning/STEP_9.4_security_and_robustness.md:112-124, 193`): rumble removed
   its own per-packet allocations; "the UDP encode … and the receive path … allocate inside `mumble-client`. They need
@@ -31,11 +37,11 @@ oracle (§5).
 
 | Prefix | Revision |
 | --- | --- |
-| `src/…` | librumble `9408eff`, `crates/mumble-client/src/` |
-| `crypto/…` | librumble `9408eff`, `crates/mumble-crypto/src/` |
-| `rumble/…` | `rumble@5509386` (`wip/core-fixes`); `net/` = `crates/rumble/src/net/`, `audio/` = `crates/rumble/src/audio/` |
+| `src/…` | librumble `7416705` (identical to `9408eff` for every file cited except `connection.rs`), `crates/mumble-client/src/` |
+| `crypto/…` | librumble `7416705`, `crates/mumble-crypto/src/` |
+| `rumble/…` | `rumble@5509386`; `net/` = `crates/rumble/src/net/`, `audio/` = `crates/rumble/src/audio/` |
 | `bot/…` | `librumble-bot@56d1992`; `bot/src/` = `crates/mumble-bot/src/` |
-| `prost/…`, `bytes/…`, `zeroize/…`, `opusic-sys/…` | crates.io sources of the versions in librumble's `Cargo.lock`: prost 0.14.6, bytes 1.12.2, zeroize 1.9.2, opusic-sys 0.7.9 |
+| `prost/…`, `prost-derive/…`, `bytes/…`, `zeroize/…`, `opus/…`, `opusic-sys/…` | crates.io sources of the versions in librumble's `Cargo.lock`: prost and prost-derive 0.14.6, bytes 1.12.2, zeroize 1.9.2, opus 0.4.0, opusic-sys 0.7.9 |
 
 Every "allocation" below means a call into Rust's global allocator (`alloc`, `alloc_zeroed` or `realloc`). The
 counts in §2 are read from the sources; task T1 measures them before anything else changes (§5.2, §6).
@@ -70,20 +76,21 @@ reused buffer has grown to the largest packet seen.
   (`crypto/lib.rs:150, 221-227`) and allocate nothing.
 - **No change to the TCP layer** (`tcp.rs`, `connection.rs`, `message.rs`): the receive side of the TCP tunnel copies
   every frame of up to 64 KiB out of the read buffer (`src/tcp.rs:356-359`, one allocation per tunnelled packet).
-  Fixing it needs a borrowing reader API on `Connection`/`ConnectionReader`, which are WP-L03's files, and the tunnel
-  is the fallback transport. Recorded as residual R-1 (§8) and offered in D-1 (B).
-- **No TCP `Ping` change.** `ping::build_ping_message` / `Connection::send_ping` run once per 5 s, not per voice
-  packet, and `ping.rs` is a WP-L03 file.
+  Fixing it needs a borrowing reader API on `Connection`/`ConnectionReader`, which WP-L03 has just reworked, and the
+  tunnel is the fallback transport. Recorded as residual R-1 (§8) and offered in D-1 (B).
+- **No TCP `Ping` change.** `ping::build_ping_message`, `Connection::send_ping` and WP-L03's `ping::KeepAlive` run
+  once per 5 s, not per voice packet.
 - No change to the wire format, to the crypto state machine, to the Opus settings or to any existing signature.
 - No allocation-free *legacy* (pre-1.5) sending: not supported at all (`VoiceSessionError::LegacySendingNotSupported`).
 - No consumer change in this WP (§7 describes the alignments).
-- No new crate, no Cargo feature change, no `Cargo.toml` change at all (D-8, D-9, D-11). MSRV stays 1.85.
+- No new crate, no Cargo feature change. The only `Cargo.toml` change is the `[[example]]` entry of the optional live
+  check (T9, D-11 A). MSRV stays 1.85.
 
 ---
 
 ## 2. Evidence: every allocation per packet today
 
-Base `9408eff`. Reading only; T1 replaces "predicted" by "measured" (§5.2).
+Base `7416705` (voice files identical to `9408eff`). Reading only; T1 replaces "predicted" by "measured" (§5.2).
 
 ### 2.1 Send path (client → server)
 
@@ -106,7 +113,7 @@ voice frame, but on the same code path, so it is covered.
 **Tunnel audio: `encode_tunnel_audio_frame_into`** (`src/voice.rs:534-567`) — **0** in steady state already: the
 `opus_data` `Vec` is moved through the message and back (`:549-565`), `udp::encode_into` reserves in the caller's
 buffer (`src/udp.rs:112-117`). `Connection::send_udp_tunnel` copies into the connection's reused write buffer
-(`src/connection.rs:320-328`). Kept as is; the counting test pins it at 0.
+(`src/connection.rs:373-381` at `7416705`). Kept as is; the counting test pins it at 0.
 
 ### 2.2 Receive path (server → client)
 
@@ -129,19 +136,31 @@ The `Vec` of R3 is moved into `RawVoiceEvent::Audio` (`src/voice.rs:738`).
 (R2, R3; R5), plus R4 with positional audio. Outside `VoiceSession`, the TCP frame copy of `src/tcp.rs:356-359` adds one
 (R-1, out of scope).
 
-**Legacy format** (`legacy-udp`, servers before 1.5) — predicted **3** for a decoded Opus packet: R1,
-`payload.to_vec()` (`src/voice.rs:766`), R5. The legacy parsers themselves borrow (`src/udp/legacy.rs` allocates only in
-its writers).
+**Legacy format** (`legacy-udp`, servers before 1.5) — predicted **4** for a decoded Opus packet and **3** raw (rev. 2,
+review R4-01): R1; `parse_opus_frame` copies the payload into `Bytes` (`Bytes::copy_from_slice`,
+`src/udp/legacy.rs:501-507`); `payload.to_vec()` copies it again (`src/voice.rs:766`); R5 (decoded only). The header,
+ping and varint readers of `udp/legacy.rs` borrow (`VarintReader::read_raw_bytes` returns `&'a [u8]`,
+`src/udp/legacy.rs:108-115`); only `parse_opus_frame` and the writers allocate. `parse_opus_frame` is public API
+(`pub mod legacy`, `src/udp.rs:13-14`) and keeps its signature (§3.5).
 
 **Error paths.**
 - A packet rejected by the nonce rules or as too short: 0 (returns before R1).
 - A packet that fails the OCB2 tag check: 1 (R1 happens before the check, `src/voice_crypto.rs:280-284`).
-- A packet that authenticates but does not parse: R1 plus **one `prost::DecodeError`**, which boxes its payload
-  (`prost/src/error.rs:19-21, 97`). The same holds for every malformed tunnel payload, which any client can make the
-  server relay as long as it parses at the server.
+- A packet that authenticates but does not parse (rev. 2, review R4-04): R1, plus whatever the fields before the
+  error allocated (an `opus_data` before a bad trailing key costs R2 + R3), plus the error itself:
+  `prost::DecodeError` is a `Box<Inner>` holding a `stack: Vec<…>` (`prost/src/error.rs:19-31, 94-101`). An error
+  raised by `decode_key` or `skip_field` is returned as is (**1** allocation); an error inside a **known** field's
+  merge is passed through `error.push(STRUCT_NAME, field)` (`prost-derive/src/lib.rs:118-121`, `error.rs:70-72`),
+  which allocates the `Vec` too (**2**). A plaintext whose first byte is the ping type is decoded twice (carve-out,
+  then dispatch, `src/voice.rs:692-699`), so its error cost counts twice. An empty plaintext (`vec![0u8; 0]` does not
+  allocate) or an unknown type byte (`src/udp.rs:84-86`, no prost call) adds nothing to R1. The same holds for every
+  malformed tunnel payload, which any client can make the server relay as long as it parses at the server.
 
-**Not steady state (allowed):** the first packet of a new sender creates an Opus decoder (`src/voice.rs:713-717`:
-`HashMap` growth in Rust, `opus_decoder_create` in C); `VoiceSession::new` allocates its scratch buffers once.
+**Not steady state (allowed):** the first packet of a new sender creates an Opus decoder (`src/voice.rs:713-717`).
+`opus::Decoder::new` allocates in C only (`opus_decoder_create`, `opus/src/lib.rs:696-704`), which the Rust count
+does not see; the Rust side is the `HashMap` insertion, which allocates only when the map grows (hashbrown: the 1st,
+4th, 8th, 15th … sender), so a new sender costs 0 or 1 counted allocation (rev. 2, review R4-06).
+`VoiceSession::new` allocates its scratch buffers once.
 
 ### 2.3 What the allocation count can and cannot see
 
@@ -184,11 +203,12 @@ and the new functions are asserted at 0 (§5.2).
 | `decode_packet`, audio with positional data | 5 (R1-R5) | 1 | 0 |
 | `decode_packet`, ping | 1 | 0 | 0 |
 | `decode_packet`, tag failure | 1 | 0 | 0 |
-| `decode_packet`, authenticated but unparseable | 2 (R1 + boxed error; 3 if the first byte is the ping type, which is tried twice, `src/voice.rs:692-699`) | 0 | 0 |
+| `decode_packet`, authenticated but unparseable | R1 + 1 per key-level error or 2 per field-level error (twice when the first byte is the ping type) + what the fields before the error allocated; per input in T1's corpus (§5.2) | 0 | 0 |
 | `decode_packet_raw`, audio | 3 | 1 | `decode_packet_raw_ref`: 0 |
 | `decode_tunnel_packet_raw`, audio | 2 | 1 | `decode_tunnel_packet_raw_ref`: 0 |
 | `decode_tunnel_packet`, audio | 3 | 1 | `decode_tunnel_packet_into`: 0 |
-| `decode_packet`, legacy Opus (`legacy-udp`) | 3 | 1 | 0 |
+| `decode_packet`, legacy Opus (`legacy-udp`) | 4 (R1, `legacy.rs:506`, `voice.rs:766`, R5) | 1 | 0 |
+| `decode_packet_raw`, legacy Opus (`legacy-udp`) | 3 | 1 | `decode_packet_raw_ref`: 0 |
 | `VoiceCryptState::encrypt` / `decrypt` | 1 / 1 | 1 / 1 | `encrypt_into` / `decrypt_into`: 0 |
 
 ---
@@ -200,35 +220,46 @@ and the new functions are asserted at 0 (§5.2).
 ```
 crates/mumble-client/src/voice_crypto.rs        + encrypt_into, decrypt_into; crate-private slice cores; encrypt/decrypt on top
 crates/mumble-client/src/udp.rs                 + `mod borrowed;` (crate-private); encode_typed_into generic over BufMut (crate)
-crates/mumble-client/src/udp/borrowed.rs        new: AudioRef<'a>, decode_audio_ref, its own varint/key/skip readers
+crates/mumble-client/src/udp/borrowed.rs        new: AudioRef<'a>, decode_audio_ref, decode_ping, own varint/key/skip readers
+crates/mumble-client/src/udp/legacy.rs          + pub(crate) parse_opus_frame_ref (borrowing); parse_opus_frame on top (R4-01)
 crates/mumble-client/src/voice.rs               + RawVoiceEventRef, DecodedVoice, MAX_FRAME_SAMPLES_PER_CHANNEL,
                                                   *_into / *_ref methods, scratch fields; old encoders/decoders on top
 crates/mumble-client/tests/alloc_free_voice.rs  new: counting #[global_allocator], baseline and steady-state tests
 crates/mumble-client/examples/l04_bench.rs      new: informational benchmark (D-9), needs no feature, no [[example]] entry
-porting/WP-L04.md, README.md                    work log; one README bullet (last task, after WP-L03 has landed)
+crates/mumble-client/examples/l04_check.rs      new (T9, D-11 A only); Cargo.toml gains its [[example]] entry
+porting/WP-L04.md, README.md                    work log; one README bullet on top of WP-L03's
 ```
 
-**Not touched** (WP-L03's set, `porting/plans/WP-L03-connection-timeouts.md` §3.1): `Cargo.toml`, `lib.rs`,
-`connect.rs`, `ping.rs`, `connection.rs`, `handshake.rs`, `tls.rs`, `examples/l03_check.rs`. `lenient.rs`, `tcp.rs`,
-`message.rs`, `codec.rs` and `mumble-crypto` are not touched either. The new parser lives under `udp/`, declared in
-`udp.rs`, so `lib.rs` keeps its module list. The integration test and the benchmark example are discovered by Cargo
-without a manifest entry.
+**Not touched:** WP-L03's files (`lib.rs`, `connect.rs`, `connect/dial.rs`, `ping.rs`, `connection.rs`,
+`handshake.rs`, `tls.rs`, `examples/l03_check.rs`), and `Cargo.toml` except T9's `[[example]]` entry. `lenient.rs`,
+`tcp.rs`, `message.rs`, `codec.rs` and `mumble-crypto` are not touched either. The new parser lives under `udp/`,
+declared in `udp.rs`, so `lib.rs` keeps its module list. The integration test and the benchmark example are
+discovered by Cargo without a manifest entry.
 
 ### 3.2 Buffer conventions (D-2)
 
 The WP-L02 convention, extended:
 
 - **Bytes out: append to a caller's `&mut BytesMut`.** One call appends exactly one packet. On error, `out` has the
-  length it had before the call. The caller clears it before reuse (or splits the packet off, as the bot does).
+  length it had before the call. The zero-allocation guarantee holds for a caller that `clear()`s the buffer before
+  reuse. A caller that splits each packet off and hands it to another task (the bot's tunnel lane,
+  `bot/src/voice/task.rs:689-698`) gets a fresh allocation whenever the earlier packet is still held; the rustdoc of
+  every `_into` function says so (rev. 2, review R4-12).
 - **PCM out: append to a caller's `&mut Vec<i16>`.** On error or for a non-audio event, `pcm` is unchanged.
 - **Capacity is the caller's.** A call allocates only when the caller's buffer is too small. The constants that size
   the buffers are public: `voice::MAX_UDP_PACKET_SIZE` (1024) for datagrams, and the new
   `voice::MAX_FRAME_SAMPLES_PER_CHANNEL` (5 760 = 120 ms at 48 kHz, today's private `MAX_OPUS_FRAME_SAMPLES`,
   `src/voice.rs:65`) times the channel count for PCM. A larger datagram than 1024 bytes still decrypts (today's
   behaviour, no new limit), it only grows a buffer once.
-- **Exact capacity for the allocating wrappers.** Where an existing function returns `Bytes`, the wrapper allocates
-  one `BytesMut` of exactly the final length, so `freeze()` reuses the allocation (`bytes/src/bytes_mut.rs:259-269`
-  → `bytes.rs:952-957`); a larger capacity would add a `Shared` box per packet. The counting test pins this (§5.2).
+- **One `reserve` per call, of the exact final size (rev. 2, review R4-09).** The length of a datagram is known only
+  after the Opus encode, the length of the PCM only after the Opus decode, so a wrapper cannot allocate the final
+  buffer up front. Rule for the cores: they compute the final size first (the plaintext is in the session's scratch,
+  the PCM in the decode scratch), then call `reserve(n)` exactly once, then write. A wrapper passes an empty
+  `BytesMut::new()` / `Vec::new()`, which `reserve(n)` grows to exactly `n` (for `n ≥ 8` bytes, `n ≥ 4` `i16`s:
+  `bytes/src/bytes_mut.rs:681-687` → `Vec::reserve`; every packet and every PCM frame is above these minimums), so
+  `freeze()` sees `len == capacity` and reuses the allocation (`bytes_mut.rs:259-266` → `bytes.rs:952-956`). A second
+  `reserve` or a growing `put_bytes` would add a reallocation or a `Shared` box (`bytes.rs:958-960`). The counting
+  test pins the wrappers at exactly 1 (§5.2).
 
 ### 3.3 Crypto layer (L04-1)
 
@@ -253,8 +284,8 @@ impl VoiceCryptState {
 - The order of checks is kept exactly: size checks before the nonce increment (`src/voice_crypto.rs:189-196`); the
   nonce classification and the history check before any write (`:222-277`); restore of the nonce on tag failure
   (`:281-284`).
-- `out` growth: `reserve` then `put_bytes(0, n)` (no `unsafe`, a memset of at most ~1 KiB, negligible next to AES),
-  then the core writes into `&mut out[start..]`.
+- `out` growth: one `reserve(n)` (§3.2), then `put_bytes(0, n)`, which then fits without growing (no `unsafe`, a
+  memset of at most ~1 KiB, negligible next to AES), then the core writes into `&mut out[start..]`.
 - **Unauthenticated plaintext (D-7).** `CryptOcb2::decrypt` writes `out` before it compares the tag
   (`crypto/lib.rs:243, 266, 275`). Today that output lives in a fresh `Vec` that is dropped unzeroed. With reused
   buffers it would stay readable in the caller's buffer, so the core zeroes `out` on every failure after the write,
@@ -294,17 +325,30 @@ Rules, each taken from the prost 0.14.6 code that `Audio::decode` runs, and each
   (`prost/src/encoding.rs:115-128`).
 - **Known fields:** the wire type must match (prost's `check_wire_type`); `uint32` fields keep the low 32 bits of the
   varint; `bool` is "varint ≠ 0"; `float` is 4 little-endian bytes; length-delimited lengths must fit the rest.
-- **`positional_data`:** accepted packed (length-delimited, consumed 4 bytes at a time) and unpacked (wire type 5),
-  as prost's repeated-`float` merge does.
-- **Unknown fields:** skipped as `skip_field` does (`prost/src/encoding.rs:166-199`), groups included, with prost's
-  recursion limit of 100 (`prost/src/lib.rs:30`) and the end-group number check; a stray end-group is an error.
+- **`positional_data`:** accepted unpacked (wire type 5, one value) and packed (length-delimited). Packed: the length
+  must be a multiple of 4, else `Malformed`; length 0 is accepted with no values. (prost reads 4 bytes at a time from
+  the whole remaining buffer and then checks that it stopped exactly at the end of the field, so any other length is
+  an error: `BufferUnderflow` at the end of input, `DelimitedLengthExceeded` otherwise, `prost/src/encoding.rs:139-164,
+  224-231, 391-403`; rev. 2, review R4-07.) Values are counted, not stored.
+- **Unknown fields and the depth budget (rev. 2, review R4-03).** prost's rule, stated exactly: every unknown field,
+  top level included, is skipped with a depth budget. The budget is 100 at top level (`DecodeContext::default()`,
+  `prost/src/message.rs:130`, `encoding.rs:48-55`, `prost/src/lib.rs:30`) and one less for every enclosing group
+  (`enter_recursion`, `encoding.rs:66-70, 187`). Skipping **any** field (varint, fixed, length-delimited or a group)
+  with budget 0 is an error, because `skip_field` checks `limit_reached()` first, for every wire type
+  (`encoding.rs:166-172, 85-91`). An end-group tag is consumed without a budget check. So 100 nested groups whose
+  innermost group is empty are accepted, and any field inside the 100th level is rejected. The end-group number must
+  match its start group; a stray end-group at top level is an error; an unterminated group is an error.
+  `no-recursion-limit` (the prost feature that lifts the budget) is enabled nowhere in the graph (checked in the
+  workspace and in both consumers' manifests); T3 re-checks it with `cargo tree -e features`.
 - **Empty `opus_data`** is accepted (prost accepts it; the tunnel's stricter check stays in `voice.rs`,
   `src/voice.rs:637-650`).
 
 The parser reads its own varints instead of calling `prost::encoding::decode_varint` (used by `lenient.rs`): that
 function is `#[doc(hidden)]` (`prost/src/lib.rs:17-18`) and its error path allocates, which would break the
-zero-allocation claim on malformed input. `lenient.rs` stays as it is; the small overlap with its group scan
-(`src/lenient.rs:259-298`) is accepted to keep WP-L02's proven code untouched.
+zero-allocation claim on malformed input. **`lenient::scan_group` must not be copied:** it rejects the 100th group
+level whatever it contains (`src/lenient.rs:260-263`), which is stricter than prost by design (for `lenient`,
+rejecting only means "not repaired"; prost still decodes). The new parser implements the budget rule above, and the
+fixed boundary cases of §5.1 tell the two apart. `lenient.rs` stays as it is.
 
 `Ping` gets the same treatment. prost decodes it without allocating on success (it has no length-delimited field),
 but boxes a `DecodeError` on failure, and the ping carve-out tries a ping decode on every packet whose first byte is
@@ -317,13 +361,14 @@ with the same differential test against `mumble_proto::udp::Ping::decode`.
 New private fields:
 
 ```rust
-/// Plaintext of the packet being encrypted or the packet just decrypted. Reserved to `MAX_UDP_PACKET_SIZE` at
-/// construction so it never reallocates for a packet the server can send; wiped on drop (D-7).
-plain: Zeroizing<Vec<u8>>,
+/// Plaintext of the packet being encrypted or the packet just decrypted. Reserved to 2 × `MAX_UDP_PACKET_SIZE` at
+/// construction (both consumers read datagrams of up to 2048 bytes); hygiene as decided in D-7.
+plain: Vec<u8>,          // Zeroizing<Vec<u8>> under D-7 (A')
 ```
 
 (`opus_encode_scratch`, `opus_decode_scratch` and `tunnel_payload` exist already, `src/voice.rs:395-400`;
-`tunnel_payload` becomes the shared `opus_data` carrier of both encoders.)
+`tunnel_payload` becomes the shared `opus_data` carrier of both encoders. Under D-7 (A') all four buffers become
+`Zeroizing<Vec<_>>` and grow only by replacement, §3.6.)
 
 ```rust
 /// The largest number of samples per channel one Opus packet decodes to (120 ms at 48 kHz). A PCM buffer of this
@@ -391,23 +436,48 @@ Behaviour, per function, equal to the function it mirrors:
 - The four existing decoders become: `decode_packet_raw` = `decode_packet_raw_ref` + `From` (**1** allocation instead
   of 3); `decode_packet` = `decode_packet_into` into a `Vec` created with the exact length (**1** instead of 4);
   tunnel likewise (1 instead of 2 and 3). The ping carve-out, the format dispatch and the legacy parser keep their
-  order (`src/voice.rs:688-706`); `parse_legacy_format` returns the borrowed payload (`:766` loses its `to_vec`).
+  order (`src/voice.rs:688-706`).
+- **Legacy Opus payload (rev. 2, review R4-01).** `udp/legacy.rs` gains
+  `pub(crate) fn parse_opus_frame_ref<'a>(reader: &mut VarintReader<'a>) -> Result<(&'a [u8], bool), UnexpectedEof>`
+  (the body of today's `parse_opus_frame` without the copy, built on the public, borrowing `read_u64` and
+  `read_raw_bytes`). The public `parse_opus_frame` becomes `parse_opus_frame_ref` + `Bytes::copy_from_slice`: same
+  signature, same output. `parse_legacy_format` uses the `_ref` variant, so the 13-bit size / `0x2000` flag logic
+  stays in one place, and `:766` loses its `to_vec`.
 
-Unchanged: `VoiceSession` stays `Send` and `Sync` (compile-time assertion added, the bot moves it into a task);
-`Debug` is not derived on it (it is not today).
+Unchanged: `VoiceSession` stays `Send` (compile-time assertion added; the bot moves it into a task). It is not `Sync`
+today and stays so: `opus::Encoder`/`Decoder` hold a raw pointer with only `unsafe impl Send` (`opus/src/lib.rs:371,
+692`; rev. 2, review R4-05). The new fields (`Vec`, `Zeroizing<Vec<_>>`) are `Send`. `Debug` is not derived on it
+(it is not today).
 
 ### 3.6 Secret and plaintext hygiene (D-7)
 
 - **No key material enters a new buffer.** Keys and nonces stay in `VoiceCryptState` (`ZeroizeOnDrop`,
   `src/voice_crypto.rs:109-131`) and in `CryptOcb2` (round keys zeroized by `aes`'s `zeroize` feature); the cores
   copy nothing of them out (the nonce copy `prev_nonce` on the stack, `:222`, exists today and is unchanged).
-- **Voice plaintext** (decrypted audio, or audio about to be encrypted) is not key material, but it is user content
-  and with this WP it lives in a long-lived buffer instead of short-lived ones. The session's `plain` is
-  `Zeroizing<Vec<u8>>` (zeroize 1.9.2 wipes the whole capacity of a `Vec`, `zeroize/src/lib.rs:497-517`), reserved
-  once at construction so it does not reallocate and leave copies behind (the caveat in zeroize's own doc, `:501-504`).
-  In total this leaves **fewer** plaintext copies in freed heap than today, where every packet's `Vec` was freed
-  unzeroed.
-- **Unauthenticated plaintext** is zeroed on decrypt failure (§3.3).
+- **Voice content in session buffers (rev. 2, review R4-02).** Voice is not key material, and CLAUDE.md's zeroize
+  rule names keys, nonces and other cryptographic secrets, so this is a consistency choice, not a rule. Rev. 1 wiped
+  only the new `plain` and claimed it "never reallocates"; both were wrong. The session holds **four** long-lived
+  buffers with voice in them, three of them already today: `plain` (new: the plaintext datagram), `opus_encode_scratch`
+  (the outgoing Opus payload), `tunnel_payload` (a copy of it) and `opus_decode_scratch` (the last decoded PCM of any
+  speaker, the most directly usable content) (`src/voice.rs:395-400, 421-423`). And `plain` can grow: decryption has
+  no upper bound on the packet (`src/voice_crypto.rs:213-216`), both consumers read datagrams of up to 2048 bytes
+  (`rumble/net/bridge.rs:913`; `bot/src/voice/task.rs:66`), and `plain` is sized before authentication, so any spoofed
+  datagram of 1029-2048 bytes makes it grow. `Vec` growth copies and frees the old block unzeroed, which is the caveat
+  of zeroize's own doc (`zeroize/src/lib.rs:501-504`).
+- D-7 therefore offers two consistent choices (recommendation: A'):
+  - **(A')** All four buffers are `Zeroizing<Vec<_>>` (`u8` and `i16` both implement `Zeroize`; zeroize 1.9.2 wipes
+    the whole capacity of a `Vec`, `zeroize/src/lib.rs:497-517`), wiped on drop. Every growth is **by replacement**:
+    `if buf.capacity() < n { *buf = Zeroizing::new(Vec::with_capacity(n)) }`, so the old block is wiped as it drops;
+    `resize`/`reserve`/`extend` never grow these buffers. `plain` starts at 2 × `MAX_UDP_PACKET_SIZE`, so only an
+    oversize datagram (above 2044 bytes of plaintext) triggers a replacement. Cost: four wipes per session lifetime
+    plus one per (rare) growth; nothing per packet.
+  - **(B)** No wiping. The rustdoc of `VoiceSession` says plainly that the session keeps the last outgoing payload,
+    the last received plaintext and the last decoded PCM in memory until it is dropped, and that growth may leave
+    copies in freed memory, as today's per-packet `Vec`s do.
+- Either way, the old claim "fewer plaintext copies in freed heap than today" holds only under (A'); §3.6 makes no
+  claim under (B) beyond "no more than today, per packet".
+- **Unauthenticated plaintext** is zeroed on decrypt failure (§3.3), under (A') and (B) alike: it is a property of
+  the crypto layer's buffers, including the caller's `out` of `decrypt_into`.
 - **Caller buffers** (`out` of `decrypt_into`, the PCM of `decode_*_into`) belong to the caller; the rustdoc says
   they hold plaintext.
 - No new `Debug` on anything that holds plaintext; `RawVoiceEventRef`'s derived `Debug` prints `opus_data` like
@@ -436,6 +506,7 @@ Breaking-change check:
 - The new enums are exhaustive and carry the same `#[cfg(feature = "legacy-udp")]` variant as the existing ones (D-10),
   so a consumer's `match` has the same shape and the `From` conversion is total.
 - No glob import of `mumble_client::voice` in either consumer, so the new names cannot collide.
+- `udp::legacy::parse_opus_frame` keeps its signature and output (§3.5); the new `_ref` variant is crate-private.
 - MSRV 1.85: `BytesMut::put_bytes`, `Vec::spare_capacity_mut` (only in a test), `thread_local!` with `const`
   initialiser and `#[global_allocator]` are all older; `clippy::incompatible_msrv` runs in the gate.
 
@@ -452,8 +523,10 @@ Breaking-change check:
 | `encrypt_into_appends_and_errors_leave_out_and_nonce_unchanged` | `voice_crypto` | a non-empty `out` keeps its prefix; empty and 1021-byte plaintext → error, `out` and `encrypt_iv()` unchanged |
 | `decrypt_failure_zeroes_what_it_wrote` | `voice_crypto` | the slice core on a tampered packet: `Rejected`, every byte of the output slice is 0 (prefilled with `0xAA`); the `BytesMut` wrapper keeps its length |
 | `audio_ref_round_trips_generated_messages` | `udp::borrowed` | 2 000 fixed-seed `Audio` values (both header variants, none, empty and 960-byte `opus_data`, positional data, volume, terminator) encoded by prost: `decode_audio_ref` equals `udp::decode` field by field |
-| `audio_ref_agrees_with_prost_on_mutated_input` | `udp::borrowed` | 20 000 fixed-seed mutations of valid payloads (bit flips, truncation, inserted varints of 10 and 11 bytes, wrong wire types on every known field, duplicated fields, packed/unpacked positional data with lengths not a multiple of 4, nested and unbalanced groups up to depth 101, field 0, wire types 6 and 7): `Ok`/`Err` agree with prost every time, and on `Ok` every field is equal. A 1 000 000-case run is `#[ignore]`d and run once in T3 (release), result in the work log, as WP-L02's code review did for `lenient.rs` |
-| `ping_ref_agrees_with_prost` | `udp::borrowed` | the same two tests for `Ping` |
+| `audio_ref_agrees_with_prost_on_mutated_input` | `udp::borrowed` | 20 000 fixed-seed mutations of valid payloads (bit flips, truncation, inserted varints of 10 and 11 bytes, wrong wire types on every known field, duplicated fields, packed positional data of every length 0…9, unbalanced groups, field 0, wire types 6 and 7): `Ok`/`Err` agree with prost every time; on `Ok` every field is equal, floats compared **by bits** (`volume_adjustment.to_bits()`, since mutations produce NaNs) and `positional_values` compared with `positional_data.len()` (rev. 2, R4-07). A 1 000 000-case run is `#[ignore]`d and run once in T3 (release), result in the work log, as WP-L02's code review did for `lenient.rs` |
+| `audio_ref_group_depth_boundary` | `udp::borrowed` | fixed cases, each compared with prost (rev. 2, R4-03): 99 and 100 nested empty groups → `Ok`; 100 nested with a varint, a fixed32, a fixed64, an empty length-delimited field or a 101st group in the innermost → `Err`; a mismatched end-group at levels 1, 50 and 100; a stray end-group at top level; an unterminated group at levels 1 and 100 → `Err`; the same group cases placed after valid known fields |
+| `ping_ref_agrees_with_prost` | `udp::borrowed` | the three tests above for `Ping` |
+| `parse_opus_frame_ref_agrees_with_parse_opus_frame` | `udp::legacy` | the existing legacy test vectors plus every truncation of them: same payload bytes and flag, same `UnexpectedEof` (rev. 2, R4-01) |
 | `encode_audio_frame_into_matches_reference` | `voice` | two sessions with the same key, nonces and encoder settings; one encodes with the **base `encode_audio_frame` body copied into the test module** (prost encode + `reference_encrypt`), the other with `encode_audio_frame_into`: identical datagrams for mono and stereo, 6 kb/s to 510 kb/s, terminator on/off (libopus is deterministic for equal state and input) |
 | `encode_wrappers_match_into` | `voice` | `encode_audio_frame` and `encode_ping` return exactly the bytes of their `_into` twins |
 | `encode_into_appends_and_errors_leave_out_unchanged` | `voice` | a wrong PCM length → `Opus` error, `out` and `encrypt_iv()` unchanged; on a `Legacy` session → `LegacySendingNotSupported`, `out` unchanged |
@@ -462,11 +535,12 @@ Breaking-change check:
 | `raw_ref_matches_raw` | `voice` | `decode_packet_raw_ref` and `decode_tunnel_packet_raw_ref` converted with `From` equal the reference raw decoders; legacy format included (`legacy-udp`) |
 | `tunnel_ref_keeps_the_tunnel_strictness` | `voice` | length 0 and 1, `Audio` without `opus_data` → `UnrecognizedPacket` (as `tunnel_decode_rejects_short_and_empty_audio`) |
 | `positional_audio_is_decoded_like_prost` | `voice` | an `Audio` with 3 positional floats decodes to the same event as today |
-| `voice_session_is_send_and_sync` | `voice` | compile-time assertion |
+| `voice_session_is_send` | `voice` | compile-time assertion of `Send` (rev. 2, R4-05: it is not `Sync`, today or after) |
+| `plain_grows_by_replacement` (D-7 A' only) | `voice` | a 2 100-byte datagram, then normal packets: `plain.capacity()` jumps once to the new size and never changes again; no `reserve`/`resize` call site exists for the four buffers (checked by a `grep` in the test's doc comment and in review) |
 
 Every existing test of `voice.rs` (39) and `voice_crypto.rs` (10) runs unchanged; they now exercise the reimplemented
-allocating functions. The reference bodies are copied verbatim from `9408eff` and marked as such, so the oracle does not
-drift with the implementation.
+allocating functions. The reference bodies are copied verbatim from `7416705` (= `9408eff` for these files) and marked
+as such, so the oracle does not drift with the implementation.
 
 ### 5.2 Allocation counting (`tests/alloc_free_voice.rs`, L04-5)
 
@@ -487,59 +561,77 @@ fn allocations(f: impl FnOnce()) -> u64;           // arm, run, disarm, return t
   allocates).
 - `const` `thread_local!` of `Cell<bool>`/`Cell<u64>` needs no allocation and no destructor, so the allocator can read
   it without recursion.
+- **Malformed inputs are a fixed corpus (rev. 2, R4-10).** The integration test cannot reach the crate-private
+  mutation generator of §5.1, and a `#[global_allocator]` cannot be scoped to one unit test. So
+  `tests/alloc_free_voice.rs` holds one byte literal per mutation class of §5.1 (including the group-depth cases of
+  R4-03 and each error kind of R4-04), each with its expected baseline count: e.g. bad key after the type byte → R1 + 1;
+  `opus_data` with wire type 0 → R1 + 2; `opus_data` followed by a bad key → R1 + R2 + R3 + 1; ping-type byte with a
+  bad key → R1 + 2 (decoded twice); empty plaintext and unknown type byte → R1 only. The authenticated-but-malformed
+  UDP variants are built by encrypting the literals with the public `VoiceCryptState::encrypt` on a peer state that
+  shares the session's key and nonces.
 
 | Test | Measures (after 50 warm-up packets; 1 000 measured packets) | Expected |
 | --- | --- | --- |
-| `baseline_counts_of_the_allocating_api` (T1, base commit) | one call each of `encode_audio_frame`, `encode_ping`, `decode_packet` (audio, ping, positional audio, tampered, unparseable), `decode_packet_raw`, `decode_tunnel_packet[_raw]`, legacy decode, `VoiceCryptState::encrypt`/`decrypt` | T1: **measured** values recorded in `porting/WP-L04.md` and asserted equal to the predictions of §2.5, or §2 corrected before T2. From T5: the column "after" of §2.5 |
+| `baseline_counts_of_the_allocating_api` (T1, base commit) | one call each of `encode_audio_frame`, `encode_ping`, `decode_packet` (audio, ping, positional audio, tampered, each literal of the malformed corpus), `decode_packet_raw`, `decode_tunnel_packet[_raw]`, legacy decode (decoded and raw), `VoiceCryptState::encrypt`/`decrypt` | T1: **measured** values recorded in `porting/WP-L04.md` and asserted equal to the predictions of §2.5 and of the corpus, or §2 corrected before T2. From T5: the column "after" of §2.5 |
 | `udp_send_allocates_nothing` | `encode_audio_frame_into`, mono 20 ms 40 kb/s and stereo 510 kb/s loud noise (largest packet), terminators included; `out.clear()` per packet | 0 |
 | `udp_ping_send_allocates_nothing` | `encode_ping_into` | 0 |
 | `udp_receive_allocates_nothing` | `decode_packet_into`, three senders interleaved, mono and stereo decode, with reordering (late, lost), pings, positional audio; `pcm.clear()` per packet, capacity `MAX_FRAME_SAMPLES_PER_CHANNEL × 2` | 0 |
 | `raw_receive_allocates_nothing` | `decode_packet_raw_ref` on the same stream | 0 |
 | `tunnel_paths_allocate_nothing` | `encode_tunnel_audio_frame_into` (existing), `decode_tunnel_packet_into`, `decode_tunnel_packet_raw_ref` | 0 |
-| `rejected_and_malformed_packets_allocate_nothing` | too short, nonce-rejected, duplicate, tag failure, authenticated but unparseable, malformed tunnel payloads (every mutation class of §5.1) | 0 |
+| `rejected_and_malformed_packets_allocate_nothing` | too short, nonce-rejected, duplicate, tag failure, and every literal of the malformed corpus, both authenticated over UDP and as tunnel payloads | 0 |
 | `legacy_receive_allocates_nothing` (`legacy-udp`) | legacy Opus and unsupported-codec packets via `decode_packet_into` / `decode_packet_raw_ref` | 0 |
 | `crypto_into_allocates_nothing` | `encrypt_into` / `decrypt_into` with a reused `BytesMut` | 0 |
-| `first_packet_of_a_sender_is_the_only_exception` | a fourth sender appears mid-stream | > 0 on its first packet only, 0 afterwards (documents the boundary of "steady state") |
+| `a_new_sender_costs_at_most_one` | senders 4 to 8 appear one by one mid-stream | ≤ 1 on the first packet of each new sender (the `HashMap` growth, which hashbrown does only at some sizes), 0 on every later packet. Decoder creation itself is a C allocation outside the count (R-2; rev. 2, R4-06) |
 
 The steady-state tests cannot fail on the base commit (the API is new); the fail-before evidence is the baseline test
 of T1, which shows the 2-4 allocations per packet on the base commit and is then tightened to 1 (§6).
 
 ### 5.3 Benchmark (L04-6, informational, D-9)
 
-`examples/l04_bench.rs`, std only, run once with `cargo run --release -p mumble-client --example l04_bench`: for
-100 000 packets, ns per packet (median of 5 runs) of encode old/new, decode old/new, raw decode old/new, and Opus
-encode/decode alone for scale. Not a gate and not a test; the numbers go into the work log. It answers the bot
-review's "cost negligible next to Opus" with a figure instead of an estimate.
+`examples/l04_bench.rs`, std only, `cargo run --release -p mumble-client --example l04_bench`: for 100 000 packets,
+ns per packet (median of 5 runs) of encode, decode and raw decode, plus Opus encode/decode alone for scale. Not a gate
+and not a test. It answers the bot review's "cost negligible next to Opus" with a figure instead of an estimate.
+
+"Old" must mean the base code, not the reimplemented wrapper (rev. 2, R4-08): after T4/T5 the old functions run on the
+new paths, and the verbatim base bodies exist only as `#[cfg(test)]` copies an example cannot call. So the example is
+added in **T1** with the old API only and run once on the base code; T7 extends it and runs it again. The work log gets
+three columns per path:
+
+| Column | Measured in | Calls |
+| --- | --- | --- |
+| base | T1, base commit | `encode_audio_frame`, `decode_packet`, `decode_packet_raw` as they are at `7416705` |
+| wrapper | T7 | the same functions, reimplemented (1 allocation) |
+| `_into` / `_ref` | T7 | `encode_audio_frame_into`, `decode_packet_into`, `decode_packet_raw_ref` with reused buffers (0) |
 
 ### 5.4 Gate (every task)
 
 `cargo fmt --check`; `cargo clippy -p mumble-client --all-targets -- -D warnings` (with `clippy::incompatible_msrv`);
 the `mumble-client` suite with default features, `--no-default-features --features legacy-udp` and
 `--no-default-features`; `cargo test -p mumble-crypto` (must be untouched and green); `CARGO_BUILD_JOBS=2`. Free disk
-checked with `df -h` before the first build (CLAUDE.md: clean only below about 15 GB).
+checked with `df -h` before the first build (CLAUDE.md: clean only below about 15 GB). `CARGO_TARGET_DIR` may point
+at the shared `/home/user/target-shared`, which already holds this workspace's dependency graph (rev. 2, R4-14).
 
 ---
 
 ## 6. Tasks
 
-One worktree from `9408eff` (e.g. `/home/user/wt-librumble-l04`, branch `wp-l04-allocation-free-voice`), one compile slot;
-tasks run in order. Conventional Commits, staging by explicit path. WP-L03 builds in its own worktree at the same
-time: both are small `mumble-client` builds (2-3 GB each); the only heavy build (rumble, T8 c) must not run while
-WP-L03's T7 (c) runs.
+One worktree from `main` at `7416705` (e.g. `/home/user/wt-librumble-l04`, branch `wp-l04-allocation-free-voice`),
+one compile slot; tasks run in order. Conventional Commits, staging by explicit path. WP-L03 is merged, so no
+concurrent librumble work package builds; the only heavy build is rumble's (T8 c).
 
 | # | Task | Files | Tests | Depends |
 | --- | --- | --- | --- | --- |
 | T0 | Owner decisions (§9) recorded in ADR-0051; this plan revised | `porting/decisions/ADR-0051-*.md`, this plan | — | owner |
-| T1 | **Measure first.** Counting allocator and `baseline_counts_of_the_allocating_api` on the base code only; record the measured table in `porting/WP-L04.md` (draft); if a count differs from §2, correct §2 and re-check the design before T2 | `tests/alloc_free_voice.rs`, `porting/WP-L04.md` | baseline | T0 |
+| T1 | **Measure first.** Counting allocator, the malformed corpus and `baseline_counts_of_the_allocating_api` on the base code only; benchmark example with the old API only, run once in release ("base" column, R4-08); record both in `porting/WP-L04.md` (draft); if a count differs from §2, correct §2 and re-check the design before T2 | `tests/alloc_free_voice.rs`, `examples/l04_bench.rs`, `porting/WP-L04.md` | baseline | T0 |
 | T2 | `encrypt_into`, `decrypt_into`, slice cores; `encrypt`/`decrypt` on the cores; reference copies in the test module | `src/voice_crypto.rs`, `tests/alloc_free_voice.rs` | `voice_crypto` rows of §5.1, `crypto_into_allocates_nothing` | T1 |
-| T3 | Borrowing parser `udp::borrowed` (`decode_audio_ref`, `decode_ping`), crate-private; `encode_typed_into` generic over `BufMut`; the 1 000 000-case differential run in release, result logged | `src/udp.rs`, `src/udp/borrowed.rs` | `udp::borrowed` rows | T1 |
+| T3 | Borrowing parser `udp::borrowed` (`decode_audio_ref`, `decode_ping`), crate-private, with the depth-budget rule of §3.4; `encode_typed_into` generic over `BufMut`; `parse_opus_frame_ref` in `udp/legacy.rs` with `parse_opus_frame` on top; `cargo tree -e features` shows no `no-recursion-limit`; the 1 000 000-case differential run in release, result logged | `src/udp.rs`, `src/udp/borrowed.rs`, `src/udp/legacy.rs` | `udp::borrowed` and `udp::legacy` rows | T1 |
 | T4 | Send: `encode_audio_frame_into`, `encode_ping_into`, `plain` scratch; `encode_audio_frame`/`encode_ping` on top; reference copy | `src/voice.rs`, `tests/alloc_free_voice.rs` | encode rows of §5.1, `udp_send_*`, `udp_ping_send_*` | T2, T3 |
 | T5 | Receive: `DecodedVoice`, `RawVoiceEventRef`, `From`, `MAX_FRAME_SAMPLES_PER_CHANNEL`, the four new decoders; the four old decoders on top; reference copies; baseline test tightened to 1 | `src/voice.rs`, `tests/alloc_free_voice.rs` | decode rows of §5.1, all remaining rows of §5.2 | T4 |
 | T6 | Docs: "Hot path" section in the `voice` module docs (which call allocates what, buffer sizing, a `no_run` steady-state loop for UDP send and receive), `voice_crypto` docs, rustdoc of every new item | `src/voice.rs`, `src/voice_crypto.rs` | `cargo doc -p mumble-client --no-deps` with `RUSTDOCFLAGS=-D warnings` | T5 |
-| T7 | Benchmark example (D-9); numbers in the work log | `examples/l04_bench.rs`, `porting/WP-L04.md` | runs | T5 |
-| T8 | **Consumer checks**, in scratch copies with an uncommitted `[patch."https://github.com/Mello-Bot/librumble"]` to the local crates, nothing committed in either consumer: (a) bot `56d1992` unchanged: `cargo update` of the lock first (separates DEP-01 effects, as WP-L03 T7 a), `cargo check --all-targets`, `cargo test -p mumble-bot`; (b) **prototype alignment of the bot** as in §7.2, `cargo test -p mumble-bot`, diff size recorded, and the bot's own voice tests run with the counting allocator copied into one scratch test to confirm 0 per UDP send and per non-delivered receive; (c) rumble `5509386` unchanged: `cargo check -p rumble --all-targets`, only with ≥ 15 GB free, `CARGO_BUILD_JOBS=2`, scratch `target/` removed afterwards. A failure in (b) that needs an API change goes back into T2-T5 | `porting/WP-L04.md` | the bot's suite | T6 |
-| T9 | (D-11 A, after WP-L03 has landed) real-Murmur UDP check: A sends 500 frames with `encode_audio_frame_into` over UDP, B receives with `decode_packet_into` and `decode_packet_raw_ref`: every frame number arrives, PCM length per frame as sent, `good` counts them, `late`/`lost` 0 on loopback; the same through the tunnel; image of WP-L02 T6 by digest, bound to `127.0.0.1`, removed afterwards | `examples/l04_check.rs`, `crates/mumble-client/Cargo.toml` (`[[example]]`, `required-features = ["rustls"]`), `porting/WP-L04.md` | the steps | T8, WP-L03 merged, Docker |
-| T10 | Work log `porting/WP-L04.md` (what changed, measured tables before/after, benchmark, consumer steps of §7); README "Status" bullet, rebased onto WP-L03 | `porting/WP-L04.md`, `README.md` | — | T8 (T9) |
+| T7 | Benchmark example extended with the wrapper and `_into`/`_ref` columns (D-9, §5.3); numbers in the work log | `examples/l04_bench.rs`, `porting/WP-L04.md` | runs | T5 |
+| T8 | **Consumer checks**, in scratch copies with an uncommitted `[patch."https://github.com/Mello-Bot/librumble"]` to the local crates, nothing committed in either consumer: (a) bot `56d1992` unchanged: `cargo update` of the lock first (separates DEP-01 effects, as WP-L03 T7 a), `cargo check --all-targets`, `cargo test -p mumble-bot`; (b) **prototype alignment of the bot** as in §7.2, `cargo test -p mumble-bot` green, diff size recorded. No allocation count inside the bot's tests (rev. 2, R4-11): they run through an in-memory `DatagramPath`, tokio tasks and channels, which allocate in the harness and on other threads; the library's counting test is the proof. Recorded: the bot builds with `default-features = false, features = ["rustls"]` (`bot/Cargo.toml:14`), so (a) and (b) exercise the shape of `DecodedVoice`/`RawVoiceEventRef` without the `legacy-udp` variant; (c) rumble `5509386` unchanged: `cargo check -p rumble --all-targets`, only with ≥ 15 GB free, `CARGO_BUILD_JOBS=2`, with a shared rumble `CARGO_TARGET_DIR` if one exists (else a scratch `target/`, removed afterwards). A failure in (b) that needs an API change goes back into T2-T5 | `porting/WP-L04.md` | the bot's suite | T6 |
+| T9 | (D-11 A) real-Murmur UDP check: A sends 500 frames with `encode_audio_frame_into` over UDP, B receives with `decode_packet_into` and `decode_packet_raw_ref`: every frame number arrives, PCM length per frame as sent, `good` counts them, `late`/`lost` 0 on loopback; the same through the tunnel; image of WP-L02 T6 by digest, bound to `127.0.0.1`, removed afterwards | `examples/l04_check.rs`, `crates/mumble-client/Cargo.toml` (`[[example]]`, `required-features = ["rustls"]`), `porting/WP-L04.md` | the steps | T8, Docker |
+| T10 | Work log `porting/WP-L04.md` (what changed, measured tables before/after, benchmark, consumer steps of §7); README "Status" bullet next to WP-L03's | `porting/WP-L04.md`, `README.md` | — | T8 (T9) |
 
 Commit types: T1 `test(voice)`, T2 `feat(voice-crypto)`, T3 `feat(udp)` (crate-private, but it changes behaviour of
 nothing and adds the parser; `refactor(udp)` if the owner prefers, no public API), T4/T5 `feat(voice)`, T6 `docs(voice)`,
@@ -580,6 +672,8 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
   consumer receives; today 3 + a `Vec`→`Bytes` move).
 - `tunnel` (`:516-526`): `decode_tunnel_packet_raw_ref(packet)` and `deliver_ref`.
 - The `would_count` peek (`bot/src/voice/receive.rs:125-127`) stays: it runs before the tunnel packet is queued.
+- The UDP send buffer is `clear()`ed after each `try_send`; the tunnel lane keeps its split-off pattern, which
+  allocates while the writer holds earlier packets (its own comment, `:689-698`; §3.2).
 - ADR-0014 D13's residual and WP-B01 m-10 can be closed in that WP.
 - T8 (b) prototypes exactly this list before the API is fixed.
 
@@ -591,12 +685,13 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
 | --- | --- |
 | The borrowing parser accepts or rejects differently from prost, which changes behaviour of the **existing** decoders too (D-5 A) | Differential tests: 2 000 generated + 20 000 mutated inputs on every run, 1 000 000 once in release; prost stays in the tree as `udp::decode` and as the oracle; D-5 (B) keeps the old decoders on prost if the owner prefers the lower risk over one code path |
 | A future prost changes its decode rules and the parser no longer mirrors it | The differential test fails on the prost update (it compares against the locked prost); prost is pinned by `Cargo.lock` |
-| The oracle drifts with the implementation | The reference bodies are verbatim copies of `9408eff`, never edited. In T2, T4 and T5 the first commit adds the reference copy and a test that it equals the still-unchanged public function; only the next commit changes the implementation, so the oracle is shown equal to the base code before it is used |
-| A long-lived plaintext buffer leaks voice through memory | `Zeroizing`, reserved once (no reallocation copies), unauthenticated plaintext zeroed (§3.6); fewer freed copies than today |
+| The oracle drifts with the implementation | The reference bodies are verbatim copies of `7416705` (= `9408eff` for these files), never edited. In T2, T4 and T5 the first commit adds the reference copy and a test that it equals the still-unchanged public function; only the next commit changes the implementation, so the oracle is shown equal to the base code before it is used |
+| Long-lived buffers keep voice in memory | D-7: (A') wipes all four session buffers on drop and grows them by replacement; (B) documents it. Unauthenticated plaintext is zeroed either way (§3.6) |
 | A caller's buffer is too small and allocates | Documented sizing constants; the counting test shows the sized case at 0; the allocation is only a growth, once |
 | `decode_packet_raw_ref` holds a borrow of the session | Documented; both consumers process the event before the next call (§7) |
-| An attacker grows the session scratch with a large datagram | Growth before authentication, bounded by the UDP maximum (65 507 bytes), once per session; today the same datagram allocates that much per packet |
-| Two WPs in parallel conflict | Disjoint source files (§3.1); README and (T9) `Cargo.toml` edited after WP-L03 has landed |
+| An attacker grows the session scratch with a large datagram | `plain` starts at 2 048 bytes, the consumers' receive size, so only a datagram larger than what they read could grow it; growth is bounded by the UDP maximum (65 507 bytes), happens at most once per new maximum, and under D-7 (A') by replacement; today the same datagram allocates that much per packet |
+| The parser's depth boundary differs from prost's | The exact budget rule (§3.4), fixed boundary tests (§5.1), no `no-recursion-limit` in the graph |
+| Overlap with WP-L03 | WP-L03 is merged; WP-L04 touches none of its source files; the README gets one more bullet |
 | The count misses C allocations | Stated scope: Rust heap; libopus built with stack arrays (§2.3) |
 | MSRV 1.85 | §4, §5.4 |
 
@@ -604,7 +699,8 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
 - **R-1** The TCP read path copies every frame of up to 64 KiB (`src/tcp.rs:356-359`), so each tunnelled packet costs
   one allocation before `decode_tunnel_packet_*` sees it. Candidate for a later WP once WP-L03 has landed (a borrowing
   `next_event` variant or a reused frame buffer in `FrameReader`), see D-1 (B).
-- **R-2** The first packet of a new sender allocates (decoder, map growth): by design.
+- **R-2** The first packet of a new sender may allocate once in Rust (map growth) and always in C (the decoder): by
+  design.
 - **R-3** The bot's delivered raw packet allocates its owned `Bytes` (public API of the bot, §7.2).
 
 ---
@@ -615,13 +711,14 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
 - (A) **Recommended:** the voice transforms only: UDP send (audio, ping), UDP receive (decoded and raw), tunnel
   receive parsing, and the crypto layer's `encrypt_into`/`decrypt_into`. The TCP frame copy stays (R-1).
 - (B) (A) plus an allocation-free tunnel receive in the TCP reader (`FrameReader` + a borrowing event API on
-  `Connection`/`ConnectionReader`). Touches WP-L03's files; only after WP-L03 has landed, as a separate WP.
+  `Connection`/`ConnectionReader`). Touches the files WP-L03 has just reworked; a separate WP.
 - (C) Send only (the residual named in ADR-0014 D13); receive keeps allocating.
 
 ### D-2 — Buffer types and semantics
 - (A) **Recommended:** append to `&mut BytesMut` for bytes and to `&mut Vec<i16>` for PCM, the caller's buffer
-  unchanged on error, as WP-L02's `encode_tunnel_audio_frame_into` (ADR-0015). The bot already splits and freezes
-  `BytesMut` packets; rumble already reuses one.
+  unchanged on error, as WP-L02's `encode_tunnel_audio_frame_into` (ADR-0015). Zero allocations for a caller that
+  `clear()`s its buffer; one that splits packets off and still holds them pays a growth (documented, §3.2). rumble
+  already reuses a cleared `BytesMut`.
 - (B) Caller slices (`&mut [u8]`, `&mut [i16]`) and a returned length, an error when the slice is too small. No
   growth ever, but a new error variant (breaking for exhaustive matches of `VoiceSessionError`) or a panic.
 - (C) Both (A) and (B) public. Twice the surface for no consumer need.
@@ -655,17 +752,27 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
 ### D-6 — Visibility of the borrowing parser
 - (A) **Recommended:** crate-private for now. A public `udp::decode_ref` / `AudioRef` / `Malformed` can be added later
   without a break.
-- (B) Public now; the bot could replace its own `peek_sender_session` (`bot/src/voice/receive.rs:191-217`). More API
-  to keep stable (field set of `AudioRef`, `positional_data` representation).
+- (B) Public now. More API to keep stable (field set of `AudioRef`, the `positional_data` representation, the error
+  type). The bot could use it in place of its own `peek_sender_session` (`bot/src/voice/receive.rs:191-217`), but that
+  would be a **behaviour change for the bot**, not a drop-in: the bot's peek takes the first `sender_session`, returns
+  `None` above `u32::MAX`, does not validate the rest of the packet and treats groups as "no sender", while `AudioRef`
+  is last-wins, truncating and fully validating; it would change which tunnel packets `would_count` counts towards the
+  queue (`:125-127`).
 
-### D-7 — Plaintext hygiene of the new buffers
-- (A) **Recommended:** session scratch `Zeroizing<Vec<u8>>`, reserved once; unauthenticated plaintext zeroed on
-  decrypt failure; caller buffers documented as the caller's responsibility. Cost: one wipe of ~1 KiB per session and a
-  memset on the (rare) failure path.
-- (B) No zeroizing of voice plaintext (it is not key material; CLAUDE.md's rule names keys and nonces). Equal to
-  today's freed, unzeroed `Vec`s, but now one buffer holds the latest plaintext for the session's lifetime.
-- (C) (A) plus a wipe after every packet: a memset per packet that buys nothing, since the next packet overwrites
-  the buffer.
+### D-7 — Voice content in the session's buffers (**re-framed in rev. 2**, review R4-02)
+Common to both options: unauthenticated plaintext is zeroed on decrypt failure; caller buffers are the caller's
+responsibility (documented). Voice is not key material; CLAUDE.md's zeroize rule does not require either option.
+- (A') **Recommended:** all four session voice buffers (`plain`, `opus_encode_scratch`, `tunnel_payload`,
+  `opus_decode_scratch`) are `Zeroizing<Vec<_>>`, wiped on drop, and grow only **by replacement** (a new buffer of
+  the needed capacity; the old one is wiped as it drops), never by `reserve`/`resize`; `plain` starts at 2 × 1024
+  bytes. Cost: four wipes per session lifetime and one per rare growth, nothing per packet; one test
+  (`plain_grows_by_replacement`). With it the session leaves fewer voice copies in freed memory than today.
+- (B) No wiping. The rustdoc of `VoiceSession` states that the session keeps the last outgoing payload, the last
+  received plaintext and the last decoded PCM until it is dropped, and that a growth may leave a copy in freed memory.
+  No cost, no claim.
+- (Rev. 1's (A), wiping `plain` only and assuming it never reallocates, is withdrawn: it wiped one of four buffers and
+  its premise was false for 2048-byte receive buffers. Rev. 1's (C), a wipe per packet, is dropped: the next packet
+  overwrites the buffer anyway.)
 
 ### D-8 — How "zero allocations" is proven
 - (A) **Recommended:** the integration test with a thread-local counting `#[global_allocator]` (§5.2), std only, run
@@ -676,8 +783,9 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
 - (C) Benchmark only: shows speed, proves nothing about allocations.
 
 ### D-9 — Benchmark
-- (A) **Recommended:** `examples/l04_bench.rs`, std only (`Instant`, medians), one release run, numbers in the work
-  log, not a gate.
+- (A) **Recommended:** `examples/l04_bench.rs`, std only (`Instant`, medians), not a gate. Run twice in release: in
+  T1 on the base code ("base" column), in T7 for the reimplemented wrappers and the `_into`/`_ref` functions (§5.3),
+  so "old vs new" compares today's code with the new code, not the wrapper with itself.
 - (B) `criterion` as a dev-dependency (new crate; heavier build).
 - (C) No benchmark: the counting test is the acceptance criterion; the speed gain stays an estimate.
 
@@ -689,15 +797,36 @@ Public API of `mumble-bot`: **unchanged** (`VoicePacket.opus: Bytes` stays owned
   event has no safe meaning.
 
 ### D-11 — Real-server check
-- (A) **Recommended:** T9 after WP-L03 has landed (it needs an `[[example]]` entry in `Cargo.toml`, which WP-L03 also
-  edits): a UDP and a tunnel stream between two librumble clients through Murmur.
+- (A) **Recommended:** T9: a UDP and a tunnel stream between two librumble clients through Murmur; it needs an
+  `[[example]]` entry in `Cargo.toml` (WP-L03 is merged, so no conflict remains).
 - (B) None: the encoder output is byte-identical to the base implementation (live-checked in WP-L02 T6) and the
   parser is proven against prost; a live run adds interop evidence only for relayed packets.
-- (C) Extend `examples/l02_check.rs` instead (no manifest change, can run before WP-L03 lands, but mixes two WPs'
-  evidence in one example).
+- (C) Extend `examples/l02_check.rs` instead (no manifest change, but mixes two WPs' evidence in one example).
 
-### D-12 — Order with WP-L03 and alignment
-- (A) **Recommended:** WP-L04 runs now, in parallel with WP-L03, in its own worktree; T9 (if D-11 A) and the README
-  line wait until WP-L03 has landed; the consumers align in their own WPs when the owner says so, the bot's alignment
-  prototyped in T8 (b).
-- (B) WP-L04 starts after WP-L03 has landed (no parallel builds, no rebase of the README line).
+### D-12 — Order and alignment (**updated in rev. 2**: WP-L03 is merged)
+- (A) **Recommended:** WP-L04 starts now from `main` (`7416705`) and lands alone; the consumers align in their own
+  WPs when the owner says so (they may combine it with their WP-L03 alignment, since both need the same pin move), the
+  bot's alignment prototyped in T8 (b).
+- (B) WP-L04 lands together with both consumers' alignments (one pin move each, but a three-repository change).
+
+---
+
+## 10. Changes in rev. 2 (response to the review)
+
+| Point | Severity | Response | Where |
+| --- | --- | --- | --- |
+| R4-01 legacy parser allocates | major | **Accepted.** `parse_opus_frame` copies (`legacy.rs:501-507`): legacy counts corrected to 4 decoded / 3 raw; `udp/legacy.rs` added to the files with a crate-private `parse_opus_frame_ref` and the public function on top (same signature and output); agreement test | header, §2.2, §2.5, §3.1, §3.5, §4, §5.1, T3 |
+| R4-02 D-7 wipes one of four buffers, `plain` can grow | major | **Accepted.** D-7 re-framed: (A') all four buffers `Zeroizing`, growth by replacement, `plain` at 2 × 1024 (recommended), or (B) no wiping with explicit docs; the false "never reallocates" sentence removed; replacement test | §3.5, §3.6, §5.1, §8, D-7 |
+| R4-03 group-depth boundary | major | **Accepted.** The exact budget rule in §3.4; `lenient::scan_group` named as stricter and not to be copied; fixed boundary tests (99/100 empty groups, a field at level 100, mismatched/stray/unterminated end-groups, also for `Ping`); `no-recursion-limit` checked absent | §3.4, §5.1, §8, T3 |
+| R4-04 one or two allocations per prost error | minor | **Accepted.** Count rule stated (1 key-level, 2 field-level, plus earlier fields, twice for the ping-type byte); baseline uses a named corpus with a count per literal | §2.2, §2.5, §5.2 |
+| R4-05 `VoiceSession` is not `Sync` | minor | **Accepted.** "stays `Send`", test `voice_session_is_send` | §3.5, §5.1 |
+| R4-06 new-sender test asserts hashbrown's growth | minor | **Accepted.** `a_new_sender_costs_at_most_one` (≤ 1, then 0), decoder creation documented as C-only | §2.2, §5.2, R-2 |
+| R4-07 floats and packed rule in the differential test | minor | **Accepted.** Floats compared by bits, `positional_values` against `positional_data.len()`, packed length must be a multiple of 4 | §3.4, §5.1 |
+| R4-08 benchmark "old" is the wrapper | minor | **Accepted.** Example added in T1 and run on the base code; three columns (base, wrapper, `_into`/`_ref`) | §5.3, T1, T7, D-9 |
+| R4-09 exact capacity before the length is known | minor | **Accepted.** Rule: the wrapper passes an empty buffer, the core does exactly one `reserve` of the final size before writing | §3.2, §3.3 |
+| R4-10 integration test cannot reach the generator | minor | **Accepted.** Fixed corpus of byte literals in the integration test, authenticated variants built with the public `encrypt` | §5.2 |
+| R4-11 counting inside the bot's tests | minor | **Accepted.** Measurement dropped from T8 (b): diff size + green suite; the no-`legacy-udp` build of the bot recorded | T8 |
+| R4-12 D-6 (B) and the split-off pattern | minor | **Accepted.** D-6 (B) states the behaviour change for the bot; §3.2, D-2 and §7.2 limit the zero claim to the `clear()` pattern | §3.2, §7.2, D-2, D-6 |
+| R4-13 rumble branch name | nit | **Accepted.** Cited by commit (`5509386`, on `origin/main`) | header, citations |
+| R4-14 shared target directory | nit | **Accepted** as an option in the gate and in T8 (c) | §5.4, T8 |
+| (coordinator) WP-L03 merged | — | Base moved to `main` `7416705` (voice files identical); WP-L03 no longer runs in parallel; README is the only overlap; T9 no longer waits; D-1 (B), D-11, D-12 reworded | header, §1, §3.1, §6, D-1, D-11, D-12 |

@@ -313,3 +313,26 @@ second 10-20 GB `target/` next to WP-L03's T7 (c).
 - Consumer call sites quoted in §2.4 and §7 match `rumble@5509386` (`net/voice.rs:936-985`, `net/bridge.rs:913,
   1080-1088, 1160-1164`, `audio/jitter.rs:82, 224`) and `bot@56d1992` (`voice/task.rs:416-434, 450-526, 673-701`,
   `voice/receive.rs:125-170`); the residual is recorded at `docs/plans/WP-B01-librumble-bot.md:1772` (m-10).
+
+---
+
+## Response (plan rev. 2)
+
+All 13 findings accepted; none rejected. Details in the plan's §10.
+
+| Finding | Response | Where in the plan (rev. 2) |
+| --- | --- | --- |
+| R4-01 | Accepted: legacy counts 4 / 3; `udp/legacy.rs` gains a crate-private `parse_opus_frame_ref`, the public `parse_opus_frame` on top (unchanged signature and output); agreement test | §2.2, §2.5, §3.1, §3.5, §4, §5.1, T3 |
+| R4-02 | Accepted: D-7 re-framed as (A') all four session buffers `Zeroizing`, growth by replacement, `plain` at 2 × 1024 (recommended) or (B) no wiping with explicit docs; "never reallocates" removed | §3.5, §3.6, §5.1, §8, D-7 |
+| R4-03 | Accepted: exact depth-budget rule, `lenient::scan_group` named as stricter and not to be copied, fixed boundary tests, `no-recursion-limit` check | §3.4, §5.1, §8, T3 |
+| R4-04 | Accepted: 1 / 2 allocations per error kind, plus earlier fields; named corpus with per-literal counts | §2.2, §2.5, §5.2 |
+| R4-05 | Accepted: `Send` only | §3.5, §5.1 |
+| R4-06 | Accepted: ≤ 1 per new sender, then 0; decoder creation is C-only | §2.2, §5.2, §8 R-2 |
+| R4-07 | Accepted: floats by bits, positional count, packed length multiple of 4 | §3.4, §5.1 |
+| R4-08 | Accepted: benchmark added in T1 on the base code; three columns | §5.3, T1, T7, D-9 |
+| R4-09 | Accepted: empty buffer in the wrapper, one `reserve` of the final size in the core | §3.2, §3.3 |
+| R4-10 | Accepted: fixed corpus of byte literals in the integration test | §5.2 |
+| R4-11 | Accepted: no counting inside the bot's tests; diff size + green suite; no-`legacy-udp` shape recorded | T8 |
+| R4-12 | Accepted: D-6 (B) names the behaviour change; zero claim limited to the `clear()` pattern | §3.2, §7.2, D-2, D-6 |
+| R4-13 | Accepted: rumble cited by commit | header, citations |
+| R4-14 | Accepted as an option | §5.4, T8 |
