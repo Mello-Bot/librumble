@@ -118,6 +118,30 @@ impl Timeouts {
         let pings = if self.max_in_flight_pings == 0 { MAX_IN_FLIGHT_PINGS } else { self.max_in_flight_pings };
         self.ping_interval.max(MIN_WINDOW).saturating_mul(pings.saturating_add(1))
     }
+
+    /// The end of a stage that may last `duration` from now, cut short by [`Timeouts::deadline`].
+    pub(crate) fn stage_end(&self, duration: Duration) -> StageEnd {
+        let now = Instant::now();
+        let after = window(duration);
+        let own = now + after;
+        match self.deadline {
+            Some(deadline) if deadline < own => {
+                StageEnd { at: deadline, after: deadline.saturating_duration_since(now), overall: true }
+            }
+            _ => StageEnd { at: own, after, overall: false },
+        }
+    }
+}
+
+/// When a stage ends, and how to report it if it does.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageEnd {
+    /// The instant the stage ends.
+    pub(crate) at: Instant,
+    /// The time the stage was given, from its start.
+    pub(crate) after: Duration,
+    /// Whether the overall deadline set `at` rather than the stage's own timeout.
+    pub(crate) overall: bool,
 }
 
 /// Which step of establishing a connection a timeout or an error belongs to.
@@ -275,6 +299,26 @@ mod tests {
         assert_eq!(zero.handshake_bound(), Duration::from_millis(5));
         assert_eq!(window(Duration::ZERO), Duration::from_millis(1));
         assert_eq!(window(Duration::MAX), MAX_WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stage_end_is_cut_short_by_the_overall_deadline() {
+        let now = Instant::now();
+        let own = Timeouts::default().stage_end(Duration::from_secs(30));
+        assert_eq!((own.at - now, own.after, own.overall), (Duration::from_secs(30), Duration::from_secs(30), false));
+
+        let early = Timeouts::default().with_deadline(now + Duration::from_secs(10)).stage_end(Duration::from_secs(30));
+        assert_eq!(
+            (early.at - now, early.after, early.overall),
+            (Duration::from_secs(10), Duration::from_secs(10), true)
+        );
+
+        let late = Timeouts::default().with_deadline(now + Duration::from_secs(60)).stage_end(Duration::from_secs(30));
+        assert!(!late.overall);
+
+        // A huge duration does not overflow the instant.
+        let huge = Timeouts::default().stage_end(Duration::MAX);
+        assert_eq!(huge.after, MAX_WINDOW);
     }
 
     #[test]

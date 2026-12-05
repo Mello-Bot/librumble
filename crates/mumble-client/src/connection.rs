@@ -67,10 +67,12 @@
 //! drops the TCP connection without a `close_notify` (a kick, a ban or a timeout does this).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
+use crate::connect::{ConnectError, ConnectStage, Timeouts};
 use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
 use crate::limits::{LimitExceeded, OutgoingMessage, ServerTextLimits};
 use crate::message::{self, Message, MessageError};
@@ -139,6 +141,57 @@ impl ConnectionOptions {
     pub fn with_client_type(mut self, client_type: ClientType) -> Self {
         self.client_type = client_type;
         self
+    }
+}
+
+/// Why [`Connection::establish`] failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EstablishError {
+    /// The handshake did not complete within `after`: the handshake bound ([`Timeouts::handshake_bound`]),
+    /// or less when the overall deadline ([`Timeouts::deadline`]) came first, which `overall` says.
+    TimedOut {
+        /// The time the handshake was given.
+        after: Duration,
+        /// Whether the overall deadline ended the handshake.
+        overall: bool,
+    },
+    /// The handshake failed: a `Reject`, a framing or decode error, or the stream ending.
+    Handshake(HandshakeError),
+}
+
+impl std::fmt::Display for EstablishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EstablishError::TimedOut { after, overall: false } => {
+                write!(f, "{} timed out: no answer within {after:?}", ConnectStage::MumbleHandshake)
+            }
+            EstablishError::TimedOut { after, overall: true } => {
+                write!(f, "{} timed out: the overall deadline passed after {after:?}", ConnectStage::MumbleHandshake)
+            }
+            EstablishError::Handshake(e) => write!(f, "{} failed: {e}", ConnectStage::MumbleHandshake),
+        }
+    }
+}
+
+impl std::error::Error for EstablishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EstablishError::TimedOut { .. } => None,
+            EstablishError::Handshake(e) => Some(e),
+        }
+    }
+}
+
+impl From<EstablishError> for ConnectError {
+    /// [`EstablishError::TimedOut`] becomes a timeout of [`ConnectStage::MumbleHandshake`].
+    fn from(e: EstablishError) -> Self {
+        match e {
+            EstablishError::TimedOut { after, overall } => {
+                ConnectError::TimedOut { stage: ConnectStage::MumbleHandshake, after, overall }
+            }
+            EstablishError::Handshake(e) => ConnectError::Handshake(e),
+        }
     }
 }
 
@@ -402,6 +455,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         .await?;
         let limits = SharedLimits::new(limits);
         Ok((Connection { stream, reader, write: WriteBuffer::new(), limits, repaired_decodes }, outcome))
+    }
+
+    /// Like [`Connection::from_stream_with_options`], bounded by [`Timeouts::handshake_bound`] from the
+    /// call on and by [`Timeouts::deadline`] when it is set: the official client's rule for a server that
+    /// does not complete the handshake (no answer to a keep-alive ping can arrive before `ServerSync`).
+    ///
+    /// Needs a Tokio runtime with the time driver enabled ([`Connection::from_stream`] does not). Not
+    /// resumable: dropping the future, or the timeout, drops the stream, which ends the connection. The
+    /// credentials stay the caller's.
+    ///
+    /// # Errors
+    ///
+    /// [`EstablishError::TimedOut`] when the bound or the deadline passes first, otherwise
+    /// [`EstablishError::Handshake`] with the error [`Connection::from_stream_with_options`] reports.
+    /// Both convert into [`ConnectError`] for callers that also use `connect_host`.
+    pub async fn establish(
+        stream: S,
+        client_info: &ClientInfo,
+        credentials: &Credentials,
+        options: ConnectionOptions,
+        timeouts: &Timeouts,
+    ) -> Result<(Self, HandshakeOutcome), EstablishError> {
+        let end = timeouts.stage_end(timeouts.handshake_bound());
+        let handshake = Self::from_stream_with_options(stream, client_info, credentials, options);
+        match tokio::time::timeout_at(end.at, handshake).await {
+            Ok(result) => result.map_err(EstablishError::Handshake),
+            Err(_) => Err(EstablishError::TimedOut { after: end.after, overall: end.overall }),
+        }
     }
 
     /// Reads and decodes exactly one incoming item: either the next control message, or `Closed` if
@@ -1017,6 +1098,106 @@ mod tests {
 
         let err = Connection::from_stream(client_io, &client_info(), &credentials()).await.unwrap_err();
         assert!(matches!(err, HandshakeError::Rejected(reject) if reject.reason.as_deref() == Some("server full")));
+    }
+
+    /// Reads `Version` and `Authenticate`, then stays silent with the stream open.
+    async fn silent_server(mut server_io: DuplexStream) -> DuplexStream {
+        tcp::read_frame(&mut server_io).await.unwrap();
+        tcp::read_frame(&mut server_io).await.unwrap();
+        server_io
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_times_out_on_a_silent_server() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let server_io = silent_server(server_io).await;
+            std::future::pending::<()>().await;
+            drop(server_io);
+        });
+        let start = tokio::time::Instant::now();
+        let timeouts = Timeouts::default();
+        let err =
+            Connection::establish(client_io, &client_info(), &credentials(), ConnectionOptions::default(), &timeouts)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, EstablishError::TimedOut { after, overall: false } if after == Duration::from_secs(25)));
+        assert_eq!(start.elapsed(), Duration::from_secs(25));
+        assert_eq!(err.to_string(), "Mumble handshake timed out: no answer within 25s");
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_stops_at_the_overall_deadline() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let server_io = silent_server(server_io).await;
+            std::future::pending::<()>().await;
+            drop(server_io);
+        });
+        let start = tokio::time::Instant::now();
+        let timeouts = Timeouts::default().with_deadline(start + Duration::from_secs(10));
+        let err =
+            Connection::establish(client_io, &client_info(), &credentials(), ConnectionOptions::default(), &timeouts)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, EstablishError::TimedOut { after, overall: true } if after == Duration::from_secs(10)));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        let converted = ConnectError::from(err);
+        assert!(matches!(
+            converted,
+            ConnectError::TimedOut { stage: ConnectStage::MumbleHandshake, overall: true, after }
+                if after == Duration::from_secs(10)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn establish_reports_a_reject() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let reject = mumble_proto::tcp::Reject { reason: Some("server full".into()), ..Default::default() };
+            message::write_message(&mut server_io, MessageType::Reject, &reject).await.unwrap();
+        });
+        let err = Connection::establish(
+            client_io,
+            &client_info(),
+            &credentials(),
+            ConnectionOptions::default(),
+            &Timeouts::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            EstablishError::Handshake(HandshakeError::Rejected(reject)) if reject.reason.as_deref() == Some("server full")
+        ));
+        assert!(std::error::Error::source(&err).is_some());
+        assert!(matches!(ConnectError::from(err), ConnectError::Handshake(HandshakeError::Rejected(_))));
+    }
+
+    #[tokio::test]
+    async fn establish_equals_from_stream_with_options() {
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            // `ServerSync` and the next message leave in one write, as in one TLS record.
+            let auth =
+                serve_handshake(&mut server_io, &encoded(MessageType::ChannelState, &channel_state(9, "after sync")))
+                    .await;
+            (auth, server_io)
+        });
+        let limit = FrameLimit::MIN;
+        let options = ConnectionOptions::default().with_frame_limit(limit).with_client_type(ClientType::Bot);
+        let (mut connection, outcome) =
+            Connection::establish(client_io, &client_info(), &credentials(), options, &Timeouts::default())
+                .await
+                .unwrap();
+        let (auth, _server_io) = server.await.unwrap();
+        assert_eq!(outcome.session, 42);
+        assert_eq!(auth.client_type, Some(1));
+        assert_eq!(connection.frame_limit(), limit);
+        let event = tokio::time::timeout(Duration::from_secs(5), connection.next_event()).await.unwrap().unwrap();
+        assert_eq!(expect_channel_state(event).name.as_deref(), Some("after sync"));
     }
 
     #[tokio::test]
