@@ -9,23 +9,19 @@ Guidance for Claude Code (and every sub-agent) working in this repository.
 It is used by `librumble-bot` (the bot layer that `near` builds on) and by `rumble` (the desktop client); a change
 to the public API of `mumble-client` breaks both.
 
-## Where the work is planned: read this before starting
+## Where the work is planned and decided: read this before starting
 
-Work on `librumble`, `librumble-bot` and `rumble` is planned and decided **in the `near` repository**
-(`https://github.com/Mello-Bot/near`). Before starting any work here, clone `near` next to this repository
-(read-only is enough) and read:
+The plans, design decisions and work logs of this library belong **in this repository**: `porting/` holds the
+step logs (`STEP_*.md`) and work-package logs (`WP-L*.md`). `near` (the Mello backend) and `librumble-bot` may ask
+for library work, but the library's decisions are recorded here.
 
-| Path in `near` | Content |
-| --- | --- |
-| `docs/PROGRESS.md` | Current state of every work package, open follow-ups. Read first. |
-| `docs/plans/WP-L*.md` | Plans and reviews of librumble work packages (`WP-B*`: librumble-bot, `WP-R*`: rumble). |
-| `docs/decisions/NNNN-*.md` | ADRs, including dependency decisions (ADR-0011 crate baseline, ADR-0012, ADR-0015). |
-| `docs/process/WORKFLOW.md`, `docs/process/LESSONS.md` | The agent pipeline and the lessons it produced. |
+Some librumble plans and ADRs ended up in the `near` repository by mistake (`docs/plans/WP-L01-*`, `WP-L02-*` and
+their reviews; ADR-0012 and ADR-0015 in `docs/decisions/`). Until they are moved here, clone `near` next to this
+repository (read-only is enough) and read them, with `near`'s `docs/PROGRESS.md`, before starting work. They are the
+most recent records and take priority unless they are wrong; then raise it with the owner.
 
-`near`'s plans and decisions take priority, unless they are wrong; then raise it with the owner. Execution logs of
-this repository live in `porting/` (`STEP_*.md`, `WP-L*.md`). Shared behaviour that both `rumble` and
-`librumble-bot` need belongs here, at the lowest common layer; the upper layers align afterwards, when the owner
-says so.
+Shared behaviour that both `rumble` and `librumble-bot` need belongs here, at the lowest common layer; the upper
+layers align afterwards, when the owner says so.
 
 ## Build disk space in cloud sessions
 
