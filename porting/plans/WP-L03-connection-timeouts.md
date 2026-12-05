@@ -1,6 +1,6 @@
 # WP-L03 — librumble: connection timeouts and dead-connection detection
 
-**Status:** Draft rev. 2, awaiting owner decisions. Rev. 2 answers the adversarial review
+**Status:** Accepted rev. 2 (owner decisions 2026-12-05, all as recommended: ADR-0050). Rev. 2 answers the adversarial review
 `WP-L03-connection-timeouts.review.md` (0 blockers, 2 majors, 8 minors, 3 nits; §10). The answers to §9 are to be
 recorded in ADR-0050 (number reserved, file not written until the owner has answered).
 **Target repository:** `librumble` (base `1027aea`), crate `mumble-client`.
