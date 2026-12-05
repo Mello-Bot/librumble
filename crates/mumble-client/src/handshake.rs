@@ -5,9 +5,10 @@
 //! (`mumble/src/mumble/ServerHandler.cpp`, `Messages.cpp`), since that's the authoritative behavior a
 //! Rust client must replicate.
 //!
-//! No TLS yet (STEP 4) and no internal timeout: per PORTING.md §10, there's no need for a
-//! timeout-callback mechanism in an async model — wrap `perform_handshake` in
-//! `tokio::time::timeout(...)` at the call site instead.
+//! The functions here run over any stream and apply no timeout of their own.
+//! [`Connection::establish`](crate::connection::Connection::establish) runs the handshake under the
+//! official client's bound (see [`connect::Timeouts::handshake_bound`](crate::connect::Timeouts::handshake_bound));
+//! a caller of [`perform_handshake`] wraps it in `tokio::time::timeout` itself.
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
