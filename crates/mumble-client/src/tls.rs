@@ -141,27 +141,13 @@ pub fn peer_certificates<IO>(stream: &TlsStream<IO>) -> Option<&[CertificateDer<
 mod tests {
     use rustls::pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer};
     use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-    use rustls::{server::WebPkiClientVerifier, DistinguishedName, ServerConfig};
+    use rustls::{DistinguishedName, ServerConfig};
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
     use crate::{handshake, tcp};
 
-    // A static self-signed cert/key pair (ECDSA P-256), generated once via the `openssl` CLI purely
-    // as an offline test fixture — not a runtime dependency. Deliberately self-signed and untrusted
-    // by any root store, since that's exactly the case §8's accept-any-certificate verifier exists to
-    // handle (a real `rustls` default verifier would reject a handshake against this cert).
-    const TEST_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/self_signed_cert.der");
-    const TEST_KEY_DER: &[u8] = include_bytes!("../tests/fixtures/self_signed_key.der");
-
-    fn test_server_config() -> ServerConfig {
-        let cert = CertificateDer::from(TEST_CERT_DER.to_vec());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()));
-        ServerConfig::builder()
-            .with_client_cert_verifier(WebPkiClientVerifier::no_client_auth())
-            .with_single_cert(vec![cert], key)
-            .expect("test fixture cert/key must be valid")
-    }
+    use crate::test_support::{test_server_config, TEST_CERT_DER, TEST_KEY_DER};
 
     #[tokio::test]
     async fn connect_succeeds_against_a_self_signed_certificate() {
