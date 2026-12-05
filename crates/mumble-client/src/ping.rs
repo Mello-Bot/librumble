@@ -11,6 +11,9 @@
 use std::time::Duration;
 
 use tokio::io::AsyncWrite;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+
+use crate::connect::{self, Timeouts};
 
 use crate::message::{self, Message, MessageError};
 use crate::tcp::MessageType;
@@ -85,6 +88,58 @@ impl Liveness {
     /// The keep-alive pings counted since the last received `Ping`.
     pub fn in_flight(&self) -> u32 {
         self.in_flight
+    }
+}
+
+/// [`Liveness`] driven by its own interval: the keep-alive timer of a connection.
+///
+/// The first tick comes one `ping_interval` after creation (a fresh connection needs no ping at once), then
+/// one every `ping_interval`. A tick that is late (the process or the runtime stalled) is delayed, never
+/// caught up in a burst: a burst would count several unanswered pings within microseconds and declare a
+/// healthy connection dead before a pong could arrive.
+///
+/// The task that runs the connection's `select!` loop owns the value; nothing is shared or spawned. Needs a
+/// Tokio runtime with the time driver enabled.
+#[derive(Debug)]
+pub struct KeepAlive {
+    liveness: Liveness,
+    interval: Interval,
+}
+
+impl KeepAlive {
+    /// A timer with `timeouts.ping_interval` (a zero interval counts as 1 ms) and the rule of
+    /// `timeouts.max_in_flight_pings`.
+    pub fn new(timeouts: &Timeouts) -> Self {
+        let period = connect::window(timeouts.ping_interval);
+        let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self { liveness: Liveness::new(timeouts.max_in_flight_pings), interval }
+    }
+
+    /// Waits for the next tick and applies the rule (see [`Liveness::on_tick`]). On [`Tick::Ping`] the
+    /// caller sends a TCP `Ping`; on [`Tick::Dead`] it ends the connection.
+    ///
+    /// **Cancel-safe**: dropping the future before it completes changes nothing; the count is updated
+    /// after the only `.await`, which is the interval's own cancel-safe tick, and the next call waits for
+    /// the same deadline.
+    pub async fn tick(&mut self) -> Tick {
+        self.interval.tick().await;
+        self.liveness.on_tick()
+    }
+
+    /// The server answered: any received TCP `Ping` resets the count.
+    pub fn on_pong(&mut self) {
+        self.liveness.on_pong();
+    }
+
+    /// Calls [`KeepAlive::on_pong`] for a [`Message::Ping`]; any other message changes nothing.
+    pub fn observe(&mut self, message: &Message) {
+        self.liveness.observe(message);
+    }
+
+    /// The keep-alive pings counted since the last received `Ping`.
+    pub fn in_flight(&self) -> u32 {
+        self.liveness.in_flight()
     }
 }
 
@@ -200,5 +255,71 @@ mod tests {
         liveness.in_flight = u32::MAX;
         assert_eq!(liveness.on_tick(), Tick::Ping);
         assert_eq!(liveness.in_flight(), u32::MAX);
+    }
+
+    /// The time since `start`, on the paused test clock.
+    fn since(start: Instant) -> Duration {
+        Instant::now() - start
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_first_tick_after_one_interval() {
+        let start = Instant::now();
+        let mut keepalive = KeepAlive::new(&Timeouts::default());
+        assert!(tokio::time::timeout(Duration::ZERO, keepalive.tick()).await.is_err(), "no tick at 0");
+        assert!(tokio::time::timeout(Duration::from_millis(4999), keepalive.tick()).await.is_err());
+        assert_eq!(keepalive.in_flight(), 0);
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_secs(5));
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_secs(10));
+        assert_eq!(keepalive.in_flight(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_delays_missed_ticks() {
+        let start = Instant::now();
+        let mut keepalive = KeepAlive::new(&Timeouts::default());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        // One late tick at once, then a full interval: not eleven ticks in a burst.
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_secs(60));
+        keepalive.on_pong();
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_secs(65));
+        assert_eq!(keepalive.in_flight(), 1, "no spurious count");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_tick_is_cancel_safe() {
+        let start = Instant::now();
+        let mut keepalive = KeepAlive::new(&Timeouts::default());
+        assert!(tokio::time::timeout(Duration::from_secs(2), keepalive.tick()).await.is_err());
+        assert_eq!(keepalive.in_flight(), 0);
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_secs(5), "the original deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_declares_the_connection_dead_at_the_fifth_tick() {
+        let start = Instant::now();
+        let mut keepalive = KeepAlive::new(&Timeouts::default());
+        for _ in 0..4 {
+            assert_eq!(keepalive.tick().await, Tick::Ping);
+        }
+        assert_eq!(keepalive.tick().await, Tick::Dead { unanswered: 4 });
+        assert_eq!(since(start), Duration::from_secs(25));
+        keepalive.observe(&Message::Ping(Default::default()));
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_ping_interval_ticks_every_millisecond() {
+        let start = Instant::now();
+        let mut keepalive = KeepAlive::new(&Timeouts::default().with_ping_interval(Duration::ZERO));
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_millis(1));
+        assert_eq!(keepalive.tick().await, Tick::Ping);
+        assert_eq!(since(start), Duration::from_millis(2));
     }
 }

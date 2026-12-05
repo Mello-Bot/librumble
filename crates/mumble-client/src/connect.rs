@@ -42,6 +42,14 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The shortest window a duration is turned into (see the module docs).
 const MIN_WINDOW: Duration = Duration::from_millis(1);
 
+/// The longest window a duration is turned into, so that adding it to an instant cannot overflow.
+const MAX_WINDOW: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+/// `duration` limited to the range every timer of this crate accepts (see the module docs).
+pub(crate) fn window(duration: Duration) -> Duration {
+    duration.clamp(MIN_WINDOW, MAX_WINDOW)
+}
+
 /// The time rules of a connection, with the official client's defaults.
 ///
 /// Build it with `Timeouts::default()` and the `with_*` methods; the struct is `#[non_exhaustive]` so
@@ -265,6 +273,8 @@ mod tests {
     fn zero_durations_are_one_millisecond() {
         let zero = Timeouts::default().with_ping_interval(Duration::ZERO);
         assert_eq!(zero.handshake_bound(), Duration::from_millis(5));
+        assert_eq!(window(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(window(Duration::MAX), MAX_WINDOW);
     }
 
     #[test]
