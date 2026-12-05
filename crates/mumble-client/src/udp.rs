@@ -116,7 +116,6 @@ fn encode_typed_into<M: prost::Message>(type_id: UdpMessageType, message: &M, ou
     write_typed(type_id, message, out);
 }
 
-#[allow(dead_code)] // Until `voice` uses it (WP-L04 T4).
 /// The length of the whole payload of `message` (type byte + protobuf bytes).
 pub(crate) fn encoded_len(message: &UdpMessage) -> usize {
     1 + match message {
@@ -125,7 +124,6 @@ pub(crate) fn encoded_len(message: &UdpMessage) -> usize {
     }
 }
 
-#[allow(dead_code)] // Until `voice` uses it (WP-L04 T4).
 /// Writes the whole payload of `message` to `out`, which grows only if it has less than
 /// [`encoded_len`] bytes of room (a `Vec<u8>` or `BytesMut` with that much spare capacity never
 /// reallocates).

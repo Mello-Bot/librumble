@@ -251,11 +251,11 @@ fn baseline_counts_of_the_allocating_api() {
     for i in 0..10 {
         rig.session.encode_audio_frame(&pcm, 0, i, false).unwrap();
     }
-    assert_each("encode_audio_frame", ROUNDS, 3, |i| {
+    assert_each("encode_audio_frame (base: 3)", ROUNDS, 1, |i| {
         let packet = rig.session.encode_audio_frame(&pcm, 0, i as u64, i % 7 == 6).unwrap();
         drop(packet);
     });
-    assert_each("encode_ping", ROUNDS, 2, |i| drop(rig.session.encode_ping(i as u64).unwrap()));
+    assert_each("encode_ping (base: 2)", ROUNDS, 1, |i| drop(rig.session.encode_ping(i as u64).unwrap()));
 
     // Receive: one sender, warm decoder.
     let opus = opus_packet(0.07);
@@ -382,4 +382,62 @@ fn crypto_into_allocates_nothing() {
         assert!(b.decrypt_into(&[1, 2], &mut plain).is_err());
     });
     assert_eq!(n, 0);
+}
+
+/// A sending session with `channels` channels at `bitrate`, constant bitrate, and `PCM` of loud
+/// noise (the largest packets).
+fn sender(channels: u8, bitrate: i32) -> (Rig, Vec<i16>) {
+    let preset = if channels == 2 { codec::Preset::Audio } else { codec::Preset::Voip };
+    let mut encoder = Encoder::new(channels, codec::SAMPLE_RATE, preset).unwrap();
+    encoder.set_bitrate(codec::Bitrate::Bits(bitrate)).unwrap();
+    encoder.toggle_vbr(false).unwrap();
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let pcm = (0..FRAME_20MS * channels as usize)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 48) as u16 as i16
+        })
+        .collect();
+    (rig(Some(&modern()), encoder), pcm)
+}
+
+const WARM_UP: usize = 50;
+const MEASURED: usize = 1_000;
+
+#[test]
+fn udp_send_allocates_nothing() {
+    for (channels, bitrate) in [(1u8, 40_000), (2, 510_000)] {
+        let (mut rig, pcm) = sender(channels, bitrate);
+        let mut out = bytes::BytesMut::new();
+        for i in 0..WARM_UP + MEASURED {
+            let (n, ()) = count(|| {
+                out.clear();
+                rig.session.encode_audio_frame_into(&pcm, 0, i as u64, i % 10 == 9, &mut out).unwrap();
+            });
+            if i >= WARM_UP {
+                assert_eq!(n, 0, "{channels} ch, {bitrate} b/s, packet {i}");
+            }
+            // Every datagram is valid for the server.
+            assert!(out.len() <= mumble_client::voice::MAX_UDP_PACKET_SIZE);
+            let plaintext = rig.server.decrypt(&out).unwrap();
+            assert!(matches!(udp::decode(&plaintext), Ok(udp::UdpMessage::Audio(a)) if a.frame_number == i as u64));
+        }
+    }
+}
+
+#[test]
+fn udp_ping_send_allocates_nothing() {
+    let (mut rig, _) = sender(1, 40_000);
+    let mut out = bytes::BytesMut::new();
+    for i in 0..WARM_UP + MEASURED {
+        let (n, ()) = count(|| {
+            out.clear();
+            rig.session.encode_ping_into(i as u64, &mut out).unwrap();
+        });
+        if i >= WARM_UP {
+            assert_eq!(n, 0, "ping {i}");
+        }
+    }
 }

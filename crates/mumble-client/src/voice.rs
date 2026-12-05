@@ -53,6 +53,7 @@ use std::collections::HashMap;
 
 use bytes::{Bytes, BytesMut};
 use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
 use crate::handshake;
@@ -387,17 +388,37 @@ pub struct VoiceSession {
     decode_channels: DecodeChannels,
     format: WireFormat,
     /// Reused decode target for [`Self::decode_opus_payload`], sized once to
-    /// [`MAX_OPUS_FRAME_SAMPLES`] per channel and never shrunk — avoids re-zeroing that (worst-case, rarely-hit)
-    /// upper bound on every incoming voice packet (50-100/s per active speaker) just to decode a
-    /// typically much shorter real frame into it. The decoded PCM handed back to the caller is still a
-    /// fresh, exactly-sized copy (it outlives this call, stored in the caller's jitter buffer) — this
-    /// buffer only avoids redundant zero-initialization of the scratch space, not the final allocation.
-    opus_decode_scratch: Vec<i16>,
-    /// Same reasoning as `opus_decode_scratch`, for [`Self::encode_audio_frame`]'s Opus-encode target
-    /// ([`MAX_OPUS_PAYLOAD`] bytes).
-    opus_encode_scratch: Vec<u8>,
-    /// The `opus_data` buffer that [`Self::encode_tunnel_audio_frame_into`] moves through its message.
-    tunnel_payload: Vec<u8>,
+    /// [`MAX_OPUS_FRAME_SAMPLES`] per channel for two channels — avoids re-zeroing that (worst-case,
+    /// rarely-hit) upper bound on every incoming voice packet (50-100/s per active speaker) just to
+    /// decode a typically much shorter real frame into it.
+    ///
+    /// This and the three buffers below hold voice (the last decoded PCM, the last outgoing Opus
+    /// payload, the last plaintext datagram), so they are `Zeroizing` (wiped when the session is
+    /// dropped) and never grow in place: a buffer that is too small is replaced by a larger one and
+    /// the old one is wiped as it drops ([`grow_by_replacement`]; ADR-0051 D-7).
+    opus_decode_scratch: Zeroizing<Vec<i16>>,
+    /// Same reasoning as `opus_decode_scratch`, for the Opus-encode target of both encoders
+    /// ([`MAX_OPUS_PAYLOAD`] bytes, never resized).
+    opus_encode_scratch: Zeroizing<Vec<u8>>,
+    /// The `opus_data` buffer that both encoders move through their `Audio` message, so building
+    /// the message allocates nothing.
+    tunnel_payload: Zeroizing<Vec<u8>>,
+    /// The plaintext of the UDP datagram being encrypted, or of the one just decrypted (which
+    /// [`Self::decode_packet_raw_ref`] lends out). Starts at [`PLAIN_CAPACITY`].
+    plain: Zeroizing<Vec<u8>>,
+}
+
+/// The initial capacity of the session's plaintext buffer: twice [`MAX_UDP_PACKET_SIZE`], the size
+/// both known consumers read datagrams into, so only a larger datagram makes it grow.
+const PLAIN_CAPACITY: usize = 2 * MAX_UDP_PACKET_SIZE;
+
+/// Makes sure `buf` can hold `n` elements without reallocating. A buffer that is too small is
+/// replaced by an empty one of capacity `n`; the old one is wiped as it drops. Never grows a buffer
+/// in place, which would leave an unwiped copy of its contents in freed memory.
+fn grow_by_replacement<T: Zeroize>(buf: &mut Zeroizing<Vec<T>>, n: usize) {
+    if buf.capacity() < n {
+        *buf = Zeroizing::new(Vec::with_capacity(n));
+    }
 }
 
 impl VoiceSession {
@@ -418,9 +439,10 @@ impl VoiceSession {
                 decoders: HashMap::new(),
                 decode_channels: DecodeChannels::default(),
                 format: wire_format_for(server_version),
-                opus_decode_scratch: vec![0i16; MAX_OPUS_FRAME_SAMPLES],
-                opus_encode_scratch: vec![0u8; MAX_OPUS_PAYLOAD],
-                tunnel_payload: Vec::new(),
+                opus_decode_scratch: Zeroizing::new(vec![0i16; MAX_OPUS_FRAME_SAMPLES * 2]),
+                opus_encode_scratch: Zeroizing::new(vec![0u8; MAX_OPUS_PAYLOAD]),
+                tunnel_payload: Zeroizing::new(Vec::with_capacity(MAX_OPUS_PAYLOAD)),
+                plain: Zeroizing::new(Vec::with_capacity(PLAIN_CAPACITY)),
             }),
             CryptSetupUpdate::ServerInitiatedDecryptIvResync { .. } | CryptSetupUpdate::UnexpectedShape => {
                 Err(VoiceSessionError::NotAnInitialKeyExchange)
@@ -500,21 +522,91 @@ impl VoiceSession {
         frame_number: u64,
         is_terminator: bool,
     ) -> Result<Bytes, VoiceSessionError> {
+        self.plain_audio_frame(pcm, target, frame_number, is_terminator)?;
+        // `encrypt` returns a `Vec` of exactly the datagram's length, which `Bytes` takes over
+        // without a copy: one allocation per packet.
+        Ok(self.crypt.encrypt(&self.plain)?.into())
+    }
+
+    /// Encodes `pcm` as one outgoing Opus/`Audio` frame, OCB2-encrypts it and appends the **UDP
+    /// datagram** to `out`: the bytes [`Self::encode_audio_frame`] returns, without allocating.
+    ///
+    /// One call appends exactly one datagram (at most [`MAX_UDP_PACKET_SIZE`] bytes); send the
+    /// bytes appended by one call. The encode and encryption run in buffers owned by the session,
+    /// so nothing is allocated once `out` has room for the datagram: a caller that `clear()`s one
+    /// buffer after each send allocates only until it has grown once. A caller that splits each
+    /// datagram off the buffer and still holds an earlier one pays a growth.
+    ///
+    /// Arguments as for [`Self::encode_audio_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceSessionError::LegacySendingNotSupported`] on a session negotiated as `Legacy`, and
+    /// [`VoiceSessionError::Opus`] when the encoder rejects `pcm`. On error `out` is unchanged and
+    /// the encrypt nonce has not moved (the Opus encoder's state has, once Opus succeeded, as in
+    /// [`Self::encode_audio_frame`]).
+    pub fn encode_audio_frame_into(
+        &mut self,
+        pcm: &[i16],
+        target: u32,
+        frame_number: u64,
+        is_terminator: bool,
+        out: &mut BytesMut,
+    ) -> Result<(), VoiceSessionError> {
+        self.plain_audio_frame(pcm, target, frame_number, is_terminator)?;
+        Ok(self.crypt.encrypt_into(&self.plain, out)?)
+    }
+
+    /// Encodes the plaintext of one UDP audio datagram into `plain`. Every fallible step of the
+    /// encoders runs here, before anything is written to the caller's buffer or the nonce moves.
+    fn plain_audio_frame(
+        &mut self,
+        pcm: &[i16],
+        target: u32,
+        frame_number: u64,
+        is_terminator: bool,
+    ) -> Result<(), VoiceSessionError> {
         if self.format != WireFormat::Protobuf {
             return Err(VoiceSessionError::LegacySendingNotSupported);
         }
 
         let len = self.encode_opus(pcm)?;
-        let audio = mumble_proto::udp::Audio {
+        let message = self.audio_message(len, target, frame_number, is_terminator);
+        let n = udp::encoded_len(&message);
+        debug_assert!(n + crate::voice_crypto::WIRE_HEADER_LEN <= MAX_UDP_PACKET_SIZE);
+        self.write_plain(&message, n);
+        self.recycle_audio_message(message);
+        Ok(())
+    }
+
+    /// Writes the `n`-byte payload of `message` into `plain`, without growing it in place.
+    fn write_plain(&mut self, message: &udp::UdpMessage, n: usize) {
+        grow_by_replacement(&mut self.plain, n);
+        self.plain.clear();
+        udp::write_into(message, &mut *self.plain);
+    }
+
+    /// The outgoing `Audio` message of the frame in `opus_encode_scratch[..len]`, with the session's
+    /// `tunnel_payload` as its `opus_data`; give it back with [`Self::recycle_audio_message`].
+    fn audio_message(&mut self, len: usize, target: u32, frame_number: u64, is_terminator: bool) -> udp::UdpMessage {
+        grow_by_replacement(&mut self.tunnel_payload, len);
+        let mut opus_data = std::mem::take(&mut *self.tunnel_payload);
+        opus_data.clear();
+        opus_data.extend_from_slice(&self.opus_encode_scratch[..len]);
+        udp::UdpMessage::Audio(mumble_proto::udp::Audio {
             header: Some(mumble_proto::udp::audio::Header::Target(target)),
             frame_number,
-            opus_data: self.opus_encode_scratch[..len].to_vec(),
+            opus_data,
             is_terminator,
             ..Default::default()
-        };
-        let plaintext = udp::encode(&udp::UdpMessage::Audio(audio));
-        debug_assert!(plaintext.len() + crate::voice_crypto::WIRE_HEADER_LEN <= MAX_UDP_PACKET_SIZE);
-        Ok(self.crypt.encrypt(&plaintext)?.into())
+        })
+    }
+
+    /// Moves the `opus_data` of a message built by [`Self::audio_message`] back into the session.
+    fn recycle_audio_message(&mut self, message: udp::UdpMessage) {
+        if let udp::UdpMessage::Audio(audio) = message {
+            *self.tunnel_payload = audio.opus_data;
+        }
     }
 
     /// Encodes `pcm` as one Opus `Audio` frame **without encryption**, for a TCP `UDPTunnel` message, and
@@ -545,24 +637,12 @@ impl VoiceSession {
 
         let len = self.encode_opus(pcm)?;
         // The payload buffer lives in the session and is moved through the message, so a steady stream of
-        // frames allocates nothing once it has grown.
-        let mut opus_data = std::mem::take(&mut self.tunnel_payload);
-        opus_data.clear();
-        opus_data.extend_from_slice(&self.opus_encode_scratch[..len]);
-        let message = udp::UdpMessage::Audio(mumble_proto::udp::Audio {
-            header: Some(mumble_proto::udp::audio::Header::Target(target)),
-            frame_number,
-            opus_data,
-            is_terminator,
-            ..Default::default()
-        });
-
+        // frames allocates nothing once `out` has grown.
+        let message = self.audio_message(len, target, frame_number, is_terminator);
         let start = out.len();
         udp::encode_into(&message, out);
         debug_assert!(out.len() - start <= MAX_UDP_PACKET_SIZE);
-        if let udp::UdpMessage::Audio(audio) = message {
-            self.tunnel_payload = audio.opus_data;
-        }
+        self.recycle_audio_message(message);
         Ok(())
     }
 
@@ -570,16 +650,35 @@ impl VoiceSession {
     /// The encoder is given [`MAX_OPUS_PAYLOAD`] bytes, like the official client, and fits the frame into
     /// them.
     fn encode_opus(&mut self, pcm: &[i16]) -> Result<usize, VoiceSessionError> {
-        self.opus_encode_scratch.resize(MAX_OPUS_PAYLOAD, 0);
-        Ok(self.encoder.encode_i16(pcm, &mut self.opus_encode_scratch)?)
+        // The scratch is created with exactly `MAX_OPUS_PAYLOAD` elements and never resized.
+        Ok(self.encoder.encode_i16(pcm, &mut self.opus_encode_scratch[..MAX_OPUS_PAYLOAD])?)
     }
 
     /// Encodes+encrypts one outgoing UDP-protobuf `Ping` (§6.1 point 6 — sent alongside, not instead
     /// of, the TCP `Ping` `Connection::send_ping` already covers).
     pub fn encode_ping(&mut self, timestamp: u64) -> Result<Bytes, VoiceSessionError> {
-        let plaintext =
-            udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() }));
-        Ok(self.crypt.encrypt(&plaintext)?.into())
+        self.plain_ping(timestamp);
+        Ok(self.crypt.encrypt(&self.plain)?.into())
+    }
+
+    /// Encodes and encrypts one UDP-protobuf `Ping` and appends the datagram to `out`: the bytes
+    /// [`Self::encode_ping`] returns, without allocating once `out` has room (see
+    /// [`Self::encode_audio_frame_into`] for the buffer reuse).
+    ///
+    /// # Errors
+    ///
+    /// None in practice (a ping is always a valid plaintext); the `Result` mirrors
+    /// [`Self::encode_ping`]. On error `out` is unchanged.
+    pub fn encode_ping_into(&mut self, timestamp: u64, out: &mut BytesMut) -> Result<(), VoiceSessionError> {
+        self.plain_ping(timestamp);
+        Ok(self.crypt.encrypt_into(&self.plain, out)?)
+    }
+
+    /// Encodes the plaintext of one UDP ping datagram into `plain`.
+    fn plain_ping(&mut self, timestamp: u64) {
+        let message = udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() });
+        let n = udp::encoded_len(&message);
+        self.write_plain(&message, n);
     }
 
     /// Decrypts one incoming UDP-format packet from a **real UDP socket** and dispatches it.
@@ -716,9 +815,11 @@ impl VoiceSession {
             Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
         };
 
-        self.opus_decode_scratch.resize(MAX_OPUS_FRAME_SAMPLES * channels, 0);
+        // Created for two channels, so this never grows; `decode_i16` is given the room of the
+        // session's channel count, as before.
+        let room = MAX_OPUS_FRAME_SAMPLES * channels;
+        let samples = decoder.decode_i16(opus_data, &mut self.opus_decode_scratch[..room], false)?;
         // `decode_i16` returns samples *per channel*; the interleaved PCM holds `channels` times that.
-        let samples = decoder.decode_i16(opus_data, &mut self.opus_decode_scratch, false)?;
         Ok(self.opus_decode_scratch[..samples * channels].to_vec())
     }
 }
@@ -903,6 +1004,78 @@ mod tests {
             });
             assert_eq!(a.encode_ping(i).unwrap(), reference_encode_ping(&mut b, i).unwrap());
         }
+    }
+
+    #[test]
+    fn encode_audio_frame_into_matches_reference() {
+        for (channels, bitrates) in [(1u8, [6_000, 40_000, 510_000]), (2, [6_000, 96_000, 510_000])] {
+            for bitrate in bitrates {
+                let (mut a, mut b) = twin_senders(channels, bitrate);
+                let mono = loud_noise(FRAME_SAMPLES);
+                let pcm: Vec<i16> = if channels == 1 { mono } else { mono.iter().flat_map(|&s| [s, s / 2]).collect() };
+                let mut out = BytesMut::new();
+                for i in 0..10 {
+                    out.clear();
+                    let terminator = i % 3 == 2;
+                    a.encode_audio_frame_into(&pcm, 3, i, terminator, &mut out).unwrap();
+                    let expected = reference_encode_audio_frame(&mut b, &pcm, 3, i, terminator).unwrap();
+                    assert_eq!(out.as_ref(), expected.as_ref(), "{channels} ch, {bitrate} b/s, frame {i}");
+                    assert_eq!(a.crypt.encrypt_iv(), b.crypt.encrypt_iv());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_wrappers_match_into() {
+        let (mut a, mut b) = twin_senders(1, 40_000);
+        let pcm = sine_wave_i16(FRAME_SAMPLES);
+        let mut out = BytesMut::new();
+        for i in 0..10 {
+            out.clear();
+            b.encode_audio_frame_into(&pcm, 0, i, false, &mut out).unwrap();
+            assert_eq!(a.encode_audio_frame(&pcm, 0, i, false).unwrap().as_ref(), out.as_ref());
+            out.clear();
+            b.encode_ping_into(i * 1000, &mut out).unwrap();
+            assert_eq!(a.encode_ping(i * 1000).unwrap().as_ref(), out.as_ref());
+            assert_eq!(a.encode_ping(i).unwrap(), reference_encode_ping(&mut b, i).unwrap());
+        }
+    }
+
+    #[test]
+    fn encode_into_appends_and_errors_leave_out_unchanged() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        let iv = client.crypt.encrypt_iv();
+        assert!(matches!(
+            client.encode_audio_frame_into(&[0i16; 7], 0, 1, false, &mut out),
+            Err(VoiceSessionError::Opus(_))
+        ));
+        assert_eq!(out.as_ref(), b"prefix");
+        assert_eq!(client.crypt.encrypt_iv(), iv);
+
+        client.encode_audio_frame_into(&sine_wave_i16(FRAME_SAMPLES), 0, 9, true, &mut out).unwrap();
+        assert_eq!(&out[..6], b"prefix");
+        match server.decode_packet(&out[6..]).unwrap() {
+            VoiceEvent::Audio { frame_number, is_terminator, pcm, .. } => {
+                assert_eq!((frame_number, is_terminator, pcm.len()), (9, true, FRAME_SAMPLES));
+            }
+            other => panic!("expected audio, got {other:?}"),
+        }
+
+        let (mut legacy, _) = session_pair(Some(&ancient_server_version()));
+        let mut out = BytesMut::from(&b"x"[..]);
+        assert!(matches!(
+            legacy.encode_audio_frame_into(&sine_wave_i16(FRAME_SAMPLES), 0, 1, false, &mut out),
+            Err(VoiceSessionError::LegacySendingNotSupported)
+        ));
+        assert_eq!(out.as_ref(), b"x");
+    }
+
+    #[test]
+    fn voice_session_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<VoiceSession>();
     }
 
     #[test]
