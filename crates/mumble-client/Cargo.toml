@@ -36,3 +36,7 @@ required-features = ["rustls"]
 [[example]]
 name = "l02_check"
 required-features = ["rustls"]
+
+[[example]]
+name = "l03_check"
+required-features = ["rustls"]
