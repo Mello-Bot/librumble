@@ -21,6 +21,12 @@ Suitable as the base of a long-running client or bot:
 - The connection tracks the server's text and image limits and refuses an over-limit message with a
   recoverable `SendError::Rejected` (nothing written, connection usable); only `SendError::Failed` is fatal.
 - TLS client certificates are supported (`tls::client_config_with_client_auth`).
+- The official client's time rules are available with its defaults (`connect::Timeouts`): TCP connect plus
+  TLS handshake under a 30 s window per address (`connect::connect_host`, `connect::connect_address`), the
+  Mumble handshake bounded at 25 s (`Connection::establish`), and a keep-alive timer that declares the
+  connection dead at the fifth tick with four pings unanswered (`ping::KeepAlive`). An optional overall
+  deadline caps every stage and the error still names the stage that timed out. The connection itself runs
+  no timer; retrying and connection budgets stay with the caller.
 - Secrets (passwords, tokens, voice keys) are redacted in `Debug` output.
 
 Opus is bound through the `opus` 0.4 crate over `opusic-sys`, which vendors and statically links libopus

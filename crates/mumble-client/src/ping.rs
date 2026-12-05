@@ -1,12 +1,54 @@
-//! Periodic TCP keepalive/probe ping (PORTING.md §6.1 point 6) — building blocks only.
+//! TCP keep-alive pings and the dead-connection rule (PORTING.md §6.1 point 6).
 //!
-//! §6.1 point 6 is explicit that the real client fires **both** a UDP-protobuf `Ping` and a TCP
-//! `Ping` on every tick, not one or the other. The UDP half doesn't exist until STEP 5 (UDP
-//! transport), and the `good`/`late`/`lost`/`resync` counters below are sourced from the OCB2 session
-//! state, which doesn't exist until STEP 6 — so wiring an actual concurrent per-tick driver here
-//! would either be dual-ping in name only (misleading) or block on work this step doesn't own. What
-//! *is* self-contained now — the interval, the stats shape, and the message builder — is provided so
-//! STEP 5/6/8 can assemble the real driver without re-deriving this part.
+//! The official client sends a TCP `Ping` every [`PING_INTERVAL`] and ends the connection at a tick that
+//! finds [`MAX_IN_FLIGHT_PINGS`] of them unanswered since the last `Ping` it received
+//! (`ServerHandler.cpp`). This module offers that rule at two levels:
+//!
+//! - [`Liveness`]: the rule alone, without a clock, for a caller that already runs its own timer;
+//! - [`KeepAlive`]: the rule driven by its own interval, for a `select!` loop next to
+//!   [`Connection::next_event`](crate::connection::Connection::next_event);
+//!
+//! plus the building blocks of the message itself ([`PingStats`], [`build_ping_message`], [`send_ping`]).
+//! The caller owns the timestamps and sends the pings; the connection runs no timer of its own, so
+//! `next_event` stays cancel-safe and a split connection needs no shared state.
+//!
+//! # Example
+//!
+//! The task that owns the connection polls both in one `select!`. `biased;` with `next_event` first applies
+//! a pong that is already buffered before a tick that is ready in the same poll.
+//!
+//! ```no_run
+//! use mumble_client::connect::Timeouts;
+//! use mumble_client::connection::{Connection, Event};
+//! use mumble_client::ping::{KeepAlive, PingStats, Tick};
+//! use tokio::io::{AsyncRead, AsyncWrite};
+//!
+//! async fn run<S: AsyncRead + AsyncWrite + Unpin>(mut connection: Connection<S>) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut keepalive = KeepAlive::new(&Timeouts::default());
+//!     let mut timestamp = 0u64;
+//!     loop {
+//!         tokio::select! {
+//!             biased;
+//!             event = connection.next_event() => match event? {
+//!                 Event::Message(message) => {
+//!                     keepalive.observe(&message);
+//!                     // ... handle the message
+//!                 }
+//!                 Event::Closed => return Ok(()),
+//!             },
+//!             tick = keepalive.tick() => match tick {
+//!                 Tick::Ping => {
+//!                     timestamp += 1;
+//!                     connection.send_ping(timestamp, &PingStats::default()).await?;
+//!                 }
+//!                 Tick::Dead { unanswered } => {
+//!                     return Err(format!("server is not responding to TCP pings ({unanswered} unanswered)").into());
+//!                 }
+//!             },
+//!         }
+//!     }
+//! }
+//! ```
 
 use std::time::Duration;
 

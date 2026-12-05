@@ -393,9 +393,13 @@ impl WriteBuffer {
 ///
 /// Generic over the transport for the same testability reason as every earlier step's transport-facing
 /// type (DEV-6/DEV-8 and friends): a `tokio::io::duplex` half satisfies the bound for tests, and a
-/// `tokio_rustls::client::TlsStream<tokio::net::TcpStream>` satisfies it unchanged for real use — this
-/// crate deliberately never calls `TcpStream::connect` itself (see the `live_compat` example, which
-/// owns that step), keeping `mumble-client`'s own dependency footprint transport-agnostic.
+/// `tokio_rustls::client::TlsStream<tokio::net::TcpStream>` satisfies it unchanged for real use. Such a
+/// stream comes from `connect_host` or `connect_address` of the [`connect`](crate::connect) module (feature
+/// `rustls`), which apply the connect timeout, or from any connect the caller runs itself.
+///
+/// The connection runs no timer: [`Connection::establish`] bounds the handshake, and the keep-alive timer
+/// and dead-connection rule are a separate [`ping::KeepAlive`] the caller polls next to
+/// [`Connection::next_event`].
 ///
 /// `Debug` prints buffer lengths and the frame limit, never buffered contents (they can hold message
 /// text).
@@ -527,10 +531,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.reader.set_limit(limit);
     }
 
-    /// Sends one TCP keepalive `Ping` (§6.1 point 6). Callers on a real connection should call this
-    /// every [`ping::PING_INTERVAL`], e.g. via a `tokio::time::interval` alongside `next_event` in a
-    /// `select!` loop — `Connection` doesn't run its own timer, per §10's point that timeout/interval
-    /// concerns become plain caller-side `Duration`s in an async model, not callbacks this type polls.
+    /// Sends one TCP keepalive `Ping` (§6.1 point 6). A caller on a real connection sends one at every
+    /// [`Tick::Ping`](ping::Tick::Ping) of a [`ping::KeepAlive`] polled next to `next_event` in a
+    /// `select!` loop (see the [`ping`] module docs); `Connection` runs no timer of its own.
     ///
     /// Cancellation: see the module docs; a cancelled send may still be delivered later.
     ///
