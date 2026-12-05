@@ -325,6 +325,164 @@ mod tests {
         (a, b)
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Test oracle: the base implementation (librumble `7416705`), copied verbatim with `self`
+    // renamed to `state`. Never edit these bodies: they are what the new code is proven equal to.
+    // -----------------------------------------------------------------------------------------
+
+    pub(crate) fn reference_encrypt(state: &mut VoiceCryptState, plaintext: &[u8]) -> Result<Vec<u8>, EncryptError> {
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(EncryptError::PlaintextTooLarge);
+        }
+        if plaintext.is_empty() {
+            return Err(EncryptError::EmptyPlaintext);
+        }
+
+        ripple_increment(&mut state.encrypt_nonce);
+
+        let mut packet = vec![0u8; WIRE_HEADER_LEN + plaintext.len()];
+        let mut tag = [0u8; TAG_SIZE];
+        state.encrypt.encrypt(&state.encrypt_nonce, plaintext, &mut packet[WIRE_HEADER_LEN..], &mut tag);
+
+        packet[0] = state.encrypt_nonce[0];
+        packet[1..WIRE_HEADER_LEN].copy_from_slice(&tag[..3]);
+        Ok(packet)
+    }
+
+    pub(crate) fn reference_decrypt(state: &mut VoiceCryptState, packet: &[u8]) -> Result<Vec<u8>, DecryptError> {
+        if packet.len() < WIRE_HEADER_LEN {
+            return Err(DecryptError::TooShort);
+        }
+
+        let nonce_byte = packet[0];
+        let tag = &packet[1..4];
+        let ciphertext = &packet[4..];
+
+        let prev_nonce = state.decrypt_nonce;
+        let mut restore = false;
+        let mut late_delta: i32 = 0;
+        let mut lost_delta: i32 = 0;
+
+        if state.decrypt_nonce[0].wrapping_add(1) == nonce_byte {
+            if nonce_byte > state.decrypt_nonce[0] {
+                state.decrypt_nonce[0] = nonce_byte;
+            } else {
+                state.decrypt_nonce[0] = nonce_byte;
+                ripple_increment(&mut state.decrypt_nonce[1..]);
+            }
+        } else {
+            let mut diff = nonce_byte as i32 - state.decrypt_nonce[0] as i32;
+            if diff > 128 {
+                diff -= 256;
+            } else if diff < -128 {
+                diff += 256;
+            }
+
+            if nonce_byte < state.decrypt_nonce[0] && diff > -30 && diff < 0 {
+                late_delta = 1;
+                lost_delta = -1;
+                state.decrypt_nonce[0] = nonce_byte;
+                restore = true;
+            } else if nonce_byte > state.decrypt_nonce[0] && diff > -30 && diff < 0 {
+                late_delta = 1;
+                lost_delta = -1;
+                state.decrypt_nonce[0] = nonce_byte;
+                ripple_decrement(&mut state.decrypt_nonce[1..]);
+                restore = true;
+            } else if nonce_byte > state.decrypt_nonce[0] && diff > 0 {
+                lost_delta = nonce_byte as i32 - state.decrypt_nonce[0] as i32 - 1;
+                state.decrypt_nonce[0] = nonce_byte;
+            } else if nonce_byte < state.decrypt_nonce[0] && diff > 0 {
+                lost_delta = 256 - state.decrypt_nonce[0] as i32 + nonce_byte as i32 - 1;
+                state.decrypt_nonce[0] = nonce_byte;
+                ripple_increment(&mut state.decrypt_nonce[1..]);
+            } else {
+                return Err(DecryptError::Rejected);
+            }
+
+            if state.decrypt_history[state.decrypt_nonce[0] as usize] == state.decrypt_nonce[1] {
+                state.decrypt_nonce = prev_nonce;
+                return Err(DecryptError::Rejected);
+            }
+        }
+
+        let mut plaintext = vec![0u8; ciphertext.len()];
+        if state.decrypt.decrypt(&state.decrypt_nonce, ciphertext, &mut plaintext, tag).is_err() {
+            state.decrypt_nonce = prev_nonce;
+            return Err(DecryptError::Rejected);
+        }
+
+        state.decrypt_history[state.decrypt_nonce[0] as usize] = state.decrypt_nonce[1];
+
+        if restore {
+            state.decrypt_nonce = prev_nonce;
+        }
+
+        state.good += 1;
+        state.late = state.late.wrapping_add(late_delta as u32);
+        state.lost = state.lost.wrapping_add(lost_delta as u32);
+
+        Ok(plaintext)
+    }
+
+    /// Everything a decrypt can change, for comparing twin states.
+    fn observable(state: &VoiceCryptState) -> ([u8; NONCE_SIZE], [u8; NONCE_SIZE], [u8; 256], [u32; 4]) {
+        (
+            state.encrypt_nonce,
+            state.decrypt_nonce,
+            state.decrypt_history,
+            [state.good, state.late, state.lost, state.resync],
+        )
+    }
+
+    /// Plaintext of `len` bytes that never trips OCB2's counter-cryptanalysis bit flip (no all-zero
+    /// block), varying with `seed`.
+    fn plaintext_of(len: usize, seed: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 31 + seed * 7) % 251) as u8 | 1).collect()
+    }
+
+    /// The delivery scenarios of the tests below, as an index sequence into a run of sent packets:
+    /// in order, a gap (lost), late (reordered), a duplicate, a replayed late packet, a wrap of the
+    /// nonce byte, and a far-out-of-order packet (rejected).
+    fn delivery_order() -> Vec<usize> {
+        let mut order: Vec<usize> = (0..10).collect();
+        order.extend([12, 11, 11, 10, 13, 13, 40, 14, 15]);
+        order.extend(16..100);
+        order.extend(101..300); // 100 is never delivered
+
+        order.extend([299, 250, 301, 300, 302]);
+        order
+    }
+
+    #[test]
+    fn reference_copies_equal_the_public_functions() {
+        let (mut sender, mut receiver) = pair();
+        let (mut twin_sender, mut twin_receiver) = pair();
+        let mut sent = Vec::new();
+        for i in 0..310 {
+            let plaintext = plaintext_of(1 + (i * 37) % MAX_PLAINTEXT_LEN, i);
+            let packet = sender.encrypt(&plaintext).unwrap();
+            assert_eq!(reference_encrypt(&mut twin_sender, &plaintext).unwrap(), packet);
+            assert_eq!(observable(&sender), observable(&twin_sender));
+            sent.push(packet);
+        }
+        for &i in &delivery_order() {
+            assert_eq!(receiver.decrypt(&sent[i]), reference_decrypt(&mut twin_receiver, &sent[i]), "packet {i}");
+            assert_eq!(observable(&receiver), observable(&twin_receiver), "packet {i}");
+        }
+        assert!(receiver.late() > 0 && receiver.lost() > 0, "the scenario covers late and lost packets");
+        let mut tampered = sender.encrypt(&[5u8; 10]).unwrap();
+        assert_eq!(reference_encrypt(&mut twin_sender, &[5u8; 10]).unwrap(), tampered);
+        tampered[6] ^= 1;
+        assert_eq!(receiver.decrypt(&tampered), reference_decrypt(&mut twin_receiver, &tampered));
+        assert_eq!(receiver.decrypt(&[1, 2]), reference_decrypt(&mut twin_receiver, &[1, 2]));
+        assert_eq!(observable(&receiver), observable(&twin_receiver));
+        assert_eq!(sender.encrypt(&[]), reference_encrypt(&mut twin_sender, &[]));
+        let too_large = [1u8; MAX_PLAINTEXT_LEN + 1];
+        assert_eq!(sender.encrypt(&too_large), reference_encrypt(&mut twin_sender, &too_large));
+        assert_eq!(observable(&sender), observable(&twin_sender));
+    }
+
     #[test]
     fn in_order_packets_all_decrypt_and_count_as_good() {
         let (mut sender, mut receiver) = pair();
