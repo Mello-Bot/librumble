@@ -35,6 +35,11 @@ use tokio::time::Instant;
 use crate::handshake::HandshakeError;
 use crate::ping::{MAX_IN_FLIGHT_PINGS, PING_INTERVAL};
 
+#[cfg(feature = "rustls")]
+mod dial;
+#[cfg(feature = "rustls")]
+pub use dial::{connect_address, connect_host};
+
 /// `iConnectionTimeoutDurationMsec`'s default (`Settings.h`): TCP connect plus TLS handshake, per resolved
 /// address.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -142,6 +147,14 @@ pub(crate) struct StageEnd {
     pub(crate) after: Duration,
     /// Whether the overall deadline set `at` rather than the stage's own timeout.
     pub(crate) overall: bool,
+}
+
+impl StageEnd {
+    /// The timeout error of `stage` ending here.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn timed_out(&self, stage: ConnectStage) -> ConnectError {
+        ConnectError::TimedOut { stage, after: self.after, overall: self.overall }
+    }
 }
 
 /// Which step of establishing a connection a timeout or an error belongs to.

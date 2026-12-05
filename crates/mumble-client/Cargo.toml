@@ -25,7 +25,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "net", "time", "test-u
 [features]
 default = ["rustls", "legacy-udp"]
 server = ["dep:mumble-server"]
-rustls = ["dep:rustls", "dep:tokio-rustls"]
+rustls = ["dep:rustls", "dep:tokio-rustls", "tokio/net"]
 openssl = []
 legacy-udp = []
 
