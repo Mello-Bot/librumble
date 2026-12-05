@@ -499,11 +499,17 @@ pub fn skip_celt_or_speex_frames(reader: &mut VarintReader<'_>) -> Result<usize,
 /// exactly that many bytes of Opus data — a single frame per packet, no TOC chain (unlike
 /// CELT/Speex above).
 pub fn parse_opus_frame<'a>(reader: &mut VarintReader<'a>) -> Result<(Bytes, bool), UnexpectedEof> {
+    let (payload, is_last_frame) = parse_opus_frame_ref(reader)?;
+    Ok((Bytes::copy_from_slice(payload), is_last_frame))
+}
+
+/// [`parse_opus_frame`] with the payload borrowed from the reader's buffer instead of copied.
+pub(crate) fn parse_opus_frame_ref<'a>(reader: &mut VarintReader<'a>) -> Result<(&'a [u8], bool), UnexpectedEof> {
     let header = reader.read_u64()?;
     let size = (header & 0x1FFF) as usize;
     let is_last_frame = (header & 0x2000) != 0;
     let payload = reader.read_raw_bytes(size)?;
-    Ok((Bytes::copy_from_slice(payload), is_last_frame))
+    Ok((payload, is_last_frame))
 }
 
 #[cfg(test)]
@@ -699,5 +705,37 @@ mod tests {
     fn parse_legacy_voice_header_rejects_a_ping_tagged_payload() {
         let payload = [(LegacyType::Ping as u8) << 5];
         assert_eq!(parse_legacy_voice_header(&payload).unwrap_err(), LegacyVoiceError::NotVoice);
+    }
+
+    #[test]
+    fn parse_opus_frame_ref_agrees_with_parse_opus_frame() {
+        // Opus headers: sizes 0, 5, 0x1FFF; with and without the end flag; a header above 13 bits
+        // (bits beyond the size and flag are ignored); a 9-byte varint header.
+        let mut vectors = Vec::new();
+        for (header, len) in [(0u64, 0usize), (5, 5), (5 | 0x2000, 5), (0x1FFF, 0x1FFF), (0xFFFF_0004, 4), (1 << 40, 0)]
+        {
+            let mut writer = VarintWriter::new();
+            writer.write_u64(header);
+            let mut bytes = writer.into_inner();
+            bytes.extend((0..len).map(|i| i as u8));
+            bytes.extend_from_slice(&[0xEE, 0xEE]); // trailing bytes after the frame
+            vectors.push(bytes);
+        }
+        for vector in &vectors {
+            for end in 0..=vector.len() {
+                let input = &vector[..end];
+                let owned = parse_opus_frame(&mut VarintReader::new(input));
+                let mut reader = VarintReader::new(input);
+                let borrowed = parse_opus_frame_ref(&mut reader);
+                match (owned, borrowed) {
+                    (Ok((payload, last)), Ok((slice, last_ref))) => {
+                        assert_eq!(payload.as_ref(), slice);
+                        assert_eq!(last, last_ref);
+                    }
+                    (Err(UnexpectedEof), Err(UnexpectedEof)) => {}
+                    (owned, borrowed) => panic!("disagreement on {input:02x?}: {owned:?} vs {borrowed:?}"),
+                }
+            }
+        }
     }
 }
