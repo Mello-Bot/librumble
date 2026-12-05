@@ -1,8 +1,8 @@
 # WP-L04 — librumble: allocation-free voice hot path (caller-buffer APIs)
 
-**Status:** Draft rev. 2, awaiting owner decisions. Rev. 2 answers the adversarial review
-`WP-L04-allocation-free-voice.review.md` (0 blocking, 3 major, 8 minor, 2 nits; §10). Decisions D-1 … D-12 (§9) are
-open; the answers are to be recorded in ADR-0051 (number reserved, file not written until the owner has answered).
+**Status:** Accepted (owner, 2026-12-05): D-1..D-12 as recommended, D-7 = A'. Recorded in
+`porting/decisions/ADR-0051-allocation-free-voice.md`. Rev. 2 answers the adversarial review
+`WP-L04-allocation-free-voice.review.md` (0 blocking, 3 major, 8 minor, 2 nits; §10).
 **Target repository:** `librumble`, base `main` at `7416705` (WP-L03 merged). Rev. 1 was written against `9408eff`;
 between the two, WP-L03 changed only `Cargo.toml`, `connect.rs`, `connect/dial.rs`, `connection.rs`, `handshake.rs`,
 `lib.rs`, `ping.rs`, `tls.rs` and `examples/l03_check.rs` (`git diff --stat 9408eff 7416705 -- crates`). The voice
