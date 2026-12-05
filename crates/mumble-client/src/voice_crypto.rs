@@ -390,7 +390,7 @@ fn check_plaintext(plaintext: &[u8]) -> Result<(), EncryptError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Epoch byte (index 1) starts at 1, not 0. This isn't just arbitrary test setup: with a

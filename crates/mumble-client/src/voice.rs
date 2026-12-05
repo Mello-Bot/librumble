@@ -842,6 +842,69 @@ mod tests {
         mumble_proto::tcp::Version { version_v2: Some(handshake::pack_version_v2(1, 2, 3)), ..Default::default() }
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Test oracle: the base implementation of the voice encoders and decoders (librumble
+    // `7416705`), copied verbatim as free functions over the session, with `self` renamed to
+    // `session` and `self.crypt.encrypt`/`decrypt` replaced by the crypto oracle. Never edit
+    // these bodies: they are what the new code is proven equal to.
+    // -----------------------------------------------------------------------------------------
+
+    use crate::voice_crypto::tests::reference_encrypt;
+
+    fn reference_encode_audio_frame(
+        session: &mut VoiceSession,
+        pcm: &[i16],
+        target: u32,
+        frame_number: u64,
+        is_terminator: bool,
+    ) -> Result<Bytes, VoiceSessionError> {
+        if session.format != WireFormat::Protobuf {
+            return Err(VoiceSessionError::LegacySendingNotSupported);
+        }
+
+        let len = session.encode_opus(pcm)?;
+        let audio = mumble_proto::udp::Audio {
+            header: Some(mumble_proto::udp::audio::Header::Target(target)),
+            frame_number,
+            opus_data: session.opus_encode_scratch[..len].to_vec(),
+            is_terminator,
+            ..Default::default()
+        };
+        let plaintext = udp::encode(&udp::UdpMessage::Audio(audio));
+        debug_assert!(plaintext.len() + crate::voice_crypto::WIRE_HEADER_LEN <= MAX_UDP_PACKET_SIZE);
+        Ok(reference_encrypt(&mut session.crypt, &plaintext)?.into())
+    }
+
+    fn reference_encode_ping(session: &mut VoiceSession, timestamp: u64) -> Result<Bytes, VoiceSessionError> {
+        let plaintext =
+            udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() }));
+        Ok(reference_encrypt(&mut session.crypt, &plaintext)?.into())
+    }
+
+    /// Two sessions in the same state: same key and nonces, encoders with the same settings.
+    fn twin_senders(channels: u8, bitrate: i32) -> (VoiceSession, VoiceSession) {
+        let make = || {
+            let (mut client, _server) = session_pair(Some(&modern_server_version()));
+            let preset = if channels == 2 { codec::Preset::Audio } else { codec::Preset::Voip };
+            client.encoder = Encoder::new(channels, codec::SAMPLE_RATE, preset).unwrap();
+            client.set_encoder_bitrate(codec::Bitrate::Bits(bitrate)).unwrap();
+            client
+        };
+        (make(), make())
+    }
+
+    #[test]
+    fn reference_encoders_equal_the_public_functions() {
+        let (mut a, mut b) = twin_senders(1, 40_000);
+        let pcm = sine_wave_i16(FRAME_SAMPLES);
+        for i in 0..20 {
+            assert_eq!(a.encode_audio_frame(&pcm, 0, i, i == 19).unwrap(), {
+                reference_encode_audio_frame(&mut b, &pcm, 0, i, i == 19).unwrap()
+            });
+            assert_eq!(a.encode_ping(i).unwrap(), reference_encode_ping(&mut b, i).unwrap());
+        }
+    }
+
     #[test]
     fn classify_crypt_setup_recognizes_all_three_shapes() {
         let (key, client_nonce, server_nonce) = key_and_nonces();
