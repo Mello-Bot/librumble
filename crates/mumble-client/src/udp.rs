@@ -149,6 +149,9 @@ fn encode_typed<M: prost::Message>(type_id: UdpMessageType, message: &M) -> Byte
     Bytes::from(out)
 }
 
+/// **Deprecated:** a truth table without a rule; use [`crate::transport::TransportPolicy`], which decides when
+/// to fall back and when to return (WP-L05, ADR-0052). Kept unchanged until a later breaking release.
+///
 /// Client-side UDP-vs-TCP-tunnel choice (§5.1, §6.1 point 2): mirrors upstream's
 /// `NetworkConfig::TcpModeEnabled() || !bUdp` (`mumble/src/mumble/ServerHandler.cpp`, around
 /// line 344-346) — the client always *tries* UDP, and falls back to wrapping the outgoing packet in a
@@ -159,6 +162,7 @@ fn encode_typed<M: prost::Message>(type_id: UdpMessageType, message: &M) -> Byte
 /// (`VoiceSession::encode_audio_frame`), a tunnel payload is the plaintext of this module's format
 /// (`VoiceSession::encode_tunnel_audio_frame_into`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[deprecated(note = "use transport::TransportPolicy")]
 pub struct UdpFallbackPolicy {
     /// Mirrors `NetworkConfig::TcpModeEnabled()` — the user has forced TCP-tunnel mode.
     pub tcp_mode_forced: bool,
@@ -169,6 +173,7 @@ pub struct UdpFallbackPolicy {
     pub udp_confirmed: bool,
 }
 
+#[allow(deprecated)]
 impl UdpFallbackPolicy {
     /// Whether the next outgoing packet should be wrapped in a TCP `UDPTunnel` message rather than
     /// sent over the real UDP socket.
@@ -245,18 +250,21 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn fallback_policy_prefers_udp_once_confirmed() {
         let policy = UdpFallbackPolicy { tcp_mode_forced: false, udp_confirmed: true };
         assert!(!policy.should_tunnel_over_tcp());
     }
 
     #[test]
+    #[allow(deprecated)]
     fn fallback_policy_tunnels_until_udp_confirmed() {
         let policy = UdpFallbackPolicy { tcp_mode_forced: false, udp_confirmed: false };
         assert!(policy.should_tunnel_over_tcp());
     }
 
     #[test]
+    #[allow(deprecated)]
     fn fallback_policy_tunnels_when_tcp_mode_forced_even_if_udp_confirmed() {
         let policy = UdpFallbackPolicy { tcp_mode_forced: true, udp_confirmed: true };
         assert!(policy.should_tunnel_over_tcp());
