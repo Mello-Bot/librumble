@@ -886,7 +886,10 @@ impl VoiceSession {
     /// send this client's voice over TCP as well.
     ///
     /// The bytes appended are those of `udp::encode(&UdpMessage::Ping(..))`; the crypto state is not touched,
-    /// and nothing is allocated once `out` has room.
+    /// and nothing is allocated once `out` has room. A `timestamp` of 0 is sent as 1: a ping with timestamp 0
+    /// encodes to a single byte, and Murmur drops tunnelled messages shorter than 2 bytes before they can move its
+    /// voice to TCP (`Server.cpp:1788`). Optional for a client that does not play incoming voice
+    /// ([`crate::transport::PingPlan::tunnel`]).
     ///
     /// # Errors
     ///
@@ -896,6 +899,7 @@ impl VoiceSession {
         if self.format != WireFormat::Protobuf {
             return Err(VoiceSessionError::LegacySendingNotSupported);
         }
+        let timestamp = timestamp.max(1);
         udp::encode_into(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() }), out);
         Ok(())
     }
@@ -2669,6 +2673,17 @@ mod tests {
         let err = legacy.encode_tunnel_ping_into(77, &mut out).unwrap_err();
         assert!(matches!(err, VoiceSessionError::LegacySendingNotSupported));
         assert_eq!(&out[..], b"prefix");
+    }
+
+    #[test]
+    fn a_tunnelled_ping_is_never_shorter_than_murmur_accepts() {
+        let (client, _server) = session_pair(Some(&modern_server_version()));
+        let mut out = BytesMut::new();
+        client.encode_tunnel_ping_into(0, &mut out).unwrap();
+        assert!(out.len() >= 2, "Murmur drops tunnelled messages under 2 bytes: {out:?}");
+        let expected =
+            udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 1, ..Default::default() }));
+        assert_eq!(&out[..], &expected[..]);
     }
 
     fn secs(start: Instant, ms: u64) -> Instant {
