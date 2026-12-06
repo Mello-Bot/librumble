@@ -10,6 +10,7 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message as _;
 
+pub(crate) mod borrowed;
 #[cfg(feature = "legacy-udp")]
 pub mod legacy;
 
@@ -111,9 +112,31 @@ pub fn encode_into(message: &UdpMessage, out: &mut BytesMut) {
 
 fn encode_typed_into<M: prost::Message>(type_id: UdpMessageType, message: &M, out: &mut BytesMut) {
     out.reserve(1 + message.encoded_len());
+    write_typed(type_id, message, out);
+}
+
+/// The length of the whole payload of `message` (type byte + protobuf bytes).
+pub(crate) fn encoded_len(message: &UdpMessage) -> usize {
+    1 + match message {
+        UdpMessage::Audio(audio) => audio.encoded_len(),
+        UdpMessage::Ping(ping) => ping.encoded_len(),
+    }
+}
+
+/// Writes the whole payload of `message` to `out`, which grows only if it has less than
+/// [`encoded_len`] bytes of room (a `Vec<u8>` or `BytesMut` with that much spare capacity never
+/// reallocates).
+pub(crate) fn write_into(message: &UdpMessage, out: &mut impl BufMut) {
+    match message {
+        UdpMessage::Audio(audio) => write_typed(UdpMessageType::Audio, audio, out),
+        UdpMessage::Ping(ping) => write_typed(UdpMessageType::Ping, ping, out),
+    }
+}
+
+fn write_typed<M: prost::Message>(type_id: UdpMessageType, message: &M, out: &mut impl BufMut) {
     out.put_u8(type_id as u8);
-    // `BytesMut` grows without bound and its capacity was reserved above, so encoding cannot fail.
-    message.encode(out).expect("BytesMut grows on demand, so encoding cannot run out of space");
+    // Both buffers used here grow on demand, so encoding cannot run out of space.
+    message.encode(out).expect("the buffer grows on demand, so encoding cannot run out of space");
 }
 
 /// Writes the type byte and `message`'s protobuf encoding into one buffer directly (`Message::encode`
