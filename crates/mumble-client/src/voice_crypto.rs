@@ -8,6 +8,15 @@
 //! This module is a from-scratch Rust port of that exact logic, read directly from source (not just
 //! PORTING.md's summary) given how intricate the reorder/loss/resync branching is.
 //!
+//! ## Buffers
+//! [`VoiceCryptState::encrypt`] and [`VoiceCryptState::decrypt`] return a fresh `Vec` per packet.
+//! [`VoiceCryptState::encrypt_into`] and [`VoiceCryptState::decrypt_into`] append to a caller's
+//! `BytesMut` with the same output and bookkeeping and allocate nothing once it has room (WP-L04).
+//! Neither path copies key or nonce material out of the state. OCB2 writes the plaintext before it
+//! can check the tag; on a failed check the bytes written are zeroed, so a reused buffer never holds
+//! unauthenticated plaintext. Rejected packets (too short, out of the nonce window, replayed)
+//! allocate nothing in either path.
+//!
 //! ## On-wire UDP voice packet layout (§7.5)
 //! ```text
 //! byte 0:    nonce low byte (the sender's current encrypt-nonce/IV, low byte only)

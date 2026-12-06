@@ -20,10 +20,69 @@
 //! socket only**: they OCB2-encrypt and decrypt. A `UDPTunnel` payload is plaintext: upstream copies
 //! it unencrypted into the message and the server decodes it without decryption
 //! (`ServerHandler.cpp:333-353, 674-684`; `Server.cpp:1780-1800`), because TCP is already inside TLS.
-//! Use `encode_tunnel_audio_frame_into`, `decode_tunnel_packet_raw` and `decode_tunnel_packet` for it.
+//! Use `encode_tunnel_audio_frame_into` and the `decode_tunnel_packet*` functions for it.
 //! The tunnel functions never touch the crypto state. An encrypted packet and a plaintext one cannot be
 //! told apart reliably (an OCB2 packet starts with an IV byte that is `0` or `1` in 2 of 256 cases, and
 //! prost accepts many byte strings as an `Audio`), so the transport decides which decoder applies.
+//!
+//! ## Hot path: which call allocates what
+//! Voice arrives and leaves at 50 packets per second per speaker, so every call has a variant that
+//! works in buffers the caller keeps (WP-L04, ADR-0051). In steady state (after the first packet
+//! of each sender, which creates its Opus decoder, and once the caller's buffers have grown to the
+//! largest packet) these allocate nothing on the Rust heap, also for rejected and malformed packets:
+//!
+//! | Allocation-free | Owned result (one allocation per packet) |
+//! | --- | --- |
+//! | [`VoiceSession::encode_audio_frame_into`] | [`VoiceSession::encode_audio_frame`] |
+//! | [`VoiceSession::encode_ping_into`] | [`VoiceSession::encode_ping`] |
+//! | [`VoiceSession::encode_tunnel_audio_frame_into`] | — |
+//! | [`VoiceSession::decode_packet_into`] | [`VoiceSession::decode_packet`] |
+//! | [`VoiceSession::decode_packet_raw_ref`] | [`VoiceSession::decode_packet_raw`] |
+//! | [`VoiceSession::decode_tunnel_packet_into`] | [`VoiceSession::decode_tunnel_packet`] |
+//! | [`VoiceSession::decode_tunnel_packet_raw_ref`] | [`VoiceSession::decode_tunnel_packet_raw`] |
+//!
+//! The owned variants allocate only what they return (none for a ping, a rejected or a malformed
+//! packet). Buffer sizing: a datagram is at most [`MAX_UDP_PACKET_SIZE`] bytes; the PCM of one
+//! packet at most [`MAX_FRAME_SAMPLES_PER_CHANNEL`] times the channel count of
+//! [`VoiceSession::decode_channels`]. The `_into` functions **append**: `clear()` the buffer before
+//! each call (or after sending). A buffer that is split and handed on while still referenced grows
+//! again. The counts are proven by `tests/alloc_free_voice.rs` (a counting global allocator); libopus
+//! allocates, if at all, in C, which that count does not see.
+//!
+//! The session keeps the last outgoing payload, the last received plaintext and the last decoded
+//! PCM in its own buffers; they are wiped when the session is dropped. The caller's buffers hold
+//! plaintext voice too and are the caller's to clear.
+//!
+//! ```no_run
+//! use bytes::BytesMut;
+//! use mumble_client::voice::{DecodedVoice, VoiceSession, MAX_FRAME_SAMPLES_PER_CHANNEL, MAX_UDP_PACKET_SIZE};
+//!
+//! fn pump(session: &mut VoiceSession, socket: &std::net::UdpSocket, frames: &[Vec<i16>]) -> std::io::Result<()> {
+//!     // Buffers owned by the caller, reused for every packet.
+//!     let mut datagram = BytesMut::with_capacity(MAX_UDP_PACKET_SIZE);
+//!     let mut received = [0u8; 2 * MAX_UDP_PACKET_SIZE];
+//!     let mut pcm = Vec::with_capacity(MAX_FRAME_SAMPLES_PER_CHANNEL * 2);
+//!
+//!     for (frame_number, frame) in frames.iter().enumerate() {
+//!         datagram.clear();
+//!         if session.encode_audio_frame_into(frame, 0, frame_number as u64, false, &mut datagram).is_ok() {
+//!             socket.send(&datagram)?;
+//!         }
+//!
+//!         let len = socket.recv(&mut received)?;
+//!         pcm.clear();
+//!         match session.decode_packet_into(&received[..len], &mut pcm) {
+//!             Ok(DecodedVoice::Audio { sender_session, pcm_len, .. }) => {
+//!                 // `pcm[..pcm_len]` is the speaker's audio; hand it to the mixer.
+//!                 let _ = (sender_session, &pcm[..pcm_len]);
+//!             }
+//!             Ok(_) => {}  // a ping (or an undecodable legacy codec)
+//!             Err(_) => {} // dropped: rejected, malformed or undecodable
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
 //!
 //! ## Wire-format mode is decided once per session, not per packet
 //! PORTING.md §5.1 frames detection as "per-packet, not a persistent mode," describing `libmumble`'s
