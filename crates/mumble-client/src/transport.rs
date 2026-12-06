@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::message::Message;
+use crate::voice_crypto::VoiceCryptState;
+
 /// A direction with no good datagram counted for longer than this, while pings went out, has failed
 /// (upstream: 20 s since the connection started, `ServerHandler.cpp:708-709`).
 pub const UDP_LOSS_AFTER: Duration = Duration::from_secs(20);
@@ -84,9 +87,38 @@ pub enum FallbackCause {
     CannotSendOrReceive,
 }
 
+/// A transition the consumer acts on. Exhaustive: a new transition must be handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportChange {
+    /// Voice moved to the tunnel. Send one tunnelled ping now
+    /// ([`VoiceSession::encode_tunnel_ping_into`](crate::voice::VoiceSession::encode_tunnel_ping_into)), so that
+    /// Murmur moves this client's incoming voice to TCP as well (ADR-0052 D-10).
+    FellBack {
+        /// Which direction failed.
+        cause: FallbackCause,
+        /// Whether to mark the server as having no working UDP: upstream's condition, a direction that was
+        /// never counted since the start of the connection (or the last return to [`TransportMode::Auto`]).
+        /// `false` for a break after UDP had worked both ways (roaming, a NAT rebinding).
+        remember: bool,
+    },
+    /// Voice moved back to UDP; clear the mark.
+    Recovered,
+}
+
+impl TransportChange {
+    /// What to store for the server: `Some(true)` mark it as having no working UDP, `Some(false)` clear the
+    /// mark, `None` leave the memory as it is.
+    pub fn memory_update(&self) -> Option<bool> {
+        match self {
+            TransportChange::FellBack { remember: true, .. } => Some(true),
+            TransportChange::FellBack { remember: false, .. } => None,
+            TransportChange::Recovered => Some(false),
+        }
+    }
+}
+
 /// Counting of one direction (remote: the server's count of our datagrams; local: ours of the server's).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // read by the rule (T2)
 struct Direction {
     /// The counter's value at the previous pong.
     last: u32,
@@ -104,13 +136,38 @@ impl Direction {
     fn new(now: Instant) -> Self {
         Self { last: 0, rose_at: now, pings_since_rise: 0, rose_since_reference: false, since_fallback: 0 }
     }
+
+    /// Counts the value `new` reported at a pong. A value below the previous one is a counter that restarted
+    /// at 0 (a server that reset its counters, or a full `CryptSetup` that replaced the local crypt state), so
+    /// nothing is ever subtracted from a stored value and no wire value can underflow.
+    fn count(&mut self, new: u32, now: Instant) {
+        let delta = if new >= self.last { new - self.last } else { new };
+        self.last = new;
+        if delta > 0 {
+            self.rose_at = now;
+            self.pings_since_rise = 0;
+            self.rose_since_reference = true;
+            self.since_fallback = self.since_fallback.saturating_add(delta);
+        }
+    }
+
+    /// Whether the direction has failed: no rise for more than [`UDP_LOSS_AFTER`] while at least
+    /// [`UDP_LOSS_PINGS`] UDP pings were attempted.
+    fn stale(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.rose_at) > UDP_LOSS_AFTER && self.pings_since_rise >= UDP_LOSS_PINGS
+    }
+
+    /// Restarts the loss clock at `now`.
+    fn restart(&mut self, now: Instant) {
+        self.rose_at = now;
+        self.pings_since_rise = 0;
+    }
 }
 
 /// The voice transport rule (ADR-0052), without I/O and without a clock.
 ///
 /// A plain value owned by the task that runs the connection; every method takes the current instant.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // read by the rule (T2)
 pub struct TransportPolicy {
     mode: TransportMode,
     state: TransportState,
@@ -173,6 +230,78 @@ impl TransportPolicy {
         self.remote.pings_since_rise = self.remote.pings_since_rise.saturating_add(1);
         self.local.pings_since_rise = self.local.pings_since_rise.saturating_add(1);
     }
+
+    /// Whether UDP has proven itself both ways (both counters rose) since the start, the last return to UDP or
+    /// the last mode change. For a "checking UDP" hint in a UI only; the route does not depend on it.
+    pub fn udp_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// A TCP `Ping` arrived from the server: `remote_good` is its `good` field (absent = 0), the server's count
+    /// of our datagrams it decrypted; `local_good` is [`VoiceCryptState::good`], our count of the server's.
+    /// Every reply counts, whichever ping it answers.
+    ///
+    /// On UDP, voice falls back to the tunnel when a direction has not risen for more than [`UDP_LOSS_AFTER`]
+    /// while at least [`UDP_LOSS_PINGS`] UDP pings were attempted. On the fallback, voice returns to UDP once
+    /// both directions counted at least [`UDP_RECOVERY_PACKETS`] good datagrams since the fallback. Under
+    /// [`TransportMode::ForceTcp`] the counters are only recorded.
+    ///
+    /// A server that never reports `good` (a non-Murmur server answering `Ping` without counters) makes the
+    /// policy fall back after 20 s and stay on the tunnel, as the official client does.
+    pub fn on_tcp_pong(&mut self, remote_good: u32, local_good: u32, now: Instant) -> Option<TransportChange> {
+        self.remote.count(remote_good, now);
+        self.local.count(local_good, now);
+        match self.state {
+            TransportState::Forced => None,
+            TransportState::Udp => {
+                let (remote, local) = (self.remote.stale(now), self.local.stale(now));
+                let cause = match (remote, local) {
+                    (true, true) => FallbackCause::CannotSendOrReceive,
+                    (true, false) => FallbackCause::CannotSend,
+                    (false, true) => FallbackCause::CannotReceive,
+                    (false, false) => {
+                        if self.remote.rose_since_reference && self.local.rose_since_reference {
+                            self.confirmed = true;
+                        }
+                        return None;
+                    }
+                };
+                let remember = !self.remote.rose_since_reference || !self.local.rose_since_reference;
+                self.state = TransportState::Fallback { cause };
+                self.last_cause = Some(cause);
+                self.remote.since_fallback = 0;
+                self.local.since_fallback = 0;
+                self.confirmed = false;
+                if remember {
+                    self.known_broken = true;
+                }
+                Some(TransportChange::FellBack { cause, remember })
+            }
+            TransportState::Fallback { .. } => {
+                if self.remote.since_fallback < UDP_RECOVERY_PACKETS || self.local.since_fallback < UDP_RECOVERY_PACKETS
+                {
+                    return None;
+                }
+                self.state = TransportState::Udp;
+                self.remote.restart(now);
+                self.local.restart(now);
+                self.confirmed = true;
+                self.known_broken = false;
+                Some(TransportChange::Recovered)
+            }
+        }
+    }
+
+    /// [`Self::on_tcp_pong`] for a [`Message::Ping`], with the local count read from `crypt`
+    /// ([`VoiceSession::crypt_state`](crate::voice::VoiceSession::crypt_state)); any other message changes
+    /// nothing. The local counter restarts at 0 when `VoiceSession::apply_crypt_setup_update` applies a full
+    /// `CryptSetup` (a new crypt state); the policy counts that as a restart, not as a loss.
+    pub fn observe(&mut self, message: &Message, crypt: &VoiceCryptState, now: Instant) -> Option<TransportChange> {
+        match message {
+            Message::Ping(ping) => self.on_tcp_pong(ping.good.unwrap_or(0), crypt.good(), now),
+            _ => None,
+        }
+    }
 }
 
 /// The state at the start of a probe: forced, else the tunnel if the server is marked, else UDP.
@@ -190,8 +319,349 @@ fn start_state(mode: TransportMode, known_broken: bool, last_cause: Option<Fallb
 mod tests {
     use super::*;
 
+    const TICK: Duration = Duration::from_secs(5);
+    const PONG_DELAY: Duration = Duration::from_millis(50);
+
     fn start() -> Instant {
         Instant::now()
+    }
+
+    /// A scripted connection: keep-alive tick `n` comes at `n × 5 s`; the UDP ping of the plan is attempted
+    /// then, the server counts it (`up`) and we count its echo (`down`), and the TCP pong arrives 50 ms later.
+    struct Sim {
+        policy: TransportPolicy,
+        start: Instant,
+        tick: u32,
+        remote: u32,
+        local: u32,
+        udp_pings: u32,
+    }
+
+    impl Sim {
+        fn new(mode: TransportMode, hint: bool) -> Self {
+            let start = start();
+            Self { policy: TransportPolicy::new(mode, hint, start), start, tick: 0, remote: 0, local: 0, udp_pings: 0 }
+        }
+
+        /// The instant of the last pong.
+        fn pong_at(&self) -> Instant {
+            self.start + TICK * self.tick + PONG_DELAY
+        }
+
+        fn step(&mut self, up: bool, down: bool) -> Option<TransportChange> {
+            self.tick += 1;
+            let tick_at = self.start + TICK * self.tick;
+            if self.policy.ping_plan().udp {
+                self.policy.on_udp_ping_sent(tick_at);
+                self.udp_pings += 1;
+                self.remote += u32::from(up);
+                self.local += u32::from(down);
+            }
+            self.policy.on_tcp_pong(self.remote, self.local, self.pong_at())
+        }
+
+        /// `ticks` steps; every change with the number of the tick whose pong caused it.
+        fn run(&mut self, ticks: u32, up: bool, down: bool) -> Vec<(u32, TransportChange)> {
+            (0..ticks).filter_map(|_| self.step(up, down).map(|change| (self.tick, change))).collect()
+        }
+    }
+
+    fn fell_back(cause: FallbackCause, remember: bool) -> TransportChange {
+        TransportChange::FellBack { cause, remember }
+    }
+
+    #[test]
+    fn falls_back_when_the_server_counts_nothing() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        // The pong of the 20 s tick (20.05 s) is the first more than 20 s after the start, with 4 pings.
+        assert_eq!(sim.run(4, false, true), [(4, fell_back(FallbackCause::CannotSend, true))]);
+        assert_eq!(sim.udp_pings, 4);
+        assert_eq!(sim.policy.state(), TransportState::Fallback { cause: FallbackCause::CannotSend });
+        assert_eq!(sim.policy.route(), VoiceRoute::Tunnel);
+        assert_eq!(fell_back(FallbackCause::CannotSend, true).memory_update(), Some(true));
+    }
+
+    #[test]
+    fn falls_back_when_nothing_is_received() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert_eq!(sim.run(4, true, false), [(4, fell_back(FallbackCause::CannotReceive, true))]);
+    }
+
+    #[test]
+    fn falls_back_when_neither_direction_works() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert_eq!(sim.run(60, false, false), [(4, fell_back(FallbackCause::CannotSendOrReceive, true))]);
+        assert_eq!(sim.policy.ping_plan(), PingPlan { udp: true, tunnel: true });
+    }
+
+    #[test]
+    fn exactly_twenty_seconds_is_not_a_loss() {
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        for n in 1..=4 {
+            policy.on_udp_ping_sent(start + TICK * n);
+        }
+        assert_eq!(policy.on_tcp_pong(0, 0, start + UDP_LOSS_AFTER), None);
+        assert_eq!(
+            policy.on_tcp_pong(0, 0, start + UDP_LOSS_AFTER + Duration::from_millis(1)),
+            Some(fell_back(FallbackCause::CannotSendOrReceive, true))
+        );
+    }
+
+    #[test]
+    fn three_pings_are_not_a_loss() {
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        for n in 1..=3 {
+            policy.on_udp_ping_sent(start + TICK * n);
+        }
+        assert_eq!(policy.on_tcp_pong(0, 0, start + Duration::from_secs(30)), None);
+        policy.on_udp_ping_sent(start + Duration::from_secs(31));
+        assert_eq!(
+            policy.on_tcp_pong(0, 0, start + Duration::from_secs(32)),
+            Some(fell_back(FallbackCause::CannotSendOrReceive, true))
+        );
+    }
+
+    #[test]
+    fn no_ping_sent_never_falls_back() {
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        for n in 1..=60 {
+            assert_eq!(policy.on_tcp_pong(0, 0, start + TICK * n + PONG_DELAY), None);
+        }
+        assert_eq!(policy.state(), TransportState::Udp);
+    }
+
+    #[test]
+    fn a_stall_without_pings_is_not_a_loss() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert!(sim.run(6, true, true).is_empty());
+        // The runtime stalls for 60 s: one late tick, whose ping the reply does not count yet.
+        let late = sim.pong_at() + Duration::from_secs(60);
+        sim.policy.on_udp_ping_sent(late);
+        assert_eq!(sim.policy.on_tcp_pong(sim.remote, sim.local, late + PONG_DELAY), None);
+        // The next reply counts it.
+        sim.policy.on_udp_ping_sent(late + TICK);
+        assert_eq!(sim.policy.on_tcp_pong(sim.remote + 2, sim.local + 2, late + TICK + PONG_DELAY), None);
+        assert_eq!(sim.policy.state(), TransportState::Udp);
+    }
+
+    #[test]
+    fn stays_on_udp_while_both_counters_rise() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert!(sim.run(120, true, true).is_empty());
+        assert_eq!(sim.policy.state(), TransportState::Udp);
+        assert!(sim.policy.udp_confirmed());
+    }
+
+    #[test]
+    fn detects_a_break_in_mid_connection() {
+        for (up, down, cause) in [
+            (false, false, FallbackCause::CannotSendOrReceive),
+            (false, true, FallbackCause::CannotSend),
+            (true, false, FallbackCause::CannotReceive),
+        ] {
+            let mut sim = Sim::new(TransportMode::Auto, false);
+            assert!(sim.run(12, true, true).is_empty()); // last rise at the 60 s tick's pong
+                                                         // At 80.05 s exactly 20 s have passed (no loss); at 85.05 s more than 20 s and 5 pings.
+            let changes = sim.run(10, up, down);
+            assert_eq!(changes, [(17, fell_back(cause, false))]);
+            assert_eq!(changes[0].1.memory_update(), None);
+        }
+    }
+
+    #[test]
+    fn a_break_after_udp_worked_is_not_remembered() {
+        // The server counted one ping at 5 s; we never counted anything: a direction never worked, and it is
+        // the one that fails (at 20.05 s, while the remote side still has until 25.05 s).
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert_eq!(sim.step(true, false), None);
+        assert_eq!(sim.run(5, false, false), [(4, fell_back(FallbackCause::CannotReceive, true))]);
+
+        // Both rose, then the remote side freezes: not remembered.
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert_eq!(sim.step(true, true), None);
+        assert_eq!(sim.run(5, false, true), [(6, fell_back(FallbackCause::CannotSend, false))]);
+    }
+
+    #[test]
+    fn returns_after_four_each_way() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert_eq!(sim.run(4, false, false).len(), 1);
+        assert!(!sim.policy.udp_confirmed());
+        // +4 remote, +3 local: not yet.
+        assert!(sim.run(3, true, true).is_empty());
+        assert_eq!(sim.step(true, false), None);
+        // +4 / +4.
+        assert_eq!(sim.step(false, true), Some(TransportChange::Recovered));
+        assert_eq!(TransportChange::Recovered.memory_update(), Some(false));
+        assert_eq!(sim.policy.state(), TransportState::Udp);
+        assert_eq!(sim.policy.route(), VoiceRoute::Udp);
+        assert_eq!(sim.policy.ping_plan(), PingPlan { udp: true, tunnel: false });
+        assert!(sim.policy.udp_confirmed());
+    }
+
+    #[test]
+    fn remembered_broken_returns_like_upstream_before_7302() {
+        let mut sim = Sim::new(TransportMode::Auto, true);
+        assert!(sim.run(10, false, false).is_empty());
+        assert!(sim.run(3, true, true).is_empty());
+        assert_eq!(sim.step(true, true), Some(TransportChange::Recovered));
+        assert_eq!((sim.remote, sim.local), (4, 4));
+    }
+
+    #[test]
+    fn a_lossy_path_does_not_flap() {
+        // One datagram each way every 15 s (every third tick) for 10 minutes: no fallback.
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        for n in 1..=120 {
+            let through = n % 3 == 0;
+            assert_eq!(sim.step(through, through), None, "tick {n}");
+        }
+        // Break it, then the same lossy path: the return waits for 4 each way since the fallback.
+        let changes = sim.run(10, false, false);
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(changes[0].1, TransportChange::FellBack { remember: false, .. }));
+        let mut recovered = Vec::new();
+        for n in 1..=12 {
+            let through = n % 3 == 0;
+            if let Some(change) = sim.step(through, through) {
+                recovered.push((n, change));
+            }
+        }
+        assert_eq!(recovered, [(12, TransportChange::Recovered)]);
+    }
+
+    #[test]
+    fn a_counter_that_goes_down_is_a_restart_not_a_loss() {
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        let mut t = start;
+        let mut pong = |policy: &mut TransportPolicy, remote: u32, local: u32| {
+            t += TICK;
+            policy.on_udp_ping_sent(t);
+            policy.on_tcp_pong(remote, local, t + PONG_DELAY)
+        };
+        for n in 1..=10 {
+            assert_eq!(pong(&mut policy, 5 * n, n), None);
+        }
+        // The server's counter restarts: 50 → 2 → 3 rises, never a loss.
+        assert_eq!(pong(&mut policy, 2, 11), None);
+        for n in 0..10 {
+            assert_eq!(pong(&mut policy, 3 + n, 12 + n), None);
+        }
+        assert_eq!(policy.state(), TransportState::Udp);
+    }
+
+    #[test]
+    fn a_counter_that_goes_down_during_the_fallback_neither_panics_nor_returns() {
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        let mut t = start;
+        let mut pong = |policy: &mut TransportPolicy, remote: u32, local: u32| {
+            t += TICK;
+            policy.on_udp_ping_sent(t);
+            policy.on_tcp_pong(remote, local, t + PONG_DELAY)
+        };
+        assert_eq!(pong(&mut policy, 50, 50), None);
+        let mut change = None;
+        for _ in 0..5 {
+            change = change.or(pong(&mut policy, 50, 50));
+        }
+        assert_eq!(change, Some(fell_back(FallbackCause::CannotSendOrReceive, false)));
+        // Remote restarts: 2 (+2), 3 (+1); local rises by 1 per pong.
+        assert_eq!(pong(&mut policy, 2, 51), None);
+        assert_eq!(pong(&mut policy, 3, 52), None);
+        assert_eq!(pong(&mut policy, 3, 53), None);
+        // Remote 4 counted since the fallback (2 + 1 + 1), local 4.
+        assert_eq!(pong(&mut policy, 4, 54), Some(TransportChange::Recovered));
+
+        // The extremes: u32::MAX, then 0, then a rise.
+        assert_eq!(pong(&mut policy, u32::MAX, u32::MAX), None);
+        assert_eq!(pong(&mut policy, 0, 0), None);
+        assert_eq!(pong(&mut policy, 1, 1), None);
+        assert_eq!(policy.state(), TransportState::Udp);
+    }
+
+    /// A crypt state and its server-side twin, with the same key and swapped nonces.
+    fn crypt_pair() -> (VoiceCryptState, VoiceCryptState) {
+        let key = [7u8; mumble_crypto::KEY_SIZE];
+        let (a, b) = ([1u8; mumble_crypto::NONCE_SIZE], [2u8; mumble_crypto::NONCE_SIZE]);
+        (VoiceCryptState::new(&key, a, b), VoiceCryptState::new(&key, b, a))
+    }
+
+    fn ping_message(good: Option<u32>) -> Message {
+        Message::Ping(mumble_proto::tcp::Ping { good, ..Default::default() })
+    }
+
+    #[test]
+    fn a_rekey_does_not_cause_a_loss() {
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        let (mut client, mut server) = crypt_pair();
+        let mut t = start;
+        for n in 1..=60u32 {
+            t += TICK;
+            if n == 20 {
+                // A full `CryptSetup` replaces the client's crypt state: its `good` restarts at 0.
+                (client, server) = crypt_pair();
+            }
+            let packet = server.encrypt(&[1, 2, 3]).unwrap();
+            client.decrypt(&packet).unwrap();
+            policy.on_udp_ping_sent(t);
+            assert_eq!(policy.observe(&ping_message(Some(n)), &client, t + PONG_DELAY), None, "tick {n}");
+        }
+        assert_eq!(policy.state(), TransportState::Udp);
+    }
+
+    #[test]
+    fn observe_reads_ping_and_crypt_counters() {
+        let start = start();
+        let (mut client, mut server) = crypt_pair();
+        for _ in 0..5 {
+            let packet = server.encrypt(&[1, 2, 3]).unwrap();
+            client.decrypt(&packet).unwrap();
+        }
+        assert_eq!(client.good(), 5);
+
+        let mut observed = TransportPolicy::new(TransportMode::Auto, false, start);
+        let mut fed = observed.clone();
+        assert_eq!(observed.observe(&ping_message(Some(7)), &client, start + TICK), None);
+        assert_eq!(fed.on_tcp_pong(7, 5, start + TICK), None);
+        assert_eq!(format!("{observed:?}"), format!("{fed:?}"));
+        assert!(observed.udp_confirmed());
+
+        // An absent `good` is 0: with pings sent and nothing else rising, the remote side fails.
+        let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
+        let mut change = None;
+        let mut t = start;
+        for _ in 0..5 {
+            t += TICK;
+            policy.on_udp_ping_sent(t);
+            change = change.or(policy.observe(&ping_message(None), &client, t + PONG_DELAY));
+        }
+        assert_eq!(change, Some(fell_back(FallbackCause::CannotSend, true)));
+
+        // Any other message changes nothing.
+        let before = format!("{policy:?}");
+        let other = Message::UdpTunnel(bytes::Bytes::from_static(&[1, 2]));
+        assert_eq!(policy.observe(&other, &client, t + Duration::from_secs(60)), None);
+        assert_eq!(format!("{policy:?}"), before);
+    }
+
+    #[test]
+    fn udp_confirmed_after_one_each_way() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert!(!sim.policy.udp_confirmed());
+        assert_eq!(sim.step(true, false), None);
+        assert!(!sim.policy.udp_confirmed());
+        assert_eq!(sim.step(false, true), None);
+        assert!(sim.policy.udp_confirmed());
+        assert_eq!(sim.run(10, false, false).len(), 1);
+        assert!(!sim.policy.udp_confirmed());
+        assert_eq!(sim.run(4, true, true), [(16, TransportChange::Recovered)]);
+        assert!(sim.policy.udp_confirmed());
     }
 
     #[test]
