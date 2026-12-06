@@ -11,6 +11,7 @@ pub mod ping;
 pub mod tcp;
 #[cfg(feature = "rustls")]
 pub mod tls;
+pub mod transport;
 pub mod udp;
 pub mod voice;
 pub mod voice_crypto;
