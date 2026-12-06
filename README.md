@@ -31,6 +31,10 @@ Suitable as the base of a long-running client or bot:
   `encode_ping_into`, `decode_packet_into`, `decode_packet_raw_ref` and their tunnel counterparts work in
   buffers the caller reuses, also for rejected and malformed packets (proven by a counting-allocator test);
   the owned-result functions allocate only what they return. The session's voice buffers are wiped on drop.
+- The official client's voice transport rule is available without I/O (`transport::TransportPolicy`): start
+  on UDP, fall back to the TCP tunnel when the good-packet counters of either direction stop rising (20 s and
+  4 UDP pings), keep probing UDP and return when 4 datagrams got through each way, Force TCP, and a hint of
+  what to remember per server (the caller persists it). Upstream's crypt-resync rule is `voice::ResyncRule`.
 - Secrets (passwords, tokens, voice keys) are redacted in `Debug` output.
 
 Opus is bound through the `opus` 0.4 crate over `opusic-sys`, which vendors and statically links libopus

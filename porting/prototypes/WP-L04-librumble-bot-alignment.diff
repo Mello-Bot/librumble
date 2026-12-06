@@ -1,0 +1,163 @@
+diff --git a/crates/mumble-bot/src/voice/receive.rs b/crates/mumble-bot/src/voice/receive.rs
+index 228db6c..3f9e9c7 100644
+--- a/crates/mumble-bot/src/voice/receive.rs
++++ b/crates/mumble-bot/src/voice/receive.rs
+@@ -17,7 +17,9 @@ use std::fmt;
+ use std::sync::Arc;
+ 
+ use bytes::Bytes;
++#[cfg(test)]
+ use mumble_client::voice::RawVoiceEvent;
++use mumble_client::voice::RawVoiceEventRef;
+ use tokio::sync::{mpsc, watch};
+ 
+ use crate::ids::SessionId;
+@@ -130,6 +132,7 @@ impl RawSink {
+     ///
+     /// The sender is checked against the latest published snapshot, so a user whose arrival the actor has not
+     /// published yet is not known; the first packet of a talk spurt that races its `UserJoined` is lost.
++    #[cfg(test)]
+     pub(crate) fn deliver(&self, event: RawVoiceEvent) -> Delivery {
+         let RawVoiceEvent::Audio {
+             sender_session,
+@@ -141,6 +144,38 @@ impl RawSink {
+         else {
+             return Delivery::NotAudio;
+         };
++        // Moves the allocation of the parsed packet; no copy.
++        self.deliver_audio(sender_session, frame_number, context, is_terminator, || {
++            Bytes::from(opus_data)
++        })
++    }
++
++    /// [`Self::deliver`] for a borrowed event: the sender is checked before the Opus payload is copied, so a packet
++    /// of an unknown sender (or any packet while nobody consumes raw audio) costs no allocation.
++    pub(crate) fn deliver_ref(&self, event: RawVoiceEventRef<'_>) -> Delivery {
++        let RawVoiceEventRef::Audio {
++            sender_session,
++            frame_number,
++            context,
++            opus_data,
++            is_terminator,
++        } = event
++        else {
++            return Delivery::NotAudio;
++        };
++        self.deliver_audio(sender_session, frame_number, context, is_terminator, || {
++            Bytes::copy_from_slice(opus_data)
++        })
++    }
++
++    fn deliver_audio(
++        &self,
++        sender_session: u32,
++        frame_number: u64,
++        context: u32,
++        is_terminator: bool,
++        opus: impl FnOnce() -> Bytes,
++    ) -> Delivery {
+         let sender = SessionId(sender_session);
+         // The borrow is a read lock held for the lookup only.
+         if self.snapshots.borrow().user(sender).is_none() {
+@@ -149,8 +184,7 @@ impl RawSink {
+         let packet = VoicePacket {
+             sender,
+             frame_number,
+-            // Moves the allocation of the parsed packet; no copy.
+-            opus: Bytes::from(opus_data),
++            opus: opus(),
+             is_terminator,
+             context,
+         };
+diff --git a/crates/mumble-bot/src/voice/task.rs b/crates/mumble-bot/src/voice/task.rs
+index 821ce9c..381fb96 100644
+--- a/crates/mumble-bot/src/voice/task.rs
++++ b/crates/mumble-bot/src/voice/task.rs
+@@ -29,7 +29,7 @@ use bytes::{Bytes, BytesMut};
+ use mumble_client::codec::Bitrate;
+ use mumble_client::ping::PingStats;
+ use mumble_client::voice::{
+-    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEvent, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
++    CryptSetupUpdate, MAX_UDP_PACKET_SIZE, RawVoiceEventRef, VoiceSession, VoiceSessionError, build_decrypt_iv_reply,
+     build_resync_request,
+ };
+ use tokio::sync::{mpsc, watch};
+@@ -146,6 +146,8 @@ pub(crate) struct VoiceTask {
+     frames: FrameCounter,
+     /// The tunnel packet being encoded; split off and frozen for each frame.
+     out: BytesMut,
++    /// The UDP datagram being sent (audio or ping); cleared after each send, so it never grows again.
++    datagram_out: BytesMut,
+     /// One frame of silence, the payload of terminators.
+     silence: Vec<i16>,
+     active: Option<Active>,
+@@ -242,6 +244,7 @@ impl VoiceTask {
+             applied: None,
+             frames: FrameCounter::new(),
+             out: BytesMut::with_capacity(16 * MAX_UDP_PACKET_SIZE),
++            datagram_out: BytesMut::with_capacity(MAX_UDP_PACKET_SIZE),
+             silence: vec![0; FRAME_SAMPLES * channels],
+             active: None,
+         };
+@@ -421,10 +424,11 @@ impl VoiceTask {
+         if let Some(to) = plan.switch {
+             self.switched(to);
+         }
+-        match self.session.encode_ping(plan.timestamp) {
+-            Ok(datagram) => {
++        self.datagram_out.clear();
++        match self.session.encode_ping_into(plan.timestamp, &mut self.datagram_out) {
++            Ok(()) => {
+                 if let Some(udp) = &self.udp
+-                    && let Err(error) = udp.path.try_send(&datagram)
++                    && let Err(error) = udp.path.try_send(&self.datagram_out)
+                 {
+                     debug!(%error, "a UDP ping was not sent");
+                 }
+@@ -475,13 +479,13 @@ impl VoiceTask {
+             return;
+         };
+         let mut pong = None;
+-        match self.session.decode_packet_raw(&udp.rx[..len]) {
++        match self.session.decode_packet_raw_ref(&udp.rx[..len]) {
+             Ok(event) => {
+                 udp.resync.on_good(now);
+-                if let RawVoiceEvent::Ping { timestamp } = event {
++                if let RawVoiceEventRef::Ping { timestamp } = event {
+                     pong = Some(udp.policy.on_pong(timestamp, now));
+                 } else if let Some(raw) = &self.raw {
+-                    raw.sink.deliver(event);
++                    raw.sink.deliver_ref(event);
+                 }
+             }
+             Err(VoiceSessionError::Decrypt(_)) => {
+@@ -517,9 +521,9 @@ impl VoiceTask {
+         let Some(raw) = &self.raw else {
+             return;
+         };
+-        match self.session.decode_tunnel_packet_raw(packet) {
++        match self.session.decode_tunnel_packet_raw_ref(packet) {
+             Ok(event) => {
+-                raw.sink.deliver(event);
++                raw.sink.deliver_ref(event);
+             }
+             Err(error) => debug!(?error, len = packet.len(), "a tunnelled voice packet was not usable"),
+         }
+@@ -675,8 +679,15 @@ impl VoiceTask {
+         if self.transport == VoiceTransport::Udp
+             && let Some(udp) = &self.udp
+         {
+-            return match self.session.encode_audio_frame(pcm, TARGET_NORMAL, number, terminator) {
+-                Ok(datagram) => match udp.path.try_send(&datagram) {
++            self.datagram_out.clear();
++            return match self.session.encode_audio_frame_into(
++                pcm,
++                TARGET_NORMAL,
++                number,
++                terminator,
++                &mut self.datagram_out,
++            ) {
++                Ok(()) => match udp.path.try_send(&self.datagram_out) {
+                     Ok(()) => Sent::Queued,
+                     Err(error) => {
+                         debug!(%error, "a voice datagram was not sent");

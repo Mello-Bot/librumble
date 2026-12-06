@@ -601,8 +601,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     ///   voice to the client as well;
     /// - only UDP *audio* from the client sets the flag again; UDP pings do not.
     ///
-    /// Deciding *when* to tunnel instead of using UDP (`udp::UdpFallbackPolicy`) is the caller's job —
-    /// this only performs whichever transport it decides on.
+    /// Deciding *when* to tunnel instead of using UDP is the caller's job, with
+    /// [`TransportPolicy`](crate::transport::TransportPolicy); this only performs whichever transport it
+    /// decides on. While voice is on the tunnel, the policy also asks for a tunnelled ping at each keep-alive
+    /// tick ([`VoiceSession::encode_tunnel_ping_into`](crate::voice::VoiceSession::encode_tunnel_ping_into)),
+    /// so that the server tunnels its voice too.
     ///
     /// A payload above [`crate::tcp::PROTOCOL_MAX_PAYLOAD_LEN`] is refused with
     /// [`SendError::Rejected`] with [`LimitExceeded::FrameTooLarge`] and nothing is written.
