@@ -27,6 +27,10 @@ Suitable as the base of a long-running client or bot:
   connection dead at the fifth tick with four pings unanswered (`ping::KeepAlive`). An optional overall
   deadline caps every stage and the error still names the stage that timed out. The connection itself runs
   no timer; retrying and connection budgets stay with the caller.
+- The voice hot path can run without heap allocations: `VoiceSession::encode_audio_frame_into`,
+  `encode_ping_into`, `decode_packet_into`, `decode_packet_raw_ref` and their tunnel counterparts work in
+  buffers the caller reuses, also for rejected and malformed packets (proven by a counting-allocator test);
+  the owned-result functions allocate only what they return. The session's voice buffers are wiped on drop.
 - Secrets (passwords, tokens, voice keys) are redacted in `Debug` output.
 
 Opus is bound through the `opus` 0.4 crate over `opusic-sys`, which vendors and statically links libopus
