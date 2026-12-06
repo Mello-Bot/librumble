@@ -109,9 +109,11 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
+use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
@@ -257,6 +259,51 @@ pub fn classify_crypt_setup(
 /// driver loop, for the identical reason).
 pub fn build_resync_request() -> mumble_proto::tcp::CryptSetup {
     mumble_proto::tcp::CryptSetup::default()
+}
+
+/// Upstream's spacing of crypt-resync requests (`ServerHandler.cpp:276-277`): see [`ResyncRule`].
+pub const RESYNC_AFTER: Duration = Duration::from_secs(5);
+
+/// When a UDP datagram that does not decrypt asks the server to resynchronise, with
+/// [`build_resync_request`] (upstream's `udpReady`, `ServerHandler.cpp:275-283`): no datagram decrypted for
+/// more than [`RESYNC_AFTER`] **and** no request for more than [`RESYNC_AFTER`].
+///
+/// Both clocks start at [`ResyncRule::new`] (create it with the voice session), so nothing is requested in the
+/// first 5 s. Feed it from the UDP decode result:
+/// - `Err(VoiceSessionError::Decrypt(DecryptError::Rejected))` → [`ResyncRule::on_decrypt_failure`];
+/// - `Err(VoiceSessionError::Decrypt(DecryptError::TooShort))` → nothing: upstream drops a datagram that short
+///   before it decrypts, so it is neither a failure nor good;
+/// - `Ok(_)` or any other error (the datagram decrypted, then did not decode) → [`ResyncRule::on_decrypted`].
+///
+/// Tunnelled packets are never decrypted and never count. The rule does not reset on a server-initiated
+/// resync (upstream does not either). A plain value without I/O; every method takes the current instant.
+#[derive(Debug, Clone)]
+pub struct ResyncRule {
+    last_good: Instant,
+    last_request: Instant,
+}
+
+impl ResyncRule {
+    /// A rule for a voice session that starts at `now`.
+    pub fn new(now: Instant) -> Self {
+        Self { last_good: now, last_request: now }
+    }
+
+    /// A UDP datagram decrypted, whether or not it then decoded.
+    pub fn on_decrypted(&mut self, now: Instant) {
+        self.last_good = now;
+    }
+
+    /// A UDP datagram was rejected by the decryption. `true`: send [`build_resync_request`] now; the request
+    /// counts as sent from `now`.
+    pub fn on_decrypt_failure(&mut self, now: Instant) -> bool {
+        let due = now.saturating_duration_since(self.last_good) > RESYNC_AFTER
+            && now.saturating_duration_since(self.last_request) > RESYNC_AFTER;
+        if due {
+            self.last_request = now;
+        }
+        due
+    }
 }
 
 /// Builds the reply a client sends upon receiving `CryptSetupUpdate::UnexpectedShape` from the server:
@@ -832,6 +879,26 @@ impl VoiceSession {
     pub fn encode_ping_into(&mut self, timestamp: u64, out: &mut BytesMut) -> Result<(), VoiceSessionError> {
         self.plain_ping(timestamp);
         Ok(self.crypt.encrypt_into(&self.plain, out)?)
+    }
+
+    /// Appends one plaintext UDP-protobuf `Ping` in the session's wire format, for a TCP `UDPTunnel` message
+    /// (`Connection::send_udp_tunnel`). The transport policy asks for one while voice goes through the tunnel
+    /// ([`crate::transport::PingPlan::tunnel`]): Murmur decodes and drops it, but any tunnelled packet makes it
+    /// send this client's voice over TCP as well.
+    ///
+    /// The bytes appended are those of `udp::encode(&UdpMessage::Ping(..))`; the crypto state is not touched,
+    /// and nothing is allocated once `out` has room.
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceSessionError::LegacySendingNotSupported`] on a session negotiated as `Legacy`; `out` is then
+    /// unchanged.
+    pub fn encode_tunnel_ping_into(&self, timestamp: u64, out: &mut BytesMut) -> Result<(), VoiceSessionError> {
+        if self.format != WireFormat::Protobuf {
+            return Err(VoiceSessionError::LegacySendingNotSupported);
+        }
+        udp::encode_into(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp, ..Default::default() }), out);
+        Ok(())
     }
 
     /// Encodes the plaintext of one UDP ping datagram into `plain`.
@@ -2583,5 +2650,58 @@ mod tests {
             }
             other => panic!("expected Audio, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encode_tunnel_ping_into_matches_udp_encode() {
+        let (client, mut server) = session_pair(Some(&modern_server_version()));
+        let before = client.crypt_state().encrypt_iv();
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        client.encode_tunnel_ping_into(77, &mut out).unwrap();
+        let expected =
+            udp::encode(&udp::UdpMessage::Ping(mumble_proto::udp::Ping { timestamp: 77, ..Default::default() }));
+        assert_eq!(&out[..6], b"prefix");
+        assert_eq!(&out[6..], &expected[..]);
+        assert_eq!(client.crypt_state().encrypt_iv(), before);
+        assert_eq!(server.decode_tunnel_packet(&out[6..]).unwrap(), VoiceEvent::Ping { timestamp: 77 });
+
+        let (legacy, _server) = session_pair(Some(&ancient_server_version()));
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        let err = legacy.encode_tunnel_ping_into(77, &mut out).unwrap_err();
+        assert!(matches!(err, VoiceSessionError::LegacySendingNotSupported));
+        assert_eq!(&out[..], b"prefix");
+    }
+
+    fn secs(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn resync_waits_for_five_quiet_seconds() {
+        let start = Instant::now();
+        let mut rule = ResyncRule::new(start);
+        assert!(!rule.on_decrypt_failure(secs(start, 1_000)));
+        assert!(!rule.on_decrypt_failure(secs(start, 5_000)));
+        assert!(rule.on_decrypt_failure(secs(start, 5_001)));
+    }
+
+    #[test]
+    fn resync_requests_are_more_than_five_seconds_apart() {
+        let start = Instant::now();
+        let mut rule = ResyncRule::new(start);
+        assert!(rule.on_decrypt_failure(secs(start, 10_000)));
+        assert!(!rule.on_decrypt_failure(secs(start, 12_000)));
+        assert!(!rule.on_decrypt_failure(secs(start, 15_000)));
+        assert!(rule.on_decrypt_failure(secs(start, 15_001)));
+    }
+
+    #[test]
+    fn a_decrypted_datagram_postpones_the_resync() {
+        let start = Instant::now();
+        let mut rule = ResyncRule::new(start);
+        rule.on_decrypted(secs(start, 9_000));
+        assert!(!rule.on_decrypt_failure(secs(start, 10_000)));
+        assert!(!rule.on_decrypt_failure(secs(start, 14_000)));
+        assert!(rule.on_decrypt_failure(secs(start, 14_001)));
     }
 }
