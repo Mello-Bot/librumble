@@ -178,7 +178,7 @@ fn legacy_celt(sender_session: u64, frame_number: u64) -> Vec<u8> {
 /// The malformed corpus (plan §5.2, review R4-04/R4-10): plaintexts that authenticate (or arrive
 /// through the tunnel) but do not parse, one per error class, each with the number of allocations
 /// `decode_packet` made for it on the base code (`base`, including the plaintext `Vec` of the
-/// decryption) and makes after this work package (`after`).
+/// decryption; one less through the tunnel). After WP-L04 every one of them costs 0.
 struct Malformed {
     name: &'static str,
     plaintext: Vec<u8>,
@@ -230,7 +230,9 @@ fn malformed_corpus() -> Vec<Malformed> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Baseline (T1): the allocating API as it is
+// The allocating API: measured on the base code first (T1, the "base" in each name, recorded in
+// `porting/WP-L04.md`), now pinned at one allocation per packet for the owned result, and none
+// for a packet that yields no owned data (ping, rejection, malformed input)
 // ---------------------------------------------------------------------------------------------
 
 /// Asserts that every one of `rounds` calls of `f` makes exactly `expected` allocations.
@@ -269,15 +271,17 @@ fn baseline_counts_of_the_allocating_api() {
         rig.session.decode_packet(&p).unwrap();
     }
     let packets: Vec<_> = (0..ROUNDS).map(|_| next_audio(&mut rig, &[])).collect();
-    assert_each("decode_packet, audio", ROUNDS, 4, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
+    assert_each("decode_packet, audio (base: 4)", ROUNDS, 1, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
     let packets: Vec<_> = (0..ROUNDS).map(|_| next_audio(&mut rig, &[1.0, 2.0, 3.0])).collect();
-    assert_each("decode_packet, positional audio", ROUNDS, 5, |i| {
+    assert_each("decode_packet, positional audio (base: 5)", ROUNDS, 1, |i| {
         drop(rig.session.decode_packet(&packets[i]).unwrap())
     });
     let packets: Vec<_> = (0..ROUNDS).map(|_| next_audio(&mut rig, &[])).collect();
-    assert_each("decode_packet_raw, audio", ROUNDS, 3, |i| drop(rig.session.decode_packet_raw(&packets[i]).unwrap()));
+    assert_each("decode_packet_raw, audio (base: 3)", ROUNDS, 1, |i| {
+        drop(rig.session.decode_packet_raw(&packets[i]).unwrap())
+    });
     let packets: Vec<_> = (0..ROUNDS).map(|i| rig.server.encrypt(&ping_plaintext(i as u64)).unwrap()).collect();
-    assert_each("decode_packet, ping", ROUNDS, 1, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
+    assert_each("decode_packet, ping (base: 1)", ROUNDS, 0, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
 
     // Rejected packets.
     let mut tampered: Vec<_> = (0..ROUNDS).map(|_| next_audio(&mut rig, &[])).collect();
@@ -285,7 +289,7 @@ fn baseline_counts_of_the_allocating_api() {
         let last = p.len() - 1;
         p[last] ^= 1;
     }
-    assert_each("decode_packet, tag failure", ROUNDS, 1, |i| {
+    assert_each("decode_packet, tag failure (base: 1)", ROUNDS, 0, |i| {
         assert!(matches!(rig.session.decode_packet(&tampered[i]), Err(VoiceSessionError::Decrypt(_))));
     });
     let replay = next_audio(&mut rig, &[]);
@@ -296,21 +300,23 @@ fn baseline_counts_of_the_allocating_api() {
     // Authenticated but malformed, and the same as tunnel payloads.
     for m in malformed_corpus() {
         let packets: Vec<_> = (0..ROUNDS).map(|_| rig.server.encrypt(&m.plaintext).unwrap()).collect();
-        assert_each(m.name, ROUNDS, m.base, |i| {
+        let udp_name = format!("{} over UDP (base: {})", m.name, m.base);
+        assert_each(&udp_name, ROUNDS, 0, |i| {
             assert!(matches!(rig.session.decode_packet(&packets[i]), Err(VoiceSessionError::UnrecognizedPacket)));
         });
         // The tunnel has no decryption (no R1).
-        assert_each(m.name, ROUNDS, m.base - 1, |_| {
+        let tunnel_name = format!("{} through the tunnel (base: {})", m.name, m.base - 1);
+        assert_each(&tunnel_name, ROUNDS, 0, |_| {
             assert!(rig.session.decode_tunnel_packet(&m.plaintext).is_err());
         });
     }
 
     // Tunnel.
     let payload = relayed_audio(7, 1, &opus, &[]);
-    assert_each("decode_tunnel_packet_raw, audio", ROUNDS, 2, |_| {
+    assert_each("decode_tunnel_packet_raw, audio (base: 2)", ROUNDS, 1, |_| {
         drop(rig.session.decode_tunnel_packet_raw(&payload).unwrap())
     });
-    assert_each("decode_tunnel_packet, audio", ROUNDS, 3, |_| {
+    assert_each("decode_tunnel_packet, audio (base: 3)", ROUNDS, 1, |_| {
         drop(rig.session.decode_tunnel_packet(&payload).unwrap())
     });
 
@@ -319,8 +325,8 @@ fn baseline_counts_of_the_allocating_api() {
         (VoiceCryptState::new(&KEY, nonce(1), nonce(3)), VoiceCryptState::new(&KEY, nonce(3), nonce(1)));
     let plaintext = relayed_audio(7, 1, &opus, &[]);
     let packets: Vec<_> = (0..ROUNDS).map(|_| a.encrypt(&plaintext).unwrap()).collect();
-    assert_each("VoiceCryptState::encrypt", ROUNDS, 1, |_| drop(a.encrypt(&plaintext).unwrap()));
-    assert_each("VoiceCryptState::decrypt", ROUNDS, 1, |i| drop(b.decrypt(&packets[i]).unwrap()));
+    assert_each("VoiceCryptState::encrypt (base: 1)", ROUNDS, 1, |_| drop(a.encrypt(&plaintext).unwrap()));
+    assert_each("VoiceCryptState::decrypt (base: 1)", ROUNDS, 1, |i| drop(b.decrypt(&packets[i]).unwrap()));
 }
 
 #[cfg(feature = "legacy-udp")]
@@ -339,13 +345,17 @@ fn baseline_counts_of_the_legacy_decoders() {
         rig.session.decode_packet(&p).unwrap();
     }
     let packets: Vec<_> = (0..ROUNDS).map(|_| next(&mut rig)).collect();
-    assert_each("legacy decode_packet, Opus", ROUNDS, 4, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
+    assert_each("legacy decode_packet, Opus (base: 4)", ROUNDS, 1, |i| {
+        drop(rig.session.decode_packet(&packets[i]).unwrap())
+    });
     let packets: Vec<_> = (0..ROUNDS).map(|_| next(&mut rig)).collect();
-    assert_each("legacy decode_packet_raw, Opus", ROUNDS, 3, |i| {
+    assert_each("legacy decode_packet_raw, Opus (base: 3)", ROUNDS, 1, |i| {
         drop(rig.session.decode_packet_raw(&packets[i]).unwrap())
     });
     let packets: Vec<_> = (0..ROUNDS).map(|i| rig.server.encrypt(&legacy_celt(7, i as u64)).unwrap()).collect();
-    assert_each("legacy decode_packet, CELT", ROUNDS, 1, |i| drop(rig.session.decode_packet(&packets[i]).unwrap()));
+    assert_each("legacy decode_packet, CELT (base: 1)", ROUNDS, 0, |i| {
+        drop(rig.session.decode_packet(&packets[i]).unwrap())
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,6 +448,216 @@ fn udp_ping_send_allocates_nothing() {
         });
         if i >= WARM_UP {
             assert_eq!(n, 0, "ping {i}");
+        }
+    }
+}
+
+/// The receive stream of the steady-state tests: three senders interleaved (one of them sending
+/// positional audio, one sending stereo Opus), a ping every 7 packets, then the packets encrypted
+/// by the server and delivered with reordering: late, lost and duplicate packets.
+fn receive_stream(server: &mut VoiceCryptState, packets: usize) -> Vec<Vec<u8>> {
+    let mono = opus_packet(0.07);
+    let stereo = {
+        let mut encoder = Encoder::new(2, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
+        let pcm: Vec<i16> = sine(FRAME_20MS, 0.03).iter().flat_map(|&s| [s, s / 3]).collect();
+        let mut out = vec![0u8; 960];
+        let len = encoder.encode_i16(&pcm, &mut out).unwrap();
+        out.truncate(len);
+        out
+    };
+    let mut sent: Vec<Vec<u8>> = (0..packets)
+        .map(|i| {
+            let frame = (i / 3) as u64;
+            let plaintext = match (i % 7, i % 3) {
+                (6, _) => ping_plaintext(i as u64),
+                (_, 0) => relayed_audio(11, frame, &mono, &[]),
+                (_, 1) => relayed_audio(12, frame, &stereo, &[]),
+                _ => relayed_audio(13, frame, &mono, &[0.5, 1.5, -2.5]),
+            };
+            server.encrypt(&plaintext).unwrap()
+        })
+        .collect();
+    // Reordering: every 10th pair swapped (late), every 25th dropped (lost), every 40th repeated.
+    for i in (5..sent.len() - 1).step_by(10) {
+        sent.swap(i, i + 1);
+    }
+    let mut stream = Vec::new();
+    for (i, packet) in sent.into_iter().enumerate() {
+        if i % 25 == 24 {
+            continue;
+        }
+        if i % 40 == 39 {
+            stream.push(packet.clone());
+        }
+        stream.push(packet);
+    }
+    stream
+}
+
+#[test]
+fn udp_receive_allocates_nothing() {
+    for stereo in [false, true] {
+        let mut rig = rig(Some(&modern()), mono_encoder());
+        let channels = if stereo { 2 } else { 1 };
+        if stereo {
+            rig.session.set_decode_channels(mumble_client::voice::DecodeChannels::Stereo);
+        }
+        let stream = receive_stream(&mut rig.server, WARM_UP + MEASURED);
+        let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL * channels);
+        let (mut audio, mut pings, mut rejected) = (0, 0, 0);
+        for (i, packet) in stream.iter().enumerate() {
+            let (n, result) = count(|| {
+                pcm.clear();
+                rig.session.decode_packet_into(packet, &mut pcm)
+            });
+            match result {
+                Ok(mumble_client::voice::DecodedVoice::Audio { pcm_len, .. }) => {
+                    audio += 1;
+                    assert_eq!(pcm_len, FRAME_20MS * channels);
+                }
+                Ok(mumble_client::voice::DecodedVoice::Ping { .. }) => pings += 1,
+                #[cfg(feature = "legacy-udp")]
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(_) => rejected += 1,
+            }
+            if i >= WARM_UP {
+                assert_eq!(n, 0, "stereo {stereo}, packet {i}");
+            }
+        }
+        let crypt = rig.session.crypt_state();
+        assert!(audio > 800 && pings > 100 && rejected > 0, "audio {audio}, pings {pings}, rejected {rejected}");
+        assert!(crypt.late() > 0 && crypt.lost() > 0);
+    }
+}
+
+#[test]
+fn raw_receive_allocates_nothing() {
+    let mut rig = rig(Some(&modern()), mono_encoder());
+    let stream = receive_stream(&mut rig.server, WARM_UP + MEASURED);
+    let mut bytes_seen = 0;
+    for (i, packet) in stream.iter().enumerate() {
+        let (n, len) = count(|| match rig.session.decode_packet_raw_ref(packet) {
+            Ok(mumble_client::voice::RawVoiceEventRef::Audio { opus_data, .. }) => opus_data.len(),
+            _ => 0,
+        });
+        bytes_seen += len;
+        if i >= WARM_UP {
+            assert_eq!(n, 0, "packet {i}");
+        }
+    }
+    assert!(bytes_seen > 0);
+}
+
+#[test]
+fn tunnel_paths_allocate_nothing() {
+    let (mut sender, pcm_in) = sender(1, 40_000);
+    let mut receiver = rig(Some(&modern()), mono_encoder()).session;
+    let mut payload = bytes::BytesMut::new();
+    let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+    for i in 0..WARM_UP + MEASURED {
+        let (n, ()) = count(|| {
+            payload.clear();
+            sender.session.encode_tunnel_audio_frame_into(&pcm_in, 0, i as u64, false, &mut payload).unwrap();
+            pcm.clear();
+            receiver.decode_tunnel_packet_into(&payload, &mut pcm).unwrap();
+            let raw = receiver.decode_tunnel_packet_raw_ref(&payload).unwrap();
+            assert!(matches!(raw, mumble_client::voice::RawVoiceEventRef::Audio { .. }));
+        });
+        assert_eq!(pcm.len(), FRAME_20MS);
+        if i >= WARM_UP {
+            assert_eq!(n, 0, "frame {i}");
+        }
+    }
+}
+
+#[test]
+fn rejected_and_malformed_packets_allocate_nothing() {
+    let mut rig = rig(Some(&modern()), mono_encoder());
+    let opus = opus_packet(0.07);
+    let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+    let good = rig.server.encrypt(&relayed_audio(7, 1, &opus, &[])).unwrap();
+    rig.session.decode_packet_into(&good, &mut pcm).unwrap();
+
+    pcm.clear();
+
+    // Too short, duplicate, tag failure, too far out of order (nonce-rejected).
+    let mut tampered = rig.server.encrypt(&relayed_audio(7, 2, &opus, &[])).unwrap();
+    tampered[10] ^= 1;
+    let far = (0..200).map(|_| rig.server.encrypt(&relayed_audio(7, 3, &opus, &[])).unwrap()).last().unwrap();
+    let good_before = rig.session.crypt_state().good();
+    for packet in [&[1u8, 2][..], &good, &tampered, &far] {
+        let (n, ()) = count(|| {
+            assert!(rig.session.decode_packet_into(packet, &mut pcm).is_err());
+            assert!(rig.session.decode_packet_raw_ref(packet).is_err());
+        });
+        assert_eq!(n, 0);
+    }
+    assert_eq!(rig.session.crypt_state().good(), good_before);
+
+    // The malformed corpus, authenticated over UDP and as tunnel payloads.
+    for m in malformed_corpus() {
+        let packets: Vec<_> = (0..2).map(|_| rig.server.encrypt(&m.plaintext).unwrap()).collect();
+        let (n, ()) = count(|| {
+            assert!(rig.session.decode_packet_into(&packets[0], &mut pcm).is_err());
+            assert!(rig.session.decode_packet_raw_ref(&packets[1]).is_err());
+            assert!(rig.session.decode_tunnel_packet_into(&m.plaintext, &mut pcm).is_err());
+            assert!(rig.session.decode_tunnel_packet_raw_ref(&m.plaintext).is_err());
+        });
+        assert_eq!(n, 0, "{}", m.name);
+    }
+    assert!(pcm.is_empty());
+}
+
+#[cfg(feature = "legacy-udp")]
+#[test]
+fn legacy_receive_allocates_nothing() {
+    let mut rig = rig(Some(&ancient()), mono_encoder());
+    let opus = opus_packet(0.07);
+    let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+    for i in 0..WARM_UP + MEASURED {
+        let plaintext = if i % 5 == 4 { legacy_celt(8, i as u64) } else { legacy_opus(8, i as u64, &opus) };
+        let packet = rig.server.encrypt(&plaintext).unwrap();
+        let packet2 = rig.server.encrypt(&plaintext).unwrap();
+        let (n, ()) = count(|| {
+            pcm.clear();
+            rig.session.decode_packet_into(&packet, &mut pcm).unwrap();
+            rig.session.decode_packet_raw_ref(&packet2).unwrap();
+        });
+        if i >= WARM_UP {
+            assert_eq!(n, 0, "packet {i}");
+        }
+    }
+}
+
+#[test]
+fn a_new_sender_costs_at_most_one() {
+    let mut rig = rig(Some(&modern()), mono_encoder());
+    let opus = opus_packet(0.07);
+    let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+    let mut frame = 0;
+    let mut deliver = |rig: &mut Rig, sender: u32| {
+        frame += 1;
+        let packet = rig.server.encrypt(&relayed_audio(sender, frame, &opus, &[])).unwrap();
+        count(|| {
+            pcm.clear();
+            rig.session.decode_packet_into(&packet, &mut pcm).unwrap();
+        })
+        .0
+    };
+    for sender in 1..=3 {
+        for _ in 0..5 {
+            deliver(&mut rig, sender);
+        }
+    }
+    for new in 4..=8 {
+        let first = deliver(&mut rig, new);
+        // The decoder map's growth (hashbrown grows only at some sizes); the decoder itself is
+        // created by libopus in C, outside this count.
+        assert!(first <= 1, "first packet of sender {new}: {first}");
+        for round in 0..20 {
+            for sender in 1..=new {
+                assert_eq!(deliver(&mut rig, sender), 0, "sender {sender}, round {round}, after {new} appeared");
+            }
         }
     }
 }

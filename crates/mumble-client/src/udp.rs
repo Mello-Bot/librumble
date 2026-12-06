@@ -10,7 +10,6 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message as _;
 
-#[allow(dead_code)] // Until `voice` uses it (WP-L04 T4/T5, same series of commits).
 pub(crate) mod borrowed;
 #[cfg(feature = "legacy-udp")]
 pub mod legacy;

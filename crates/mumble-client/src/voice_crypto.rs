@@ -517,6 +517,18 @@ pub(crate) mod tests {
         Ok(plaintext)
     }
 
+    /// Encrypts like [`VoiceCryptState::encrypt`] without its size limit, as a peer that ignores the
+    /// protocol maximum would (decryption has no upper bound).
+    pub(crate) fn encrypt_oversize(state: &mut VoiceCryptState, plaintext: &[u8]) -> Vec<u8> {
+        ripple_increment(&mut state.encrypt_nonce);
+        let mut packet = vec![0u8; WIRE_HEADER_LEN + plaintext.len()];
+        let mut tag = [0u8; TAG_SIZE];
+        state.encrypt.encrypt(&state.encrypt_nonce, plaintext, &mut packet[WIRE_HEADER_LEN..], &mut tag);
+        packet[0] = state.encrypt_nonce[0];
+        packet[1..WIRE_HEADER_LEN].copy_from_slice(&tag[..3]);
+        packet
+    }
+
     /// Everything a decrypt can change, for comparing twin states.
     fn observable(state: &VoiceCryptState) -> ([u8; NONCE_SIZE], [u8; NONCE_SIZE], [u8; 256], [u32; 4]) {
         (

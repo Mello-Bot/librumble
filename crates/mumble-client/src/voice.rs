@@ -377,6 +377,107 @@ pub enum VoiceEvent {
     },
 }
 
+/// The largest number of samples per channel one Opus packet decodes to (120 ms at 48 kHz). A PCM
+/// buffer with room for this many samples times the channel count
+/// ([`VoiceSession::decode_channels`]) never grows in [`VoiceSession::decode_packet_into`] and
+/// [`VoiceSession::decode_tunnel_packet_into`].
+pub const MAX_FRAME_SAMPLES_PER_CHANNEL: usize = MAX_OPUS_FRAME_SAMPLES;
+
+/// One received voice-channel event whose PCM went into the caller's buffer: the result of
+/// [`VoiceSession::decode_packet_into`] and [`VoiceSession::decode_tunnel_packet_into`], with the
+/// same variants as [`VoiceEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedVoice {
+    /// An audio frame; its PCM was appended to the caller's buffer.
+    Audio {
+        /// The speaker's session, filled in by the server when relaying.
+        sender_session: u32,
+        /// Sequence number of the frame.
+        frame_number: u64,
+        /// The context the audio was sent in: 0 normal speech, 1 shout, 2 whisper, 3 channel listener.
+        context: u32,
+        /// Number of `i16` values appended, interleaved per [`VoiceSession::decode_channels`]
+        /// (divide by the channel count for samples per channel).
+        pcm_len: usize,
+        /// Whether this frame ends the transmission.
+        is_terminator: bool,
+    },
+    /// A UDP-format ping; nothing was appended.
+    Ping {
+        /// The timestamp the peer put in the ping.
+        timestamp: u64,
+    },
+    /// A legacy voice packet with a codec that is never decoded, see
+    /// [`VoiceEvent::UnsupportedLegacyCodec`]; nothing was appended.
+    #[cfg(feature = "legacy-udp")]
+    UnsupportedLegacyCodec {
+        /// The speaker's session.
+        sender_session: u32,
+        /// Sequence number of the frame.
+        frame_number: u64,
+        /// The codec the packet carries.
+        codec: udp::legacy::LegacyVoiceCodec,
+    },
+}
+
+/// [`RawVoiceEvent`] with the Opus payload borrowed instead of owned: the result of
+/// [`VoiceSession::decode_packet_raw_ref`] (borrowing the session's plaintext buffer) and
+/// [`VoiceSession::decode_tunnel_packet_raw_ref`] (borrowing the caller's payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawVoiceEventRef<'a> {
+    /// An audio frame with its still-encoded Opus payload.
+    Audio {
+        /// The speaker's session, filled in by the server when relaying.
+        sender_session: u32,
+        /// Sequence number of the frame.
+        frame_number: u64,
+        /// The context the audio was sent in: 0 normal speech, 1 shout, 2 whisper, 3 channel listener.
+        context: u32,
+        /// One Opus packet, exactly as received.
+        opus_data: &'a [u8],
+        /// Whether this frame ends the transmission.
+        is_terminator: bool,
+    },
+    /// A UDP-format ping.
+    Ping {
+        /// The timestamp the peer put in the ping.
+        timestamp: u64,
+    },
+    /// A legacy voice packet tagged with a codec that is never decoded, see
+    /// [`VoiceEvent::UnsupportedLegacyCodec`].
+    #[cfg(feature = "legacy-udp")]
+    UnsupportedLegacyCodec {
+        /// The speaker's session.
+        sender_session: u32,
+        /// Sequence number of the frame.
+        frame_number: u64,
+        /// The codec the packet carries.
+        codec: udp::legacy::LegacyVoiceCodec,
+    },
+}
+
+impl From<RawVoiceEventRef<'_>> for RawVoiceEvent {
+    /// Copies the Opus payload into an owned `Vec` (one allocation for an audio event).
+    fn from(event: RawVoiceEventRef<'_>) -> Self {
+        match event {
+            RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
+                RawVoiceEvent::Audio {
+                    sender_session,
+                    frame_number,
+                    context,
+                    opus_data: opus_data.to_vec(),
+                    is_terminator,
+                }
+            }
+            RawVoiceEventRef::Ping { timestamp } => RawVoiceEvent::Ping { timestamp },
+            #[cfg(feature = "legacy-udp")]
+            RawVoiceEventRef::UnsupportedLegacyCodec { sender_session, frame_number, codec } => {
+                RawVoiceEvent::UnsupportedLegacyCodec { sender_session, frame_number, codec }
+            }
+        }
+    }
+}
+
 /// A client-side voice pipeline: one OCB2 crypto session (`voice_crypto::VoiceCryptState`), this
 /// client's own Opus encoder, and one Opus decoder per remote sender (`sender_session`) — decoder
 /// state (packet-loss-concealment continuity) must not be shared across independent senders' audio
@@ -685,24 +786,33 @@ impl VoiceSession {
     ///
     /// A `Message::UdpTunnel` payload is plaintext and must go through [`Self::decode_tunnel_packet`]
     /// instead.
+    ///
+    /// Allocates the returned PCM `Vec` (one allocation per audio packet);
+    /// [`Self::decode_packet_into`] appends to a reused buffer instead.
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
-        let raw = self.decode_packet_raw(packet)?;
-        self.decode_raw_event(raw)
+        let mut pcm = Vec::new();
+        let decoded = self.decode_packet_into(packet, &mut pcm)?;
+        Ok(voice_event(decoded, pcm))
     }
 
-    /// Runs the Opus decode of an already parsed event.
-    fn decode_raw_event(&mut self, raw: RawVoiceEvent) -> Result<VoiceEvent, VoiceSessionError> {
-        match raw {
-            RawVoiceEvent::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
-                let pcm = self.decode_opus_payload(sender_session, &opus_data)?;
-                Ok(VoiceEvent::Audio { sender_session, frame_number, context, pcm, is_terminator })
-            }
-            RawVoiceEvent::Ping { timestamp } => Ok(VoiceEvent::Ping { timestamp }),
-            #[cfg(feature = "legacy-udp")]
-            RawVoiceEvent::UnsupportedLegacyCodec { sender_session, frame_number, codec } => {
-                Ok(VoiceEvent::UnsupportedLegacyCodec { sender_session, frame_number, codec })
-            }
-        }
+    /// [`Self::decode_packet`] with the PCM appended to `pcm` instead of returned: decrypts, parses
+    /// and decodes without allocating, once `pcm` has room for
+    /// [`MAX_FRAME_SAMPLES_PER_CHANNEL`] × the channel count more samples (and after the first
+    /// packet of each sender, which creates its Opus decoder).
+    ///
+    /// The metadata comes back as [`DecodedVoice`]; for an audio packet, `pcm_len` values were
+    /// appended. A caller that `clear()`s one buffer per packet (or moves the PCM out and reuses
+    /// pooled buffers of that capacity) allocates nothing in steady state. The appended samples are
+    /// plain voice: the buffer is the caller's to clear.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_packet`]. On error, and for a ping or an unsupported legacy codec, `pcm` is
+    /// unchanged. The crypto counters move exactly as in [`Self::decode_packet`].
+    pub fn decode_packet_into(&mut self, packet: &[u8], pcm: &mut Vec<i16>) -> Result<DecodedVoice, VoiceSessionError> {
+        self.decrypt_to_plain(packet)?;
+        let event = parse_plaintext_ref(self.format, &self.plain)?;
+        decode_event(&mut self.decoders, self.decode_channels, &mut self.opus_decode_scratch, event, pcm)
     }
 
     /// Like [`Self::decode_packet`] but stops before the Opus decode: decrypts, dispatches on the wire
@@ -711,11 +821,39 @@ impl VoiceSession {
     /// For a caller that does not consume audio but still has to process UDP packets (pings, and the
     /// crypto counters feeding its `Ping` statistics) without paying an Opus decode per packet per
     /// speaker. No per-sender decoder is created. The crypto session is advanced exactly as
-    /// [`Self::decode_packet`] does, so `good`/`late`/`lost` stay accurate. The Opus payload is moved out
-    /// of the parsed protobuf message without a further copy.
+    /// [`Self::decode_packet`] does, so `good`/`late`/`lost` stay accurate.
+    ///
+    /// Allocates the returned Opus payload (one allocation per audio packet);
+    /// [`Self::decode_packet_raw_ref`] borrows it instead.
     pub fn decode_packet_raw(&mut self, packet: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
-        let plaintext = self.crypt.decrypt(packet)?;
-        self.parse_plaintext(&plaintext)
+        self.decode_packet_raw_ref(packet).map(RawVoiceEvent::from)
+    }
+
+    /// [`Self::decode_packet_raw`] without allocating: the Opus payload of the returned event
+    /// borrows the session's plaintext buffer, so the event borrows the session until it is
+    /// dropped. Copy what must outlive it (for example `Bytes::copy_from_slice(opus_data)` for the
+    /// senders the caller wants) before the next call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_packet_raw`]; the crypto counters move exactly as there, including for an
+    /// authenticated packet that does not parse.
+    pub fn decode_packet_raw_ref(&mut self, packet: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
+        self.decrypt_to_plain(packet)?;
+        parse_plaintext_ref(self.format, &self.plain)
+    }
+
+    /// Decrypts `packet` into the session's plaintext buffer, which grows only by replacement and
+    /// is asked for only once the packet passed the nonce checks.
+    fn decrypt_to_plain(&mut self, packet: &[u8]) -> Result<(), VoiceSessionError> {
+        let plain = &mut self.plain;
+        self.crypt.decrypt_with(packet, move |n| {
+            grow_by_replacement(plain, n);
+            plain.clear();
+            plain.resize(n, 0); // within the capacity: no reallocation
+            plain.as_mut_slice()
+        })?;
+        Ok(())
     }
 
     /// Parses a `Message::UdpTunnel` payload (plaintext) without decoding Opus; the tunnel counterpart of
@@ -729,31 +867,54 @@ impl VoiceSession {
     /// pings that arrive through the tunnel (`ServerHandler.cpp:680-683`); a consumer that wants to match
     /// it can drop them.
     ///
+    /// Allocates the returned Opus payload; [`Self::decode_tunnel_packet_raw_ref`] borrows it instead.
+    ///
     /// # Errors
     ///
     /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, does not parse, or is an
     /// `Audio` without Opus data.
     pub fn decode_tunnel_packet_raw(&self, payload: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
-        if payload.len() <= 1 {
-            return Err(VoiceSessionError::UnrecognizedPacket);
-        }
-        let event = self.parse_plaintext(payload)?;
-        if self.format == WireFormat::Protobuf {
-            if let RawVoiceEvent::Audio { opus_data, .. } = &event {
-                if opus_data.is_empty() {
-                    return Err(VoiceSessionError::UnrecognizedPacket);
-                }
-            }
-        }
-        Ok(event)
+        self.decode_tunnel_packet_raw_ref(payload).map(RawVoiceEvent::from)
+    }
+
+    /// [`Self::decode_tunnel_packet_raw`] without allocating: the Opus payload of the returned event
+    /// borrows `payload`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_tunnel_packet_raw`].
+    pub fn decode_tunnel_packet_raw_ref<'a>(
+        &self,
+        payload: &'a [u8],
+    ) -> Result<RawVoiceEventRef<'a>, VoiceSessionError> {
+        tunnel_event(self.format, payload)
     }
 
     /// Like [`Self::decode_tunnel_packet_raw`] with the per-sender Opus decode of
     /// [`Self::decode_packet`], for a client that plays the audio. A tunnelled ping is reported as
     /// [`VoiceEvent::Ping`], as the raw variant does.
+    ///
+    /// Allocates the returned PCM; [`Self::decode_tunnel_packet_into`] appends to a reused buffer.
     pub fn decode_tunnel_packet(&mut self, payload: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
-        let raw = self.decode_tunnel_packet_raw(payload)?;
-        self.decode_raw_event(raw)
+        let mut pcm = Vec::new();
+        let decoded = self.decode_tunnel_packet_into(payload, &mut pcm)?;
+        Ok(voice_event(decoded, pcm))
+    }
+
+    /// [`Self::decode_tunnel_packet`] with the PCM appended to `pcm`, without allocating (see
+    /// [`Self::decode_packet_into`] for the buffer sizing and reuse).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_tunnel_packet`]. On error, and for a ping or an unsupported legacy codec,
+    /// `pcm` is unchanged.
+    pub fn decode_tunnel_packet_into(
+        &mut self,
+        payload: &[u8],
+        pcm: &mut Vec<i16>,
+    ) -> Result<DecodedVoice, VoiceSessionError> {
+        let event = tunnel_event(self.format, payload)?;
+        decode_event(&mut self.decoders, self.decode_channels, &mut self.opus_decode_scratch, event, pcm)
     }
 
     /// Drops the Opus decoder of `sender_session`, so the next packet from that session starts from a
@@ -784,47 +945,112 @@ impl VoiceSession {
         }
     }
 
+    /// The UDP dispatch with an owned result, kept for the existing tests that call it.
+    #[cfg(test)]
     fn parse_plaintext(&self, plaintext: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
-        // Upstream's own carve-out (`MumbleProtocol.cpp:614-624`): a protobuf-tagged Ping is
-        // recognized regardless of the negotiated mode, since ping probing can arrive in the new
-        // format even before/around version negotiation settling.
-        if plaintext.first() == Some(&(udp::UdpMessageType::Ping as u8)) {
-            if let Ok(udp::UdpMessage::Ping(ping)) = udp::decode(plaintext) {
-                return Ok(RawVoiceEvent::Ping { timestamp: ping.timestamp });
-            }
-        }
-
-        match self.format {
-            WireFormat::Protobuf => match udp::decode(plaintext) {
-                Ok(udp::UdpMessage::Ping(ping)) => Ok(RawVoiceEvent::Ping { timestamp: ping.timestamp }),
-                Ok(udp::UdpMessage::Audio(audio)) => Ok(raw_protobuf_audio(audio)),
-                Err(_) => Err(VoiceSessionError::UnrecognizedPacket),
-            },
-            WireFormat::Legacy => parse_legacy_format(plaintext),
-        }
-    }
-
-    /// Lazily creates and reuses one `Decoder` per `sender_session` (with
-    /// [`Self::decode_channels`] channels, independent of what channel count this session's own
-    /// *encoder* uses for outgoing audio), then decodes `opus_data` through it.
-    fn decode_opus_payload(&mut self, sender_session: u32, opus_data: &[u8]) -> Result<Vec<i16>, VoiceSessionError> {
-        let channels = self.decode_channels.count();
-        let decoder = match self.decoders.entry(sender_session) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            // `count()` is 1 or 2, so the narrowing is lossless.
-            Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
-        };
-
-        // Created for two channels, so this never grows; `decode_i16` is given the room of the
-        // session's channel count, as before.
-        let room = MAX_OPUS_FRAME_SAMPLES * channels;
-        let samples = decoder.decode_i16(opus_data, &mut self.opus_decode_scratch[..room], false)?;
-        // `decode_i16` returns samples *per channel*; the interleaved PCM holds `channels` times that.
-        Ok(self.opus_decode_scratch[..samples * channels].to_vec())
+        parse_plaintext_ref(self.format, plaintext).map(RawVoiceEvent::from)
     }
 }
 
-fn raw_protobuf_audio(audio: mumble_proto::udp::Audio) -> RawVoiceEvent {
+/// The owned event of a [`DecodedVoice`] whose PCM is `pcm`.
+fn voice_event(decoded: DecodedVoice, pcm: Vec<i16>) -> VoiceEvent {
+    match decoded {
+        DecodedVoice::Audio { sender_session, frame_number, context, is_terminator, .. } => {
+            VoiceEvent::Audio { sender_session, frame_number, context, pcm, is_terminator }
+        }
+        DecodedVoice::Ping { timestamp } => VoiceEvent::Ping { timestamp },
+        #[cfg(feature = "legacy-udp")]
+        DecodedVoice::UnsupportedLegacyCodec { sender_session, frame_number, codec } => {
+            VoiceEvent::UnsupportedLegacyCodec { sender_session, frame_number, codec }
+        }
+    }
+}
+
+/// The tunnel's parse: the UDP dispatch plus the stricter checks of
+/// [`VoiceSession::decode_tunnel_packet_raw`].
+fn tunnel_event(format: WireFormat, payload: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
+    if payload.len() <= 1 {
+        return Err(VoiceSessionError::UnrecognizedPacket);
+    }
+    let event = parse_plaintext_ref(format, payload)?;
+    if format == WireFormat::Protobuf {
+        if let RawVoiceEventRef::Audio { opus_data: [], .. } = event {
+            return Err(VoiceSessionError::UnrecognizedPacket);
+        }
+    }
+    Ok(event)
+}
+
+/// Dispatches a decrypted (or tunnelled) plaintext on the session's wire format, borrowing the Opus
+/// payload. Allocates nothing, on success or on error.
+fn parse_plaintext_ref(format: WireFormat, plaintext: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
+    // Upstream's own carve-out (`MumbleProtocol.cpp:614-624`): a protobuf-tagged Ping is
+    // recognized regardless of the negotiated mode, since ping probing can arrive in the new
+    // format even before/around version negotiation settling.
+    if let Some((&type_byte, rest)) = plaintext.split_first() {
+        if type_byte == udp::UdpMessageType::Ping as u8 {
+            if let Ok(ping) = udp::borrowed::decode_ping(rest) {
+                return Ok(RawVoiceEventRef::Ping { timestamp: ping.timestamp });
+            }
+        }
+    }
+
+    match format {
+        WireFormat::Protobuf => {
+            match plaintext.split_first().map(|(&t, rest)| (udp::UdpMessageType::try_from(t), rest)) {
+                Some((Ok(udp::UdpMessageType::Ping), rest)) => udp::borrowed::decode_ping(rest)
+                    .map(|ping| RawVoiceEventRef::Ping { timestamp: ping.timestamp })
+                    .map_err(|_| VoiceSessionError::UnrecognizedPacket),
+                Some((Ok(udp::UdpMessageType::Audio), rest)) => udp::borrowed::decode_audio_ref(rest)
+                    .map(raw_protobuf_audio)
+                    .map_err(|_| VoiceSessionError::UnrecognizedPacket),
+                Some((Err(_), _)) | None => Err(VoiceSessionError::UnrecognizedPacket),
+            }
+        }
+        WireFormat::Legacy => parse_legacy_format(plaintext),
+    }
+}
+
+/// Decodes the Opus payload of an audio event through its sender's decoder (created on first use,
+/// with `channels` channels, independent of the channel count of the session's own encoder) into
+/// `scratch`, then appends the PCM to `pcm` with one `extend_from_slice`. Free over the session's
+/// fields so that the event may borrow the session's plaintext buffer meanwhile.
+fn decode_event(
+    decoders: &mut HashMap<u32, Decoder>,
+    channels: DecodeChannels,
+    scratch: &mut Zeroizing<Vec<i16>>,
+    event: RawVoiceEventRef<'_>,
+    pcm: &mut Vec<i16>,
+) -> Result<DecodedVoice, VoiceSessionError> {
+    match event {
+        RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
+            let channels = channels.count();
+            let decoder = match decoders.entry(sender_session) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                // `count()` is 1 or 2, so the narrowing is lossless.
+                Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
+            };
+            // The scratch is created for two channels, so this replacement never happens in practice;
+            // `decode_i16` is given the room of the session's channel count.
+            let room = MAX_OPUS_FRAME_SAMPLES * channels;
+            if scratch.len() < room {
+                *scratch = Zeroizing::new(vec![0; room]);
+            }
+            // `decode_i16` returns samples *per channel*; the interleaved PCM holds `channels` times that.
+            let samples = decoder.decode_i16(opus_data, &mut scratch[..room], false)?;
+            let pcm_len = samples * channels;
+            pcm.extend_from_slice(&scratch[..pcm_len]);
+            Ok(DecodedVoice::Audio { sender_session, frame_number, context, pcm_len, is_terminator })
+        }
+        RawVoiceEventRef::Ping { timestamp } => Ok(DecodedVoice::Ping { timestamp }),
+        #[cfg(feature = "legacy-udp")]
+        RawVoiceEventRef::UnsupportedLegacyCodec { sender_session, frame_number, codec } => {
+            Ok(DecodedVoice::UnsupportedLegacyCodec { sender_session, frame_number, codec })
+        }
+    }
+}
+
+fn raw_protobuf_audio(audio: udp::borrowed::AudioRef<'_>) -> RawVoiceEventRef<'_> {
     let context = match audio.header {
         Some(mumble_proto::udp::audio::Header::Context(c)) => c,
         // A server shouldn't send `Target` (that's the client->server direction's field), but
@@ -832,7 +1058,7 @@ fn raw_protobuf_audio(audio: mumble_proto::udp::Audio) -> RawVoiceEvent {
         Some(mumble_proto::udp::audio::Header::Target(t)) => t,
         None => 0,
     };
-    RawVoiceEvent::Audio {
+    RawVoiceEventRef::Audio {
         sender_session: audio.sender_session,
         frame_number: audio.frame_number,
         context,
@@ -842,14 +1068,14 @@ fn raw_protobuf_audio(audio: mumble_proto::udp::Audio) -> RawVoiceEvent {
 }
 
 #[cfg(feature = "legacy-udp")]
-fn parse_legacy_format(plaintext: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
+fn parse_legacy_format(plaintext: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
     if let Some(legacy_ping) = udp::legacy::parse_legacy_ping(plaintext) {
         let timestamp = match legacy_ping {
             udp::legacy::LegacyPing::Short { timestamp, .. } | udp::legacy::LegacyPing::Full { timestamp, .. } => {
                 timestamp
             }
         };
-        return Ok(RawVoiceEvent::Ping { timestamp });
+        return Ok(RawVoiceEventRef::Ping { timestamp });
     }
 
     let (header, mut reader) =
@@ -859,16 +1085,16 @@ fn parse_legacy_format(plaintext: &[u8]) -> Result<RawVoiceEvent, VoiceSessionEr
     match header.codec {
         udp::legacy::LegacyVoiceCodec::Opus => {
             let (payload, is_last_frame) =
-                udp::legacy::parse_opus_frame(&mut reader).map_err(|_| VoiceSessionError::UnrecognizedPacket)?;
-            Ok(RawVoiceEvent::Audio {
+                udp::legacy::parse_opus_frame_ref(&mut reader).map_err(|_| VoiceSessionError::UnrecognizedPacket)?;
+            Ok(RawVoiceEventRef::Audio {
                 sender_session,
                 frame_number: header.frame_number,
                 context: header.target_or_context as u32,
-                opus_data: payload.to_vec(),
+                opus_data: payload,
                 is_terminator: is_last_frame,
             })
         }
-        other => Ok(RawVoiceEvent::UnsupportedLegacyCodec {
+        other => Ok(RawVoiceEventRef::UnsupportedLegacyCodec {
             sender_session,
             frame_number: header.frame_number,
             codec: other,
@@ -877,7 +1103,7 @@ fn parse_legacy_format(plaintext: &[u8]) -> Result<RawVoiceEvent, VoiceSessionEr
 }
 
 #[cfg(not(feature = "legacy-udp"))]
-fn parse_legacy_format(_plaintext: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
+fn parse_legacy_format(_plaintext: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
     Err(VoiceSessionError::UnrecognizedPacket)
 }
 
@@ -1382,6 +1608,183 @@ mod tests {
     fn voice_session_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<VoiceSession>();
+    }
+
+    /// The `VoiceEvent` of a `DecodedVoice` plus the PCM it appended.
+    fn as_event(
+        decoded: Result<DecodedVoice, VoiceSessionError>,
+        pcm: &[i16],
+    ) -> Result<VoiceEvent, VoiceSessionError> {
+        decoded.map(|d| {
+            if let DecodedVoice::Audio { pcm_len, .. } = d {
+                assert_eq!(pcm_len, pcm.len());
+            } else {
+                assert!(pcm.is_empty());
+            }
+            voice_event(d, pcm.to_vec())
+        })
+    }
+
+    #[test]
+    fn decode_packet_into_matches_decode_packet() {
+        for stereo in [false, true] {
+            let (mut server, mut a) = session_pair(Some(&modern_server_version()));
+            let (_, mut b) = session_pair(Some(&modern_server_version()));
+            if stereo {
+                a.set_decode_channels(DecodeChannels::Stereo);
+                b.set_decode_channels(DecodeChannels::Stereo);
+            }
+            let plaintexts = receive_scenario();
+            let packets: Vec<Vec<u8>> = plaintexts.iter().map(|p| server.crypt.encrypt(p).unwrap()).collect();
+            let mut pcm = Vec::with_capacity(MAX_FRAME_SAMPLES_PER_CHANNEL * 2);
+            let mut audio = 0;
+            for &i in &delivery(packets.len()) {
+                pcm.clear();
+                let ours = as_event(a.decode_packet_into(&packets[i], &mut pcm), &pcm);
+                let reference = reference_decode_packet(&mut b, &packets[i]);
+                assert!(same_result(&ours, &reference), "packet {i}: {ours:?} vs {reference:?}");
+                assert_eq!(counters(&a), counters(&b));
+                audio += usize::from(matches!(ours, Ok(VoiceEvent::Audio { .. })));
+                pcm.clear();
+                let ours = as_event(a.decode_tunnel_packet_into(&plaintexts[i], &mut pcm), &pcm);
+                let reference = reference_decode_tunnel_packet(&mut b, &plaintexts[i]);
+                assert!(same_result(&ours, &reference), "tunnel {i}: {ours:?} vs {reference:?}");
+            }
+            assert!(audio > 70, "the scenario decodes audio");
+        }
+    }
+
+    #[test]
+    fn decode_into_leaves_pcm_unchanged_on_error_and_for_pings() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        let mut pcm = vec![7i16; 5];
+        let mut tampered = relayed_audio_packet(&mut client, 3, 1, &opus_packet(1));
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(server.decode_packet_into(&tampered, &mut pcm).is_err());
+        let garbage = relayed_audio_packet(&mut client, 3, 2, &[0xFF, 0xFF, 0xFF]);
+        assert!(matches!(server.decode_packet_into(&garbage, &mut pcm), Err(VoiceSessionError::Opus(_))));
+        let ping = client.encode_ping(5).unwrap();
+        assert_eq!(server.decode_packet_into(&ping, &mut pcm).unwrap(), DecodedVoice::Ping { timestamp: 5 });
+        assert!(server.decode_tunnel_packet_into(&[0, 0x07], &mut pcm).is_err());
+        assert_eq!(pcm, vec![7i16; 5]);
+
+        // And a good packet appends after the existing content.
+        let good = relayed_audio_packet(&mut client, 3, 3, &opus_packet(1));
+        let decoded = server.decode_packet_into(&good, &mut pcm).unwrap();
+        assert!(matches!(decoded, DecodedVoice::Audio { pcm_len: FRAME_SAMPLES, sender_session: 3, .. }));
+        assert_eq!(&pcm[..5], &[7i16; 5]);
+        assert_eq!(pcm.len(), 5 + FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn raw_ref_matches_raw() {
+        let plaintexts = receive_scenario();
+        let (mut server, mut a) = session_pair(Some(&modern_server_version()));
+        let (_, mut b) = session_pair(Some(&modern_server_version()));
+        let packets: Vec<Vec<u8>> = plaintexts.iter().map(|p| server.crypt.encrypt(p).unwrap()).collect();
+        for &i in &delivery(packets.len()) {
+            let ours = a.decode_packet_raw_ref(&packets[i]).map(RawVoiceEvent::from);
+            let reference = reference_decode_packet_raw(&mut b, &packets[i]);
+            assert!(same_result(&ours, &reference), "packet {i}");
+            assert_eq!(counters(&a), counters(&b));
+            let ours = a.decode_tunnel_packet_raw_ref(&plaintexts[i]).map(RawVoiceEvent::from);
+            let reference = reference_decode_tunnel_packet_raw(&b, &plaintexts[i]);
+            assert!(same_result(&ours, &reference), "tunnel {i}");
+        }
+        #[cfg(feature = "legacy-udp")]
+        {
+            let (mut server, mut a) = session_pair(Some(&ancient_server_version()));
+            let (_, mut b) = session_pair(Some(&ancient_server_version()));
+            for p in &legacy_scenario() {
+                let packet = server.crypt.encrypt(p).unwrap();
+                let ours = a.decode_packet_raw_ref(&packet).map(RawVoiceEvent::from);
+                assert!(same_result(&ours, &reference_decode_packet_raw(&mut b, &packet)), "{p:02x?}");
+                let ours = a.decode_tunnel_packet_raw_ref(p).map(RawVoiceEvent::from);
+                assert!(same_result(&ours, &reference_decode_tunnel_packet_raw(&b, p)), "{p:02x?}");
+            }
+            let (mut server, mut a) = session_pair(Some(&ancient_server_version()));
+            let (_, mut b) = session_pair(Some(&ancient_server_version()));
+            let mut pcm = Vec::new();
+            for p in &legacy_scenario() {
+                let packet = server.crypt.encrypt(p).unwrap();
+                pcm.clear();
+                let ours = as_event(a.decode_packet_into(&packet, &mut pcm), &pcm);
+                assert!(same_result(&ours, &reference_decode_packet(&mut b, &packet)), "{p:02x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_ref_keeps_the_tunnel_strictness() {
+        let (_client, server) = session_pair(Some(&modern_server_version()));
+        let mut pcm = Vec::new();
+        let (_c, mut decoding) = session_pair(Some(&modern_server_version()));
+        for short in [&[][..], &[0][..], &[1][..]] {
+            assert!(matches!(server.decode_tunnel_packet_raw_ref(short), Err(VoiceSessionError::UnrecognizedPacket)));
+            assert!(matches!(
+                decoding.decode_tunnel_packet_into(short, &mut pcm),
+                Err(VoiceSessionError::UnrecognizedPacket)
+            ));
+        }
+        let empty_audio =
+            udp::encode(&udp::UdpMessage::Audio(mumble_proto::udp::Audio { frame_number: 3, ..Default::default() }));
+        assert!(matches!(
+            server.decode_tunnel_packet_raw_ref(&empty_audio),
+            Err(VoiceSessionError::UnrecognizedPacket)
+        ));
+        assert!(matches!(
+            decoding.decode_tunnel_packet_into(&empty_audio, &mut pcm),
+            Err(VoiceSessionError::UnrecognizedPacket)
+        ));
+        assert!(pcm.is_empty());
+    }
+
+    #[test]
+    fn positional_audio_is_decoded_like_prost() {
+        let (mut server, mut a) = session_pair(Some(&modern_server_version()));
+        let (_, mut b) = session_pair(Some(&modern_server_version()));
+        let plaintext = udp::encode(&udp::UdpMessage::Audio(mumble_proto::udp::Audio {
+            header: Some(mumble_proto::udp::audio::Header::Context(1)),
+            sender_session: 4,
+            frame_number: 12,
+            opus_data: opus_packet(1),
+            positional_data: vec![1.5, -2.0, 3.25],
+            volume_adjustment: 0.5,
+            is_terminator: true,
+        }));
+        let packet = server.crypt.encrypt(&plaintext).unwrap();
+        let ours = a.decode_packet(&packet);
+        let reference = reference_decode_packet(&mut b, &packet);
+        assert!(matches!(ours, Ok(VoiceEvent::Audio { sender_session: 4, frame_number: 12, context: 1, .. })));
+        assert!(same_result(&ours, &reference));
+    }
+
+    /// ADR-0051 D-7 (A'): the four session voice buffers never grow in place. The call sites that
+    /// size them are `grow_by_replacement` (`plain`, `tunnel_payload`) and the replacement in
+    /// `decode_event` (`opus_decode_scratch`); `opus_encode_scratch` is never resized. A `grep` for
+    /// `reserve`/`resize`/`extend` on these fields finds only `plain.resize(n, 0)` after the
+    /// capacity check (within capacity) and `extend_from_slice` into `tunnel_payload` after its
+    /// capacity check.
+    #[test]
+    fn plain_grows_by_replacement() {
+        let (mut server, mut client) = session_pair(Some(&modern_server_version()));
+        assert_eq!(client.plain.capacity(), PLAIN_CAPACITY);
+        let big = [vec![9u8], vec![0x42; 2_100]].concat(); // unknown type byte: authenticates, does not parse
+        let packet = crate::voice_crypto::tests::encrypt_oversize(&mut server.crypt, &big);
+        assert!(client.decode_packet_raw_ref(&packet).is_err());
+        let grown = client.plain.capacity();
+        assert!(grown >= 2_101, "capacity {grown}");
+        for frame in 0..20 {
+            let packet = relayed_audio_packet(&mut server, 2, frame, &opus_packet(1));
+            client.decode_packet(&packet).unwrap();
+            client.encode_audio_frame(&sine_wave_i16(FRAME_SAMPLES), 0, frame, false).unwrap();
+            client.encode_ping(frame).unwrap();
+            assert_eq!(client.plain.capacity(), grown);
+        }
+        assert_eq!(client.tunnel_payload.capacity(), MAX_OPUS_PAYLOAD);
+        assert_eq!(client.opus_encode_scratch.len(), MAX_OPUS_PAYLOAD);
+        assert_eq!(client.opus_decode_scratch.len(), MAX_OPUS_FRAME_SAMPLES * 2);
     }
 
     #[test]
