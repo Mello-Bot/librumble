@@ -5,15 +5,18 @@
 //! ```
 //!
 //! Prints nanoseconds per packet (median of 5 runs of 100 000 packets) for the encode, decode and raw
-//! decode of one 20 ms mono frame at 40 kb/s, plus the Opus encode and decode alone for scale.
+//! decode of one 20 ms mono frame at 40 kb/s, plus the Opus encode and decode alone for scale: first
+//! the allocating API (on the base code of WP-L04 the original implementation, afterwards the
+//! wrappers with one allocation per packet), then the `_into`/`_ref` API with reused buffers.
 
 use std::hint::black_box;
 use std::time::Instant;
 
+use bytes::BytesMut;
 use mumble_client::codec::{self, Bitrate, Decoder, Encoder, Preset};
 use mumble_client::mumble_proto;
 use mumble_client::udp;
-use mumble_client::voice::VoiceSession;
+use mumble_client::voice::{VoiceSession, MAX_FRAME_SAMPLES_PER_CHANNEL};
 use mumble_client::voice_crypto::VoiceCryptState;
 
 const PACKETS: usize = 100_000;
@@ -153,6 +156,46 @@ fn main() {
             },
             |(s, packets), i| {
                 black_box(s.decode_packet_raw(&packets[i]).unwrap());
+            },
+        ),
+    );
+
+    // The allocation-free API, with buffers reused across packets.
+    row(
+        "encode_audio_frame_into",
+        measure(
+            || (rig().0, BytesMut::with_capacity(1024)),
+            |(s, out), i| {
+                out.clear();
+                s.encode_audio_frame_into(&pcm, 0, i as u64, false, out).unwrap();
+                black_box(&out);
+            },
+        ),
+    );
+    row(
+        "decode_packet_into",
+        measure(
+            || {
+                let (s, mut server) = rig();
+                let packets = relayed(&mut server, &opus);
+                (s, packets, Vec::with_capacity(MAX_FRAME_SAMPLES_PER_CHANNEL))
+            },
+            |(s, packets, out), i| {
+                out.clear();
+                black_box(s.decode_packet_into(&packets[i], out).unwrap());
+            },
+        ),
+    );
+    row(
+        "decode_packet_raw_ref",
+        measure(
+            || {
+                let (s, mut server) = rig();
+                let packets = relayed(&mut server, &opus);
+                (s, packets)
+            },
+            |(s, packets), i| {
+                black_box(s.decode_packet_raw_ref(&packets[i]).unwrap());
             },
         ),
     );
