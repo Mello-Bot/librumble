@@ -70,6 +70,31 @@ All decisions of plan section 9 are accepted as recommended; D-1 takes (B) as am
   consumer would have to act on transitions it otherwise only displays); (C) none (a silent client keeps receiving on
   a dead UDP path).
 
+### Amendment to D-10 (owner, 2026-12-06)
+
+Raised by the librumble-bot WP-B04 review (finding M-1): a client that does not play incoming voice gains nothing
+from the tunnelled ping and pays for it (the voice the server sends it moves onto the TLS stream). The owner chose to
+keep the tunnelled ping **as the consumer's choice**:
+
+- `PingPlan::tunnel` and `TransportChange::FellBack` still ask for it; their documentation now says it is for
+  clients that play incoming voice and that others ignore it. rumble sends it; the bot does not (it then behaves
+  exactly as the official client).
+- It never replaces the UDP ping, which is still sent and alone detects the return: Murmur answers UDP pings over UDP
+  whatever path it uses for voice (`Server.cpp:1057`, `force = true`).
+- `encode_tunnel_ping_into` never emits a 1-byte ping (timestamp 0 is sent as 1): Murmur drops tunnelled messages
+  under 2 bytes (`Server.cpp:1788`) before they can move its voice to TCP.
+
+**Why librumble differs from the official client** (verified at `mumble@ca092bfa`). The client never tunnels a ping:
+`ServerHandler.cpp:638-647` sends the UDP ping only as a datagram, and only while on UDP; only voice goes through the
+tunnel (`:335-346`). Murmur chooses the path of the voice it sends a client from that client's last packet: it uses UDP
+once it knows the client's UDP address (`ServerUser.cpp:34`, `aiUdpFlag = 1`), moves to TCP on any tunnelled message of
+at least 2 bytes (`Server.cpp:1786-1795`) and back to UDP only on UDP voice (`:1038`); the TCP `Ping` and UDP pings do
+not change it. So when UDP fails only from the server to the client, the official client falls back but Murmur keeps
+sending voice to the dead UDP path, and a client that does not talk hears nobody until it talks or reconnects. This is
+an upstream bug, limited to one-way (server-to-client) UDP loss and listen-only users; the tunnelled ping avoids it.
+When UDP fails from the client to the server, Murmur never learns the address and uses TCP anyway, and under Force TCP
+from the start no UDP ping is sent, so neither case needs it.
+
 ## Consequences
 
 - librumble gains additive API only: module `transport` (`TransportMode`, `VoiceRoute`, `PingPlan`, `TransportState`,

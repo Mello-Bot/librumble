@@ -188,3 +188,12 @@ rumble does not name `UdpFallbackPolicy`). rumble was not aligned.
 - **librumble, later**: decide whether `encode_ping`/`encode_ping_into` should refuse a legacy session (or encode a
   legacy ping) — a behaviour change, so a breaking release; check how uMurmur and Grumble handle a tunnelled ping
   (ADR-0052 R-1); remove `udp::UdpFallbackPolicy` in the next breaking release.
+
+## Amendment, 2026-12-06: tunnelled ping is the consumer's choice (ADR-0052 D-10)
+
+After the librumble-bot WP-B04 review (M-1), the owner kept the tunnelled ping as optional: `PingPlan::tunnel` is for
+clients that play incoming voice (rumble sends it, the bot ignores it). The docs of `PingPlan::tunnel`,
+`TransportChange::FellBack` and the module now say so, state that it never replaces the UDP ping, and record why
+librumble differs from the official client (upstream bug on one-way, server-to-client UDP loss for listen-only users;
+ADR-0052 "Amendment to D-10"). `encode_tunnel_ping_into` sends timestamp 0 as 1, since Murmur drops tunnelled messages
+under 2 bytes; new test `a_tunnelled_ping_is_never_shorter_than_murmur_accepts`.

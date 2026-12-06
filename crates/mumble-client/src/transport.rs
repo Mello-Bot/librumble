@@ -21,10 +21,10 @@
 //!   datagrams ([`TransportChange::Recovered`]).
 //! - The server is marked only when a direction never worked in the connection (as upstream); a break after
 //!   UDP had worked both ways falls back without marking it. A return clears the mark.
-//! - While voice is on the tunnel, every tick also sends a plaintext ping through the tunnel, and one is sent
-//!   at once on each move to it: Murmur keeps sending a client's voice over UDP until it receives a tunnelled
-//!   packet from that client, so without it a client that does not talk would keep receiving on a dead UDP
-//!   path. The official client does not send it (ADR-0052 D-10).
+//! - While voice is on the tunnel, [`PingPlan::tunnel`] also asks for a plaintext ping through the tunnel at
+//!   every tick, and at once on each move to it. It is for clients that **receive** voice; a client that does
+//!   not play incoming voice (a bot that only sends) should ignore it. The official client does not send it:
+//!   see [`PingPlan::tunnel`] for why librumble differs (ADR-0052 D-10, as amended).
 //!
 //! Compared with the official client (`ServerHandler.cpp`, `mumble@ca092bfa`): the same result at the start
 //! of a connection and for a remembered server (which returns to UDP as before upstream PR #7302); a break in
@@ -181,9 +181,26 @@ pub struct PingPlan {
     /// call [`TransportPolicy::on_udp_ping_sent`] after attempting it.
     pub udp: bool,
     /// A plaintext ping in a `UDPTunnel` message
-    /// ([`VoiceSession::encode_tunnel_ping_into`](crate::voice::VoiceSession::encode_tunnel_ping_into)). Murmur
-    /// decodes and drops it, but it makes Murmur send this client's voice over TCP as well, which a client that
-    /// does not talk would otherwise never achieve. Not sent by the official client (ADR-0052 D-10).
+    /// ([`VoiceSession::encode_tunnel_ping_into`](crate::voice::VoiceSession::encode_tunnel_ping_into)), asked
+    /// for while voice goes through the tunnel. **Optional:** send it only if this client plays incoming voice;
+    /// a client that does not (a bot that only sends) should ignore it, since it only moves the voice the server
+    /// sends it from UDP to the slower TLS stream.
+    ///
+    /// It does **not** replace the UDP ping in [`Self::udp`], which is still sent and is what detects that UDP
+    /// works again: Murmur answers UDP pings over UDP whatever path it uses for voice (`Server.cpp:1057`,
+    /// `force = true`, `mumble@ca092bfa`).
+    ///
+    /// **Why librumble differs from the official client**, which never tunnels a ping (`ServerHandler.cpp:638-647`
+    /// sends the UDP ping only as a datagram, and only while on UDP): Murmur chooses the path of the voice it
+    /// sends a client from the last packet it received from that client. It starts on UDP once it knows the
+    /// client's UDP address (`ServerUser.cpp:34`), moves to TCP on any tunnelled message of at least 2 bytes
+    /// (`Server.cpp:1786-1795`) and back to UDP only on UDP **voice** (`Server.cpp:1038`); the TCP `Ping` and UDP
+    /// pings change nothing. When UDP fails only from the server to the client (the client's pings arrive, the
+    /// replies do not), the client falls back but the server keeps sending voice to the dead UDP path, and a
+    /// client that does not talk hears nobody until it talks or reconnects: an upstream bug for listen-only users
+    /// behind such a network. The tunnelled ping moves the server's voice to TCP at once. Cost: a few bytes every
+    /// keep-alive interval; after a return to UDP, a client that does not talk keeps receiving over TCP (which
+    /// works) until it sends UDP voice.
     pub tunnel: bool,
 }
 
@@ -219,9 +236,9 @@ pub enum FallbackCause {
 /// A transition the consumer acts on. Exhaustive: a new transition must be handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportChange {
-    /// Voice moved to the tunnel. Send one tunnelled ping now
+    /// Voice moved to the tunnel. A client that plays incoming voice sends one tunnelled ping now
     /// ([`VoiceSession::encode_tunnel_ping_into`](crate::voice::VoiceSession::encode_tunnel_ping_into)), so that
-    /// Murmur moves this client's incoming voice to TCP as well (ADR-0052 D-10).
+    /// Murmur moves this client's incoming voice to TCP as well (see [`PingPlan::tunnel`], ADR-0052 D-10).
     FellBack {
         /// Which direction failed.
         cause: FallbackCause,
