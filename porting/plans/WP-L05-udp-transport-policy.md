@@ -1,9 +1,8 @@
 # WP-L05 — librumble: the voice transport policy (UDP or TCP tunnel) and the crypt-resync rule
 
-**Status:** Draft rev. 2 (2026-12-06), awaiting owner decisions. Rev. 2 answers the adversarial review
-`WP-L05-udp-transport-policy.review.md` (0 blocking, 4 major, 8 minor, 3 nits; §10). The answers to §9 are to be
-recorded in ADR-0052 (number reserved, file not written until the owner has answered). Planning only: nothing is built
-or changed by this document.
+**Status:** Accepted (owner, 2026-12-06): D-1..D-10 as recommended (D-1 (B) as amended in rev. 2; D-10 (A)).
+Recorded in `porting/decisions/ADR-0052-udp-transport-policy.md`; work log `porting/WP-L05.md`. Rev. 2 answers the
+adversarial review `WP-L05-udp-transport-policy.review.md` (0 blocking, 4 major, 8 minor, 3 nits; §10).
 **Target repository:** `librumble`, base `main` at `6132f2e` (WP-L03 and WP-L04 merged), crate `mumble-client`.
 **Consumers that align afterwards:** `rumble` (`origin/main` `409895e`: STEP 9.6 has merged, pin `6132f2e`, WP-L03
 and WP-L04 adopted) in `rumble/planning/WP-R02-rumble-tunnel-and-udp.md` part 2; `librumble-bot` (`origin/main`, code at `dbd1b79`) only when
