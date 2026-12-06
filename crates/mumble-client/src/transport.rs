@@ -302,6 +302,37 @@ impl TransportPolicy {
             _ => None,
         }
     }
+
+    /// The user switched Force TCP on or off during the connection; applied at once (upstream reads the mode
+    /// for every packet). Returns the pings to send now.
+    ///
+    /// - To [`TransportMode::ForceTcp`]: [`TransportState::Forced`], no more UDP pings, and one tunnelled ping
+    ///   now, so that Murmur moves this client's incoming voice to TCP at once instead of at its next word.
+    /// - Back to [`TransportMode::Auto`]: the probe restarts at `now`: [`TransportState::Udp`], or the tunnel
+    ///   if the server is marked (with the cause of this connection's last fallback, else
+    ///   [`FallbackCause::RememberedBroken`]). Nothing to send at once; pings resume at the next tick.
+    /// - The current mode: nothing changes.
+    ///
+    /// Returns no [`TransportChange`]: entering or leaving Force TCP is never remembered; read [`Self::state`].
+    pub fn set_mode(&mut self, mode: TransportMode, now: Instant) -> PingPlan {
+        if mode == self.mode {
+            return PingPlan::default();
+        }
+        self.mode = mode;
+        self.confirmed = false;
+        self.state = start_state(mode, self.known_broken, self.last_cause);
+        match mode {
+            TransportMode::ForceTcp => PingPlan { udp: false, tunnel: true },
+            TransportMode::Auto => {
+                for direction in [&mut self.remote, &mut self.local] {
+                    direction.restart(now);
+                    direction.rose_since_reference = false;
+                    direction.since_fallback = 0;
+                }
+                PingPlan::default()
+            }
+        }
+    }
 }
 
 /// The state at the start of a probe: forced, else the tunnel if the server is marked, else UDP.
@@ -662,6 +693,80 @@ mod tests {
         assert!(!sim.policy.udp_confirmed());
         assert_eq!(sim.run(4, true, true), [(16, TransportChange::Recovered)]);
         assert!(sim.policy.udp_confirmed());
+        sim.policy.set_mode(TransportMode::ForceTcp, sim.pong_at());
+        assert!(!sim.policy.udp_confirmed());
+        sim.policy.set_mode(TransportMode::Auto, sim.pong_at());
+        assert!(!sim.policy.udp_confirmed());
+        assert_eq!(sim.step(true, true), None);
+        assert!(sim.policy.udp_confirmed());
+    }
+
+    #[test]
+    fn force_tcp_suspends_the_rule() {
+        let mut sim = Sim::new(TransportMode::ForceTcp, false);
+        assert!(sim.run(12, false, false).is_empty());
+        assert_eq!(sim.udp_pings, 0);
+        // Even with pings reported and counters frozen for a minute.
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::ForceTcp, false, start);
+        for n in 1..=12 {
+            policy.on_udp_ping_sent(start + TICK * n);
+            assert_eq!(policy.on_tcp_pong(0, 0, start + TICK * n + PONG_DELAY), None);
+        }
+        assert_eq!(policy.state(), TransportState::Forced);
+    }
+
+    #[test]
+    fn entering_force_tcp_asks_for_a_tunnelled_ping_now() {
+        for hint in [false, true] {
+            let start = start();
+            let mut policy = TransportPolicy::new(TransportMode::Auto, hint, start);
+            assert_eq!(policy.set_mode(TransportMode::ForceTcp, start + TICK), PingPlan { udp: false, tunnel: true });
+            assert_eq!(policy.state(), TransportState::Forced);
+            assert_eq!(policy.mode(), TransportMode::ForceTcp);
+            assert_eq!(policy.ping_plan(), PingPlan { udp: false, tunnel: true });
+            // Setting the current mode again changes nothing and asks for nothing.
+            assert_eq!(policy.set_mode(TransportMode::ForceTcp, start + TICK * 2), PingPlan::default());
+            assert_eq!(policy.state(), TransportState::Forced);
+        }
+    }
+
+    #[test]
+    fn leaving_force_tcp_restarts_the_probe() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        sim.policy.set_mode(TransportMode::ForceTcp, sim.pong_at());
+        assert!(sim.run(12, false, false).is_empty());
+        // Back to `Auto` at the 60.05 s pong: UDP, the loss counted from there (4 pings and more than 20 s).
+        assert_eq!(sim.policy.set_mode(TransportMode::Auto, sim.pong_at()), PingPlan::default());
+        assert_eq!(sim.policy.state(), TransportState::Udp);
+        assert_eq!(sim.policy.ping_plan(), PingPlan { udp: true, tunnel: false });
+        assert!(sim.run(4, false, false).is_empty()); // the 80.05 s pong: exactly 20 s
+        assert_eq!(sim.step(false, false), Some(fell_back(FallbackCause::CannotSendOrReceive, true)));
+    }
+
+    #[test]
+    fn leaving_force_tcp_keeps_the_earlier_cause() {
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert_eq!(sim.run(4, true, false), [(4, fell_back(FallbackCause::CannotReceive, true))]);
+        sim.policy.set_mode(TransportMode::ForceTcp, sim.pong_at());
+        assert_eq!(sim.policy.state(), TransportState::Forced);
+        sim.policy.set_mode(TransportMode::Auto, sim.pong_at());
+        assert_eq!(sim.policy.state(), TransportState::Fallback { cause: FallbackCause::CannotReceive });
+        assert_eq!(sim.policy.ping_plan(), PingPlan { udp: true, tunnel: true });
+
+        // A server marked by the hint, without a fallback in this connection, reads `RememberedBroken`.
+        let start = start();
+        let mut policy = TransportPolicy::new(TransportMode::ForceTcp, true, start);
+        policy.set_mode(TransportMode::Auto, start + TICK);
+        assert_eq!(policy.state(), TransportState::Fallback { cause: FallbackCause::RememberedBroken });
+
+        // A fallback that was not remembered leaves the memory clear: back to UDP.
+        let mut sim = Sim::new(TransportMode::Auto, false);
+        assert!(sim.run(2, true, true).is_empty());
+        assert_eq!(sim.run(10, false, false).len(), 1);
+        sim.policy.set_mode(TransportMode::ForceTcp, sim.pong_at());
+        sim.policy.set_mode(TransportMode::Auto, sim.pong_at());
+        assert_eq!(sim.policy.state(), TransportState::Udp);
     }
 
     #[test]
