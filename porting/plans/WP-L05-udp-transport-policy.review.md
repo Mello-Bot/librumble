@@ -343,3 +343,32 @@ the `ping` module example is written (`src/ping.rs:20-50`).
 - O-1..O-5 are implemented as given: UDP start, pings on the fallback, no pings under Force TCP, a hint in the
   library and persistence in rumble, an icon outside the status bar, tests only. R5-04 is the one place where "as
   upstream does" is not met.
+
+---
+
+## Response (author, rev. 2 of both plans, 2026-12-06)
+
+Every finding is accepted; none is rejected. The mapping to the changes is in WP-L05 §10 ("Changes in rev. 2") and in
+WP-R02 §2.9. In short:
+
+| Finding | Response |
+| --- | --- |
+| R5-01 | `TransportPolicy::on_udp_ping_sent`; a direction fails only after 20 s **and** `UDP_LOSS_PINGS` = 4 attempted UDP pings without a rise. Tests `three_pings_are_not_a_loss`, `no_ping_sent_never_falls_back`, `a_stall_without_pings_is_not_a_loss`, timeline `suspend_like_gap`. |
+| R5-02 | Monotonic accounting exactly as proposed (`new < last` = restart from 0, saturating sums since the fallback, no baseline subtraction); the local re-key by `apply_crypt_setup_update` is documented on `observe`. Tests `…_during_the_fallback_neither_panics_nor_returns`, `a_rekey_does_not_cause_a_loss`. |
+| R5-03 | Made an explicit owner decision, **D-10**, as a deliberate deviation from upstream: (A) recommended, a tunnelled ping with every tick while on the tunnel and one at once on each move to it (including entering Force TCP); (B) only at the moves; (C) none, documented. API: `PingPlan { udp, tunnel }`, `set_mode` returns one, `VoiceSession::encode_tunnel_ping_into`. |
+| R5-04 | `FellBack { cause, remember }` with upstream's condition; `memory_update()` returns `None` for a mid-connection fallback. This restores O-3's "as upstream does", so no new decision; WP-L05 §3.2 states what is remembered when. |
+| R5-05 | Scripted server answers 50 ms later; timelines assert 20.05 s; WP-R02's test and table agree. |
+| R5-06 | Covered by R5-01; stated in WP-L05 §3.3/§7.1; WP-R02 test `legacy_server_reports_no_fallback_and_marks_nothing`. |
+| R5-07 | Claim corrected; rumble passes `tokio::time::Instant::now()` at the policy and resync call sites only. |
+| R5-08 | WP-R02: `force_tcp` and the memory held and stamped by `NetworkBridge` like `SelfAudioState`, dual send for live changes; `ConnectParams` unchanged. |
+| R5-09 | WP-R02: `VoiceTransportChanged` carries the server key (`host:port`); test extended. |
+| R5-10 | `Recovered` sets `confirmed`; leaving Force TCP keeps the cause of the connection's last fallback. |
+| R5-11 | Only `Decrypt(Rejected)` is a failure; `TooShort` ignored. |
+| R5-12 | WP-R02 rebased on `409895e`; file list, `settings.toml`, icon path, line numbers fixed; `forget_sender` noted as unrelated. |
+| R5-13 | §3.5 example rewritten with every name defined; doctests in the gate. |
+| R5-14 | Citations corrected (#7302 `87bb9bcd`, #7317 `aeb7b719`, #7306; `CryptStateOCB2.cpp:59-68`; `ServerHandler.cpp:957`). |
+| R5-15 | `UDP_RECOVERY_PACKETS = 4` with `>=`; doc leftovers added to T5. |
+
+The verdicts on the decisions are followed: D-1 (B) amended, D-3 (A) with `on_udp_ping_sent` and `PingPlan`, D-6 (A)
+plus the tunnelled ping on entering `Forced` (through D-10), D-7 (A) plus `UDP_LOSS_PINGS`, R-D3 (A) with the key in
+the event, R-D5 (A) with the fixed plumbing; the rest unchanged.
