@@ -36,6 +36,7 @@
 //! | [`VoiceSession::encode_audio_frame_into`] | [`VoiceSession::encode_audio_frame`] |
 //! | [`VoiceSession::encode_ping_into`] | [`VoiceSession::encode_ping`] |
 //! | [`VoiceSession::encode_tunnel_audio_frame_into`] | — |
+//! | [`VoiceSession::encode_tunnel_ping_into`] | — |
 //! | [`VoiceSession::decode_packet_into`] | [`VoiceSession::decode_packet`] |
 //! | [`VoiceSession::decode_packet_raw_ref`] | [`VoiceSession::decode_packet_raw`] |
 //! | [`VoiceSession::decode_tunnel_packet_into`] | [`VoiceSession::decode_tunnel_packet`] |
@@ -249,14 +250,12 @@ pub fn classify_crypt_setup(
 }
 
 /// Builds the empty client-initiated resync-*request* shape (§6.1 point 4's third shape, in its
-/// *sent* form): after repeated UDP decrypt failures, a client asks the server to resend its key
+/// *sent* form): when UDP datagrams stop decrypting, a client asks the server to resend its key
 /// material by sending a `CryptSetup` with nothing set at all
 /// (`mumble/src/murmur/Messages.cpp:2122-2126` confirms the server's reply behavior when it receives
 /// exactly this: `!msg.has_client_nonce()` → treat as a request, reply with `server_nonce`). **When**
-/// to send this — a failure-count/cooldown policy (upstream's real client: 5 failed decrypts within
-/// 5s of the last request) — is deliberately left to the caller, consistent with this crate's existing
-/// precedent of not baking timer-driven policy into the library itself (`ping.rs`'s own deferred
-/// driver loop, for the identical reason).
+/// to send it is upstream's rule in [`ResyncRule`]: at a datagram that does not decrypt, when none has
+/// decrypted for more than 5 s and the last request is more than 5 s old.
 pub fn build_resync_request() -> mumble_proto::tcp::CryptSetup {
     mumble_proto::tcp::CryptSetup::default()
 }

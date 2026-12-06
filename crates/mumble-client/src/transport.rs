@@ -1,8 +1,137 @@
 //! Which transport outgoing voice uses: UDP or the TCP tunnel (WP-L05, ADR-0052).
 //!
 //! [`TransportPolicy`] is the official client's rule, without I/O and without a clock of its own: the caller
-//! asks it at every keep-alive tick which pings to send, tells it about the UDP pings it attempted, and feeds
-//! it every TCP `Ping` the server sends back.
+//! asks it at every keep-alive tick which pings to send ([`TransportPolicy::ping_plan`]), tells it about each
+//! UDP ping it attempted ([`TransportPolicy::on_udp_ping_sent`]), feeds it every TCP `Ping` the server sends
+//! back ([`TransportPolicy::observe`]) and routes each outgoing voice packet per [`TransportPolicy::route`].
+//! The library opens no socket, runs no timer and persists nothing.
+//!
+//! # The rule
+//!
+//! - A connection starts on UDP, unless the server is remembered as having no working UDP (the hint the
+//!   consumer stored from [`TransportChange::memory_update`]) or the user forced TCP.
+//! - Every keep-alive tick sends a UDP ping, also while voice is on the tunnel, so that voice can return; under
+//!   [`TransportMode::ForceTcp`] none is sent.
+//! - Both sides count the datagrams that decrypt, pings included: the server reports its count of ours in
+//!   each TCP `Ping` reply (`good`), and [`VoiceCryptState::good`] is ours of the server's. At each reply, a
+//!   direction whose count has not risen for more than [`UDP_LOSS_AFTER`] while at least [`UDP_LOSS_PINGS`]
+//!   UDP pings were attempted has failed: voice falls back to the tunnel ([`TransportChange::FellBack`], with
+//!   the failed direction as [`FallbackCause`]).
+//! - On the fallback, voice returns to UDP once both directions counted [`UDP_RECOVERY_PACKETS`] good
+//!   datagrams ([`TransportChange::Recovered`]).
+//! - The server is marked only when a direction never worked in the connection (as upstream); a break after
+//!   UDP had worked both ways falls back without marking it. A return clears the mark.
+//! - While voice is on the tunnel, every tick also sends a plaintext ping through the tunnel, and one is sent
+//!   at once on each move to it: Murmur keeps sending a client's voice over UDP until it receives a tunnelled
+//!   packet from that client, so without it a client that does not talk would keep receiving on a dead UDP
+//!   path. The official client does not send it (ADR-0052 D-10).
+//!
+//! Compared with the official client (`ServerHandler.cpp`, `mumble@ca092bfa`): the same result at the start
+//! of a connection and for a remembered server (which returns to UDP as before upstream PR #7302); a break in
+//! the middle of a connection is detected too (20-30 s after it), which upstream never does; a stall, a
+//! suspend or a session that cannot send pings never causes a fallback.
+//!
+//! # Example
+//!
+//! One `select!` loop per connection, next to [`KeepAlive`](crate::ping::KeepAlive) (see the
+//! [`ping`](crate::ping) module). The UDP ping goes just before the TCP ping of the same tick, so the reply
+//! usually counts it. The resync rule ([`ResyncRule`](crate::voice::ResyncRule)) sits on the UDP receive path.
+//!
+//! ```no_run
+//! use bytes::BytesMut;
+//! use mumble_client::connect::Timeouts;
+//! use mumble_client::connection::{Connection, Event};
+//! use mumble_client::message::Message;
+//! use mumble_client::ping::{KeepAlive, PingStats, Tick};
+//! use mumble_client::tcp::MessageType;
+//! use mumble_client::transport::{TransportMode, TransportPolicy};
+//! use mumble_client::voice::{build_resync_request, ResyncRule, VoiceSession, VoiceSessionError, WireFormat};
+//! use mumble_client::voice_crypto::DecryptError;
+//! use tokio::io::{AsyncRead, AsyncWrite};
+//! use tokio::net::UdpSocket;
+//! use tokio::time::Instant;
+//!
+//! async fn run<S: AsyncRead + AsyncWrite + Unpin>(
+//!     mut connection: Connection<S>,
+//!     mut session: VoiceSession,
+//!     udp: UdpSocket,
+//!     udp_known_broken: bool,
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut keepalive = KeepAlive::new(&Timeouts::default());
+//!     let mut policy = TransportPolicy::new(TransportMode::Auto, udp_known_broken, Instant::now());
+//!     let mut resync = ResyncRule::new(Instant::now());
+//!     let (mut out, mut datagram, mut pcm) = (BytesMut::with_capacity(1024), vec![0u8; 2048], Vec::new());
+//!     let mut timestamp = 0u64;
+//!     loop {
+//!         tokio::select! {
+//!             biased;
+//!             event = connection.next_event() => match event? {
+//!                 Event::Message(message) => {
+//!                     keepalive.observe(&message);
+//!                     if let Some(change) = policy.observe(&message, session.crypt_state(), Instant::now()) {
+//!                         // Store `change.memory_update()` for this server, show `policy.state()`, and on a
+//!                         // fallback send one tunnelled ping now.
+//!                         let _ = (change.memory_update(), policy.state());
+//!                         out.clear();
+//!                         if policy.ping_plan().tunnel && session.encode_tunnel_ping_into(timestamp, &mut out).is_ok() {
+//!                             connection.send_udp_tunnel(&out).await?;
+//!                         }
+//!                     }
+//!                     if let Message::UdpTunnel(payload) = &*message {
+//!                         pcm.clear();
+//!                         let _ = session.decode_tunnel_packet_into(payload, &mut pcm);
+//!                     }
+//!                 }
+//!                 Event::Closed => return Ok(()),
+//!             },
+//!             received = udp.recv(&mut datagram) => {
+//!                 let len = received?;
+//!                 pcm.clear();
+//!                 match session.decode_packet_into(&datagram[..len], &mut pcm) {
+//!                     Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => {
+//!                         if resync.on_decrypt_failure(Instant::now()) {
+//!                             connection.send_raw(MessageType::CryptSetup, &build_resync_request()).await?;
+//!                         }
+//!                     }
+//!                     Err(VoiceSessionError::Decrypt(DecryptError::TooShort)) => {}
+//!                     _ => resync.on_decrypted(Instant::now()),
+//!                 }
+//!             }
+//!             tick = keepalive.tick() => match tick {
+//!                 Tick::Ping => {
+//!                     timestamp += 1;
+//!                     let plan = policy.ping_plan();
+//!                     if plan.tunnel {
+//!                         out.clear();
+//!                         if session.encode_tunnel_ping_into(timestamp, &mut out).is_ok() {
+//!                             connection.send_udp_tunnel(&out).await?;
+//!                         }
+//!                     }
+//!                     // A legacy (pre-1.5) server does not understand the protobuf ping: send none, so the
+//!                     // policy never falls back there.
+//!                     if plan.udp && session.format() == WireFormat::Protobuf {
+//!                         out.clear();
+//!                         if session.encode_ping_into(timestamp, &mut out).is_ok() {
+//!                             let _ = udp.send(&out).await; // a refused send still counts as attempted
+//!                             policy.on_udp_ping_sent(Instant::now());
+//!                         }
+//!                     }
+//!                     let crypt = session.crypt_state();
+//!                     let stats = PingStats { good: crypt.good(), late: crypt.late(), lost: crypt.lost(), resync: crypt.resync() };
+//!                     connection.send_ping(timestamp, &stats).await?;
+//!                 }
+//!                 Tick::Dead { .. } => return Err("server is not responding to TCP pings".into()),
+//!             },
+//!         }
+//!         // Outgoing voice (another arm in a real loop): `match policy.route()`: `VoiceRoute::Udp` →
+//!         // `encode_audio_frame_into` + `udp.send`; `VoiceRoute::Tunnel` → `encode_tunnel_audio_frame_into` +
+//!         // `connection.send_udp_tunnel`.
+//!     }
+//! }
+//! ```
+//!
+//! Force TCP switched during the connection goes through [`TransportPolicy::set_mode`], whose returned
+//! [`PingPlan`] asks for one tunnelled ping at once on entering it.
 
 use std::time::Duration;
 
@@ -225,7 +354,9 @@ impl TransportPolicy {
     }
 
     /// A UDP ping was attempted: encoded and handed to the socket, whatever the send result. Not called when
-    /// encoding failed or no ping was sent: a direction only fails after [`UDP_LOSS_PINGS`] attempted pings.
+    /// encoding failed or no ping was sent: a direction only fails after [`UDP_LOSS_PINGS`] attempted pings, so
+    /// a session that cannot send pings never falls back. On a legacy (pre-1.5) session send no UDP ping and do
+    /// not call this: `encode_ping_into` encodes a protobuf ping there too, which such a server does not echo.
     pub fn on_udp_ping_sent(&mut self, _now: Instant) {
         self.remote.pings_since_rise = self.remote.pings_since_rise.saturating_add(1);
         self.local.pings_since_rise = self.local.pings_since_rise.saturating_add(1);

@@ -1,6 +1,7 @@
-//! The current (≥ Mumble 1.5) protobuf UDP voice/ping format (PORTING.md §5.1), and the client-side
-//! UDP-vs-TCP-tunnel fallback policy (§5.1, §6.1 point 2). The legacy pre-1.5 varint format (§5.2)
-//! lives in `legacy`, gated by the `legacy-udp` feature.
+//! The current (≥ Mumble 1.5) protobuf UDP voice/ping format (PORTING.md §5.1). The legacy pre-1.5 varint
+//! format (§5.2) lives in `legacy`, gated by the `legacy-udp` feature. When voice goes over UDP and when
+//! through the TCP tunnel is decided by [`crate::transport::TransportPolicy`]; the old truth table
+//! `UdpFallbackPolicy` is deprecated.
 //!
 //! This format is used both on a real UDP socket (after OCB2 decryption — deferred to STEP 6, §7) and
 //! inside a TCP `UDPTunnel` message's payload (§4.2 ID 1) — both cases carry the exact same
