@@ -21,6 +21,9 @@
 //!   (`sha256:<hex>`) an application can store;
 //! - [`pin_server_certificate`]: a config that accepts only a certificate with one of the given pins, and fails
 //!   the TLS handshake, before any Mumble message is sent, when none matches;
+//! - [`pin_or_pkix_server_certificate`]: the official client's rule, "valid, or pinned": a certificate whose
+//!   chain validates against roots the application supplies is accepted without a pin, so a public server that
+//!   renews its certificate needs no new pin; a self-signed one falls back to the pins;
 //! - [`peer_pin`] and [`CertificatePinMismatch`]: the pin of the certificate the server presented, read after a
 //!   handshake of an accept-any config or taken from a refusal ([`pin_mismatch`],
 //!   [`ConnectError::pin_mismatch`](crate::connect::ConnectError::pin_mismatch)).
@@ -69,7 +72,8 @@
 //! ```
 //!
 //! A pin identifies one certificate: when the server renews it, the pin has to be replaced (several pins
-//! allow a planned change).
+//! allow a planned change), unless the application uses [`pin_or_pkix_server_certificate`] and the new one
+//! validates.
 //!
 //! A registered Mumble user is recognised by the TLS client certificate it presents:
 //! [`client_config_with_client_auth`] builds a config carrying one, and [`connect_with_config`]
@@ -80,11 +84,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::WantsClientCert;
+use rustls::client::{VerifierBuilderError, WantsClientCert, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
-    CertificateError, ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, OtherError,
+    CertificateError, ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, OtherError, RootCertStore,
     SignatureScheme,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -280,7 +284,7 @@ impl fmt::Display for PinAlgorithm {
 ///
 /// A pin identifies a certificate, not a key: a renewed certificate has a different pin even with the same
 /// key. An application that wants renewals to pass without a new pin uses
-/// `pin_or_pkix_server_certificate`.
+/// [`pin_or_pkix_server_certificate`].
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CertificatePin {
     algorithm: PinAlgorithm,
@@ -435,7 +439,8 @@ impl fmt::Display for NoPins {
 
 impl std::error::Error for NoPins {}
 
-/// The refusal of a pinned config: the leaf certificate the server presented matched no pin. It travels
+/// The refusal of a pinned config: the leaf certificate the server presented matched no pin (and, for a config
+/// made by [`pin_or_pkix_server_certificate`], did not validate either). It travels
 /// inside the TLS error ([`pin_mismatch`], [`ConnectError::pin_mismatch`](crate::connect::ConnectError::pin_mismatch)),
 /// so an application can show the presented certificate and its pin (a prompt of a client with a user) or
 /// record them (a bot) with no second connection.
@@ -447,6 +452,7 @@ impl std::error::Error for NoPins {}
 pub struct CertificatePinMismatch {
     presented: CertificateDer<'static>,
     expected: Arc<[CertificatePin]>,
+    pkix: Option<TlsError>,
 }
 
 impl CertificatePinMismatch {
@@ -464,11 +470,21 @@ impl CertificatePinMismatch {
     pub fn expected(&self) -> &[CertificatePin] {
         &self.expected
     }
+
+    /// Why the chain did not validate, for a config made by [`pin_or_pkix_server_certificate`]; `None` for one
+    /// made by [`pin_server_certificate`], which does not validate chains.
+    pub fn pkix_error(&self) -> Option<&TlsError> {
+        self.pkix.as_ref()
+    }
 }
 
 impl fmt::Display for CertificatePinMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the server certificate matches none of the {} pinned certificates", self.expected.len())
+        write!(f, "the server certificate matches none of the {} pinned certificates", self.expected.len())?;
+        match &self.pkix {
+            Some(reason) => write!(f, " and does not validate: {reason}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -486,12 +502,13 @@ pub fn pin_mismatch(error: &std::io::Error) -> Option<&CertificatePinMismatch> {
     }
 }
 
-/// Accepts a server whose leaf certificate matches one of its pins; the handshake signature is still verified
-/// with the provider, as without pins.
+/// Accepts a server whose leaf certificate matches one of its pins or, when `pkix` is set, whose chain
+/// validates; the handshake signature is still verified with the provider, as without pins.
 #[derive(Debug)]
 struct PinnedServerCert {
     provider: Arc<CryptoProvider>,
     pins: Arc<[CertificatePin]>,
+    pkix: Option<Arc<WebPkiServerVerifier>>,
 }
 
 impl PinnedServerCert {
@@ -516,16 +533,28 @@ impl ServerCertVerifier for PinnedServerCert {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         if self.allows(end_entity) {
             return Ok(ServerCertVerified::assertion());
         }
-        let mismatch =
-            CertificatePinMismatch { presented: end_entity.clone().into_owned(), expected: Arc::clone(&self.pins) };
+        // Not pinned: the chain may still validate for this server name (RFC 5280, RFC 6125), as the official
+        // client accepts a certificate that passes validation.
+        let pkix = match &self.pkix {
+            Some(pkix) => match pkix.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+                Ok(verified) => return Ok(verified),
+                Err(reason) => Some(reason),
+            },
+            None => None,
+        };
+        let mismatch = CertificatePinMismatch {
+            presented: end_entity.clone().into_owned(),
+            expected: Arc::clone(&self.pins),
+            pkix,
+        };
         Err(TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(mismatch)))))
     }
 
@@ -569,7 +598,38 @@ pub fn pin_server_certificate(config: &mut ClientConfig, pins: Vec<CertificatePi
         return Err(NoPins);
     }
     let provider = Arc::clone(config.crypto_provider());
-    config.dangerous().set_certificate_verifier(Arc::new(PinnedServerCert { provider, pins: pins.into() }));
+    config.dangerous().set_certificate_verifier(Arc::new(PinnedServerCert { provider, pins: pins.into(), pkix: None }));
+    Ok(())
+}
+
+/// "PKIX valid, or pinned", the official client's rule: makes `config` accept a server whose leaf certificate
+/// matches one of `pins`, **or** whose certificate chain validates against `roots` for the server name
+/// (RFC 5280 path validation, RFC 6125 name check, with the time and any stapled OCSP response, as rustls's
+/// `WebPkiServerVerifier` does). A server with a public certificate then needs no pin and keeps working when
+/// the certificate is renewed; a server with a self-signed certificate, or reached by an address the
+/// certificate does not name, falls back to the pins. `pins` may be empty: the config then accepts what
+/// validates and nothing else.
+///
+/// The roots are the application's (for example `webpki-roots` or the system's certificates): this crate
+/// adds no root store. Like [`pin_server_certificate`], it replaces the config's server verifier, verifies the
+/// handshake signature with the config's provider, and fails the handshake with a
+/// [`CertificatePinMismatch`] (carrying [`pkix_error`](CertificatePinMismatch::pkix_error)) when neither holds.
+///
+/// # Errors
+///
+/// The error of rustls's verifier builder, for example when `roots` is empty; `config` is left as it was.
+pub fn pin_or_pkix_server_certificate(
+    config: &mut ClientConfig,
+    pins: Vec<CertificatePin>,
+    roots: Arc<RootCertStore>,
+) -> Result<(), VerifierBuilderError> {
+    let provider = Arc::clone(config.crypto_provider());
+    let pkix = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider)).build()?;
+    config.dangerous().set_certificate_verifier(Arc::new(PinnedServerCert {
+        provider,
+        pins: pins.into(),
+        pkix: Some(pkix),
+    }));
     Ok(())
 }
 
@@ -1064,10 +1124,107 @@ mod tests {
         let verifier = PinnedServerCert {
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             pins: Arc::from(Vec::<CertificatePin>::new()),
+            pkix: None,
         };
         let name = ServerName::try_from("librumble-test.invalid").unwrap();
         let verdict = verifier.verify_server_cert(&test_cert(), &[], &name, &[], UnixTime::now());
         assert!(verdict.is_err());
+    }
+
+    // ---- PKIX valid, or pinned ----------------------------------------------------------------------
+
+    // A test CA and a leaf for `librumble-test.invalid`, long-lived, made with the `openssl` CLI (see the work
+    // log for the commands); non-secret test material.
+    const CA_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/ca_cert.der");
+    const PKIX_LEAF_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/pkix_leaf_cert.der");
+    const PKIX_LEAF_KEY_DER: &[u8] = include_bytes!("../tests/fixtures/pkix_leaf_key.der");
+
+    fn ca_roots() -> Arc<RootCertStore> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(CA_CERT_DER.to_vec())).unwrap();
+        Arc::new(roots)
+    }
+
+    fn pkix_server_config() -> ServerConfig {
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(PKIX_LEAF_KEY_DER.to_vec()));
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(PKIX_LEAF_CERT_DER.to_vec())], key)
+            .expect("test fixture cert/key must be valid")
+    }
+
+    fn pkix_or_pinned(pins: Vec<CertificatePin>) -> ClientConfig {
+        let mut config = client_config();
+        pin_or_pkix_server_certificate(&mut config, pins, ca_roots()).unwrap();
+        config
+    }
+
+    /// As `connect_to`, for the server name `name`.
+    async fn connect_named(
+        name: &'static str,
+        config: ClientConfig,
+        server_config: ServerConfig,
+    ) -> std::io::Result<TlsStream<tokio::io::DuplexStream>> {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move { TlsAcceptor::from(Arc::new(server_config)).accept(server_io).await });
+        let client = connect_with_config(client_io, ServerName::try_from(name).unwrap(), Arc::new(config)).await;
+        drop(server.await);
+        client
+    }
+
+    #[tokio::test]
+    async fn pkix_or_pin_accepts_a_valid_chain() {
+        // No pin at all: the chain validates against the application's roots for the server name.
+        let client = connect_named("librumble-test.invalid", pkix_or_pinned(vec![]), pkix_server_config()).await;
+        client.unwrap();
+        // A pin that does not match changes nothing for a valid chain.
+        let client =
+            connect_named("librumble-test.invalid", pkix_or_pinned(vec![wrong_pin()]), pkix_server_config()).await;
+        client.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pkix_or_pin_falls_back_to_the_pin() {
+        // The self-signed test certificate has no anchor and no name: validation fails, the pins decide.
+        let refused = connect_named("librumble-test.invalid", pkix_or_pinned(vec![wrong_pin()]), test_server_config())
+            .await
+            .unwrap_err();
+        let mismatch = pin_mismatch(&refused).expect("neither valid nor pinned");
+        assert!(mismatch.pkix_error().is_some(), "the reason validation failed is carried");
+        assert!(mismatch.to_string().contains("does not validate"), "{mismatch}");
+        assert_eq!(mismatch.presented_pin(PinAlgorithm::Sha256), right_pin());
+        connect_named("librumble-test.invalid", pkix_or_pinned(vec![right_pin()]), test_server_config()).await.unwrap();
+        // No pin and no validity: refused, with the pin to record.
+        let refused =
+            connect_named("librumble-test.invalid", pkix_or_pinned(vec![]), test_server_config()).await.unwrap_err();
+        assert_eq!(pin_mismatch(&refused).unwrap().presented_pin(PinAlgorithm::Sha256), right_pin());
+    }
+
+    #[tokio::test]
+    async fn pkix_or_pin_checks_the_name() {
+        // A valid chain for another name is not valid for this one.
+        let refused = connect_named("other.invalid", pkix_or_pinned(vec![]), pkix_server_config()).await.unwrap_err();
+        assert!(pin_mismatch(&refused).unwrap().pkix_error().is_some());
+        // The pin of that certificate still admits it under any name.
+        let pin = CertificatePin::of(&CertificateDer::from(PKIX_LEAF_CERT_DER.to_vec()), PinAlgorithm::Sha256);
+        connect_named("other.invalid", pkix_or_pinned(vec![pin]), pkix_server_config()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pkix_or_pin_without_roots_is_an_error_and_leaves_the_config_alone() {
+        let mut config = pinned(vec![wrong_pin()]);
+        let result = pin_or_pkix_server_certificate(&mut config, vec![right_pin()], Arc::new(RootCertStore::empty()));
+        assert!(result.is_err());
+        // Still the pin-only config it was: the wrong pin refuses.
+        assert!(connect_to(config, test_server_config()).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn pin_only_configs_do_not_validate_chains() {
+        // A valid chain that is not pinned is refused by a pin-only config: no PKIX without the roots.
+        let refused =
+            connect_named("librumble-test.invalid", pinned(vec![wrong_pin()]), pkix_server_config()).await.unwrap_err();
+        assert!(pin_mismatch(&refused).unwrap().pkix_error().is_none());
     }
 
     #[tokio::test]
