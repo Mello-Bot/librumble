@@ -14,6 +14,9 @@ bytes = "1.12.2"
 prost = "0.14.4"
 rustls = { version = "0.23.46", optional = true }
 tokio-rustls = { version = "0.26.6", optional = true }
+# SHA-256 of a server certificate (`tls::CertificatePin`), the one place that names the hash (ADR-0058 D-3).
+# It is the provider rustls already links: the feature set is the one rustls enables, so no package is added.
+aws-lc-rs = { version = "1.12.0", default-features = false, features = ["aws-lc-sys"], optional = true }
 opus = "0.4.0"
 # Was only ever available transitively (via aws-lc-rs) — made direct so `voice_crypto::VoiceCryptState`
 # can zeroize its nonce/replay-history buffers on drop instead of relying on plain `Drop`.
@@ -25,7 +28,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "net", "time", "test-u
 [features]
 default = ["rustls", "legacy-udp"]
 server = ["dep:mumble-server"]
-rustls = ["dep:rustls", "dep:tokio-rustls", "tokio/net"]
+rustls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs", "tokio/net"]
 openssl = []
 legacy-udp = []
 
