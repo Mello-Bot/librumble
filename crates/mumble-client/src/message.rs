@@ -50,6 +50,9 @@ pub enum Message {
     PermissionDenied(mumble_proto::tcp::PermissionDenied),
     Acl(mumble_proto::tcp::Acl),
     QueryUsers(mumble_proto::tcp::QueryUsers),
+    /// Carries the voice key when it has one: wipe it once applied (`crypt_setup.zeroize()`;
+    /// [`zeroize::Zeroize`] is implemented for `CryptSetup`). The enum has no `Drop`, which would stop a
+    /// `match` moving a payload out.
     CryptSetup(mumble_proto::tcp::CryptSetup),
     ContextActionModify(mumble_proto::tcp::ContextActionModify),
     ContextAction(mumble_proto::tcp::ContextAction),

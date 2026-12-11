@@ -783,6 +783,9 @@ impl VoiceSession {
     /// `WireFormat` — see the module docs). `encoder` is this client's own outgoing Opus encoder,
     /// already configured by the caller (channel count, preset, bitrate — `rumble`'s concern, not
     /// this library's).
+    ///
+    /// `crypt_setup` carries the voice key: wipe the caller's copy once the session exists
+    /// (`crypt_setup.zeroize()`, [`zeroize::Zeroize`] is implemented for it), as the session keeps its own.
     pub fn new(
         crypt_setup: &mumble_proto::tcp::CryptSetup,
         server_version: Option<&mumble_proto::tcp::Version>,
@@ -820,6 +823,10 @@ impl VoiceSession {
     /// route every `Message::CryptSetup` a `Connection::next_event` yields after the initial handshake
     /// here. Returns the classified shape so the caller can react to `UnexpectedShape` (e.g. by
     /// sending `build_decrypt_iv_reply` back).
+    ///
+    /// A message with a `key` carries the voice key: wipe it afterwards (`msg.zeroize()`;
+    /// [`zeroize::Zeroize`] is implemented for `CryptSetup`). The returned [`CryptSetupUpdate`] wipes itself
+    /// when dropped.
     pub fn apply_crypt_setup_update(
         &mut self,
         msg: &mumble_proto::tcp::CryptSetup,

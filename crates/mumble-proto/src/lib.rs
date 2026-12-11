@@ -17,6 +17,24 @@ pub mod tcp_fields {
 
 #[cfg(test)]
 mod tests {
+    use zeroize::Zeroize;
+
+    #[test]
+    fn crypt_setup_zeroizes() {
+        let mut setup = super::tcp::CryptSetup {
+            key: Some(vec![0xAB; 16]),
+            client_nonce: Some(vec![0xCD; 16]),
+            server_nonce: Some(vec![0xEF; 16]),
+        };
+        setup.zeroize();
+        assert_eq!(setup, super::tcp::CryptSetup::default());
+
+        // A message with only one field set is wiped the same way.
+        let mut resync = super::tcp::CryptSetup { server_nonce: Some(vec![1; 16]), ..Default::default() };
+        resync.zeroize();
+        assert_eq!(resync.server_nonce, None);
+    }
+
     use super::tcp_fields::{message_fields, FieldKind, MessageFields};
 
     fn table(name: &str) -> &'static MessageFields {
