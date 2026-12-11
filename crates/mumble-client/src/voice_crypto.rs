@@ -245,6 +245,9 @@ impl VoiceCryptState {
     /// `WIRE_HEADER_LEN + plaintext.len()` bytes long. Size checks run before the nonce moves.
     pub(crate) fn encrypt_to_slice(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<(), EncryptError> {
         check_plaintext(plaintext)?;
+        // Invariant of this crate, not of the input: every caller sizes `out` from the plaintext it passes
+        // (`encrypt` allocates the packet, `encrypt_into` and the session's encoders reserve it), so a
+        // violation is a bug here, not something a caller or a peer can cause.
         assert_eq!(out.len(), WIRE_HEADER_LEN + plaintext.len(), "encrypt_to_slice: wrong output length");
 
         ripple_increment(&mut self.encrypt_nonce);
@@ -378,6 +381,8 @@ impl VoiceCryptState {
         }
 
         let plaintext = out(ciphertext.len());
+        // Invariant of this crate, not of the input: the callers (`decrypt`, `decrypt_into` and the session's
+        // plaintext buffer) size the slice from the `n` they are given, which is `ciphertext.len()`.
         assert_eq!(plaintext.len(), ciphertext.len(), "decrypt_with: wrong output length");
         if self.decrypt.decrypt(&self.decrypt_nonce, ciphertext, plaintext, tag).is_err() {
             // `CryptOcb2::decrypt` already zeroes `plaintext` on an error; kept so this layer does
