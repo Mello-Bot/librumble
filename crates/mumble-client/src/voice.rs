@@ -110,6 +110,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -583,14 +584,133 @@ impl From<RawVoiceEventRef<'_>> for RawVoiceEvent {
     }
 }
 
+/// The default number of per-sender Opus decoders a [`VoiceSession`] keeps (ADR-0058 D-6).
+///
+/// At most about 5-7 MB per session against a server that invents senders: a libopus decoder state is
+/// roughly 18 KB mono and 26 KB stereo. A consumer that knows the server's user limit
+/// (`ServerConfig.max_users`) may set its own with [`VoiceSession::set_max_decoders`].
+pub const DEFAULT_MAX_DECODERS: NonZeroUsize = match NonZeroUsize::new(256) {
+    Some(max) => max,
+    // 256 is not zero; the arm only keeps this constant free of `unwrap`.
+    None => NonZeroUsize::MIN,
+};
+
+/// The most entries [`DecoderTable`] reserves room for, whatever the cap: a cap above it still bounds the
+/// number of decoders but no longer promises that adding one allocates nothing.
+const MAX_RESERVED_DECODERS: usize = 1 << 16;
+
+/// One sender's Opus decoder and when it was last heard.
+struct SenderDecoder {
+    decoder: Decoder,
+    /// The value of [`DecoderTable::heard`] when this sender's last audio packet arrived.
+    last_heard: u64,
+}
+
+/// The per-sender Opus decoders of a session, at most `max` of them: when a packet arrives from a new
+/// sender and the table is full, the sender heard least recently loses its decoder.
+struct DecoderTable {
+    map: HashMap<u32, SenderDecoder>,
+    max: NonZeroUsize,
+    /// Counts the audio packets decoded; the stamp of `last_heard`. Wraps (after 2^64 packets).
+    heard: u64,
+}
+
+impl DecoderTable {
+    fn new() -> Self {
+        let mut table = Self { map: HashMap::new(), max: DEFAULT_MAX_DECODERS, heard: 0 };
+        table.reserve();
+        table
+    }
+
+    /// Reserves room for twice the cap plus two entries. A `remove` followed by an `insert` at a fixed
+    /// length can leave tombstones in the table (hashbrown), and the insert that finds none left rehashes:
+    /// in place, which allocates nothing, only while the live entries fill at most half the table. With
+    /// this room, `max + 1` entries always do.
+    fn reserve(&mut self) {
+        let wanted = self.max.get().saturating_mul(2).saturating_add(2).min(MAX_RESERVED_DECODERS);
+        self.map.reserve(wanted.saturating_sub(self.map.len()));
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, sender: u32) -> bool {
+        self.map.contains_key(&sender)
+    }
+
+    #[cfg(test)]
+    fn get(&self, sender: u32) -> Option<&Decoder> {
+        self.map.get(&sender).map(|entry| &entry.decoder)
+    }
+
+    fn remove(&mut self, sender: u32) -> bool {
+        self.map.remove(&sender).is_some()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    fn set_max(&mut self, max: NonZeroUsize) {
+        self.max = max;
+        while self.map.len() > max.get() && self.evict_least_recently_heard() {}
+        self.reserve();
+    }
+
+    /// Drops the decoder of the sender heard least recently; `false` when there is none.
+    fn evict_least_recently_heard(&mut self) -> bool {
+        let oldest = self.map.iter().min_by_key(|(_, entry)| entry.last_heard).map(|(&sender, _)| sender);
+        oldest.is_some_and(|sender| self.map.remove(&sender).is_some())
+    }
+
+    /// The decoder of `sender`, stamped as just heard. A sender without one gets a new decoder with
+    /// `channels` channels, after the least recently heard sender is dropped if the table is full.
+    fn decoder_for(&mut self, sender: u32, channels: usize) -> Result<&mut Decoder, OpusError> {
+        self.heard = self.heard.wrapping_add(1);
+        let stamp = self.heard;
+        if !self.map.contains_key(&sender) && self.map.len() >= self.max.get() {
+            self.evict_least_recently_heard();
+        }
+        let entry = match self.map.entry(sender) {
+            Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.last_heard = stamp;
+                entry
+            }
+            // `channels` is 1 or 2, so the narrowing is lossless.
+            Entry::Vacant(entry) => entry.insert(SenderDecoder {
+                decoder: Decoder::new(channels as u8, codec::SAMPLE_RATE)?,
+                last_heard: stamp,
+            }),
+        };
+        Ok(&mut entry.decoder)
+    }
+}
+
 /// A client-side voice pipeline: one OCB2 crypto session (`voice_crypto::VoiceCryptState`), this
 /// client's own Opus encoder, and one Opus decoder per remote sender (`sender_session`) — decoder
 /// state (packet-loss-concealment continuity) must not be shared across independent senders' audio
 /// streams, unlike the crypto session, which is single, shared with the server on both directions.
+///
+/// # Bounded memory
+///
+/// The session keeps at most [`Self::max_decoders`] sender decoders ([`DEFAULT_MAX_DECODERS`] unless
+/// changed), whatever the server sends. A packet from a new sender, when the session holds that many,
+/// drops the decoder of the sender heard least recently first; that sender's next packet starts a fresh
+/// decoder, which loses only its packet-loss-concealment state. A server that changes the sender id on
+/// every packet therefore costs CPU (one libopus state created per packet), not memory. The room for the
+/// decoders is reserved when the cap is set, so a new sender at the cap allocates nothing in Rust.
 pub struct VoiceSession {
     crypt: VoiceCryptState,
     encoder: Encoder,
-    decoders: HashMap<u32, Decoder>,
+    decoders: DecoderTable,
     decode_channels: DecodeChannels,
     format: WireFormat,
     /// Reused decode target for [`Self::decode_opus_payload`], sized once to
@@ -642,7 +762,7 @@ impl VoiceSession {
             CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce } => Ok(Self {
                 crypt: VoiceCryptState::new(&key, client_nonce, server_nonce),
                 encoder,
-                decoders: HashMap::new(),
+                decoders: DecoderTable::new(),
                 decode_channels: DecodeChannels::default(),
                 format: wire_format_for(server_version),
                 opus_decode_scratch: Zeroizing::new(vec![0i16; MAX_OPUS_FRAME_SAMPLES * 2]),
@@ -1059,7 +1179,25 @@ impl VoiceSession {
     /// Session ids are reused by the server: call this when a user leaves, or the next user to get that
     /// id would be decoded with the previous speaker's decoder state.
     pub fn forget_sender(&mut self, sender_session: u32) -> bool {
-        self.decoders.remove(&sender_session).is_some()
+        self.decoders.remove(sender_session)
+    }
+
+    /// The most per-sender Opus decoders the session keeps; [`DEFAULT_MAX_DECODERS`] unless changed.
+    pub fn max_decoders(&self) -> NonZeroUsize {
+        self.decoders.max
+    }
+
+    /// Changes the cap on the per-sender decoders (see [`VoiceSession`], "Bounded memory"). When the new cap
+    /// is lower than [`Self::decoder_count`], the least recently heard senders are dropped at once, as by
+    /// [`Self::forget_sender`]. Reserves the room for the new cap, so it may allocate: call it when the
+    /// session is set up, not per packet.
+    pub fn set_max_decoders(&mut self, max: NonZeroUsize) {
+        self.decoders.set_max(max);
+    }
+
+    /// The number of senders that have a decoder.
+    pub fn decoder_count(&self) -> usize {
+        self.decoders.len()
     }
 
     /// Drops the Opus decoders of every sender, for example after a reconnect.
@@ -1152,7 +1290,7 @@ fn parse_plaintext_ref(format: WireFormat, plaintext: &[u8]) -> Result<RawVoiceE
 /// `scratch`, then appends the PCM to `pcm` with one `extend_from_slice`. Free over the session's
 /// fields so that the event may borrow the session's plaintext buffer meanwhile.
 fn decode_event(
-    decoders: &mut HashMap<u32, Decoder>,
+    decoders: &mut DecoderTable,
     channels: DecodeChannels,
     scratch: &mut Zeroizing<Vec<i16>>,
     event: RawVoiceEventRef<'_>,
@@ -1161,11 +1299,7 @@ fn decode_event(
     match event {
         RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
             let channels = channels.count();
-            let decoder = match decoders.entry(sender_session) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                // `count()` is 1 or 2, so the narrowing is lossless.
-                Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
-            };
+            let decoder = decoders.decoder_for(sender_session, channels)?;
             // The scratch is created for two channels, so this replacement never happens in practice;
             // `decode_i16` is given the room of the session's channel count.
             let room = MAX_OPUS_FRAME_SAMPLES * channels;
@@ -1425,10 +1559,9 @@ mod tests {
         opus_data: &[u8],
     ) -> Result<Vec<i16>, VoiceSessionError> {
         let channels = session.decode_channels.count();
-        let decoder = match session.decoders.entry(sender_session) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
-        };
+        // The one edit of the base body: the table of the session replaces the plain map (the cap is far
+        // above the senders of these scenarios, so the decode is the same).
+        let decoder = session.decoders.decoder_for(sender_session, channels)?;
 
         let mut opus_decode_scratch = vec![0i16; MAX_OPUS_FRAME_SAMPLES * channels];
         let samples = decoder.decode_i16(opus_data, &mut opus_decode_scratch, false)?;
@@ -2355,6 +2488,106 @@ mod tests {
         assert!(matches!(server.decode_packet(&datagram), Ok(VoiceEvent::Audio { .. })));
     }
 
+    /// Delivers one audio packet of `sender` to `server` through the UDP path.
+    fn hear(client: &mut VoiceSession, server: &mut VoiceSession, sender: u32, frame: u64) {
+        let packet = relayed_audio_packet(client, sender, frame, &opus_packet(1));
+        assert!(matches!(server.decode_packet(&packet), Ok(VoiceEvent::Audio { .. })), "sender {sender}");
+    }
+
+    #[test]
+    fn the_default_cap() {
+        let (_, server) = session_pair(Some(&modern_server_version()));
+        assert_eq!(server.max_decoders(), DEFAULT_MAX_DECODERS);
+        assert_eq!(DEFAULT_MAX_DECODERS.get(), 256);
+        assert_eq!(server.decoder_count(), 0);
+    }
+
+    #[test]
+    fn decoders_never_exceed_the_cap() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(4).unwrap());
+        for sender in 1..=10 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+            assert!(server.decoder_count() <= 4);
+        }
+        assert_eq!(server.decoder_count(), 4);
+    }
+
+    #[test]
+    fn the_least_recently_heard_sender_is_evicted() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(4).unwrap());
+        for sender in 1..=4 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+        }
+        hear(&mut client, &mut server, 1, 5); // 1 is now the most recent, 2 the least
+        hear(&mut client, &mut server, 5, 6);
+        assert!(!server.decoders.contains(2), "the least recently heard sender is gone");
+        for kept in [1, 3, 4, 5] {
+            assert!(server.decoders.contains(kept), "sender {kept} is kept");
+        }
+    }
+
+    #[test]
+    fn an_evicted_sender_decodes_again() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(2).unwrap());
+        for sender in 1..=3 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+        }
+        assert!(!server.decoders.contains(1));
+        hear(&mut client, &mut server, 1, 4);
+        assert!(server.decoders.contains(1));
+        assert_eq!(server.decoder_count(), 2);
+    }
+
+    #[test]
+    fn lowering_the_cap_evicts_at_once() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        for sender in 1..=6 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+        }
+        assert_eq!(server.decoder_count(), 6);
+        server.set_max_decoders(NonZeroUsize::new(2).unwrap());
+        assert_eq!(server.decoder_count(), 2);
+        assert!(server.decoders.contains(5) && server.decoders.contains(6), "the two most recent remain");
+        assert_eq!(server.max_decoders().get(), 2);
+        // Raising it again drops nothing.
+        server.set_max_decoders(NonZeroUsize::new(10).unwrap());
+        assert_eq!(server.decoder_count(), 2);
+    }
+
+    #[test]
+    fn the_tunnel_path_is_capped_too() {
+        let (_, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(3).unwrap());
+        let mut pcm = Vec::new();
+        for sender in 1..=9u32 {
+            let audio = mumble_proto::udp::Audio {
+                sender_session: sender,
+                frame_number: u64::from(sender),
+                opus_data: opus_packet(1),
+                ..Default::default()
+            };
+            let plaintext = udp::encode(&udp::UdpMessage::Audio(audio));
+            server.decode_tunnel_packet_into(&plaintext, &mut pcm).unwrap();
+            assert!(server.decoder_count() <= 3);
+        }
+        assert_eq!(server.decoder_count(), 3);
+    }
+
+    #[test]
+    fn forgetting_a_sender_frees_a_slot() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(2).unwrap());
+        hear(&mut client, &mut server, 1, 1);
+        hear(&mut client, &mut server, 2, 2);
+        assert!(server.forget_sender(1));
+        hear(&mut client, &mut server, 3, 3);
+        assert!(server.decoders.contains(2), "a free slot meant no eviction");
+        assert!(server.decoders.contains(3));
+    }
+
     #[test]
     fn forget_sender_drops_only_that_decoder() {
         let (mut client, mut server) = session_pair(Some(&modern_server_version()));
@@ -2366,8 +2599,8 @@ mod tests {
         assert_eq!(server.decoders.len(), 2);
 
         assert!(server.forget_sender(10));
-        assert!(!server.decoders.contains_key(&10));
-        assert!(server.decoders.contains_key(&20));
+        assert!(!server.decoders.contains(10));
+        assert!(server.decoders.contains(20));
         assert!(!server.forget_sender(10), "a second call finds nothing to drop");
         assert!(!server.forget_sender(99), "an unknown sender is not an error");
 
@@ -2442,7 +2675,7 @@ mod tests {
         assert!(server.decoders.is_empty());
         let packet = relayed_audio_packet(&mut client, 5, 2, &opus);
         server.decode_packet(&packet).unwrap();
-        assert_eq!(server.decoders[&5].channels(), 2);
+        assert_eq!(server.decoders.get(5).unwrap().channels(), 2);
 
         server.set_decode_channels(DecodeChannels::Mono);
         let packet = relayed_audio_packet(&mut client, 5, 3, &opus);
