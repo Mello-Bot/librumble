@@ -229,6 +229,16 @@ impl ConnectError {
         }
     }
 
+    /// The pin mismatch, when a pinned config ([`crate::tls::pin_server_certificate`]) refused the server in the TLS
+    /// handshake ([`ConnectError::Tls`]): the certificate it presented and its pin, for a prompt or a record.
+    #[cfg(feature = "rustls")]
+    pub fn pin_mismatch(&self) -> Option<&crate::tls::CertificatePinMismatch> {
+        match self {
+            ConnectError::Tls(error) => crate::tls::pin_mismatch(error),
+            _ => None,
+        }
+    }
+
     /// Whether the error is a timeout (of a stage or of the overall deadline).
     pub fn is_timeout(&self) -> bool {
         matches!(self, ConnectError::TimedOut { .. })

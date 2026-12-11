@@ -12,6 +12,65 @@
 //! `peer_certificates` exposes the chain so a caller can implement fingerprint pinning on top,
 //! mirroring the fork's `Connection::peerCert()` (§8).
 //!
+//! # Verifying the server
+//!
+//! [`client_config`] accepts any certificate, because the official client's trust decision is the application's.
+//! This module offers the parts of that decision, and keeps no store and no policy:
+//!
+//! - [`CertificatePin`]: the SHA-256 of the leaf certificate, with its algorithm, in a text form
+//!   (`sha256:<hex>`) an application can store;
+//! - [`pin_server_certificate`]: a config that accepts only a certificate with one of the given pins, and fails
+//!   the TLS handshake, before any Mumble message is sent, when none matches;
+//! - [`peer_pin`] and [`CertificatePinMismatch`]: the pin of the certificate the server presented, read after a
+//!   handshake of an accept-any config or taken from a refusal ([`pin_mismatch`],
+//!   [`ConnectError::pin_mismatch`](crate::connect::ConnectError::pin_mismatch)).
+//!
+//! Trust on first use, the model of SSH host keys, is these parts in this order. A client with a user shows
+//! the pin and asks; a client without one, such as a bot, applies its own policy:
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use mumble_client::connect::{connect_host, Timeouts};
+//! use mumble_client::tls::{self, CertificatePin, PinAlgorithm};
+//!
+//! # async fn run(stored: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+//! let timeouts = Timeouts::default();
+//! let (stream, _address) = match stored {
+//!     // A server seen before: only the certificate recorded for it is accepted.
+//!     Some(text) => {
+//!         let pin: CertificatePin = text.parse()?;
+//!         let mut config = tls::client_config();
+//!         tls::pin_server_certificate(&mut config, vec![pin])?;
+//!         match connect_host("mumble.example.org", 64738, Arc::new(config), &timeouts).await {
+//!             Ok(connected) => connected,
+//!             Err(error) => {
+//!                 if let Some(mismatch) = error.pin_mismatch() {
+//!                     // The certificate changed: stop, and show or log what the server presented.
+//!                     eprintln!("presented {}", mismatch.presented_pin(PinAlgorithm::Sha256));
+//!                 }
+//!                 return Err(error.into());
+//!             }
+//!         }
+//!     }
+//!     // A first use: accept whatever is presented, but record it before the password is sent.
+//!     None => {
+//!         let connected =
+//!             connect_host("mumble.example.org", 64738, Arc::new(tls::client_config()), &timeouts).await?;
+//!         if let Some(pin) = tls::peer_pin(&connected.0, PinAlgorithm::Sha256) {
+//!             let _text_to_store = pin.to_string(); // `sha256:...`
+//!             // Persist it here; then continue with `Connection::establish` on `connected.0`.
+//!         }
+//!         connected
+//!     }
+//! };
+//! # drop(stream);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A pin identifies one certificate: when the server renews it, the pin has to be replaced (several pins
+//! allow a planned change).
+//!
 //! A registered Mumble user is recognised by the TLS client certificate it presents:
 //! [`client_config_with_client_auth`] builds a config carrying one, and [`connect_with_config`]
 //! connects with a config shared between connections.
@@ -24,7 +83,10 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WantsClientCert;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, OtherError,
+    SignatureScheme,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -52,7 +114,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls12(&self.provider, message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -61,12 +123,33 @@ impl ServerCertVerifier for AcceptAnyServerCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls13(&self.provider, message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider.signature_verification_algorithms.supported_schemes()
     }
+}
+
+/// The handshake-signature check both server verifiers share, so neither is weaker than the other: the
+/// signature must verify under the certificate's key with the provider's algorithms.
+fn verify_tls12(
+    provider: &CryptoProvider,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    rustls::crypto::verify_tls12_signature(message, cert, dss, &provider.signature_verification_algorithms)
+}
+
+/// As [`verify_tls12`], for TLS 1.3.
+fn verify_tls13(
+    provider: &CryptoProvider,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &provider.signature_verification_algorithms)
 }
 
 /// The shared base of both config builders: aws-lc-rs provider, default protocol versions and the
@@ -333,6 +416,161 @@ impl std::error::Error for PinParseError {}
 /// (so before the password is sent).
 pub fn peer_pin<IO>(stream: &TlsStream<IO>, algorithm: PinAlgorithm) -> Option<CertificatePin> {
     peer_certificates(stream)?.first().map(|leaf| CertificatePin::of(leaf, algorithm))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pinning the server certificate (ADR-0058 D-1)
+// ---------------------------------------------------------------------------------------------
+
+/// [`pin_server_certificate`] was given no pin: a pinned config with nothing to match would refuse every
+/// server, or, worse, be mistaken for a config that checks something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoPins;
+
+impl fmt::Display for NoPins {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no certificate pin was given")
+    }
+}
+
+impl std::error::Error for NoPins {}
+
+/// The refusal of a pinned config: the leaf certificate the server presented matched no pin. It travels
+/// inside the TLS error ([`pin_mismatch`], [`ConnectError::pin_mismatch`](crate::connect::ConnectError::pin_mismatch)),
+/// so an application can show the presented certificate and its pin (a prompt of a client with a user) or
+/// record them (a bot) with no second connection.
+///
+/// Nothing of the Mumble protocol has been sent when this is returned: the TLS handshake ends with an alert
+/// before the `Version` and `Authenticate` messages, so no password leaves the client, and no client
+/// certificate has been presented.
+#[derive(Debug, Clone)]
+pub struct CertificatePinMismatch {
+    presented: CertificateDer<'static>,
+    expected: Arc<[CertificatePin]>,
+}
+
+impl CertificatePinMismatch {
+    /// The DER of the leaf certificate the server presented.
+    pub fn presented_certificate(&self) -> &CertificateDer<'static> {
+        &self.presented
+    }
+
+    /// The pin of the presented certificate with `algorithm`, in the form to store.
+    pub fn presented_pin(&self, algorithm: PinAlgorithm) -> CertificatePin {
+        CertificatePin::of(&self.presented, algorithm)
+    }
+
+    /// The pins the config was given.
+    pub fn expected(&self) -> &[CertificatePin] {
+        &self.expected
+    }
+}
+
+impl fmt::Display for CertificatePinMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the server certificate matches none of the {} pinned certificates", self.expected.len())
+    }
+}
+
+impl std::error::Error for CertificatePinMismatch {}
+
+/// The pin mismatch inside the error of [`connect`] or [`connect_with_config`], if that is why the TLS
+/// handshake failed.
+pub fn pin_mismatch(error: &std::io::Error) -> Option<&CertificatePinMismatch> {
+    let tls_error = error.get_ref()?.downcast_ref::<TlsError>()?;
+    match tls_error {
+        TlsError::InvalidCertificate(CertificateError::Other(other)) => {
+            other.0.downcast_ref::<CertificatePinMismatch>()
+        }
+        _ => None,
+    }
+}
+
+/// Accepts a server whose leaf certificate matches one of its pins; the handshake signature is still verified
+/// with the provider, as without pins.
+#[derive(Debug)]
+struct PinnedServerCert {
+    provider: Arc<CryptoProvider>,
+    pins: Arc<[CertificatePin]>,
+}
+
+impl PinnedServerCert {
+    fn allows(&self, certificate: &CertificateDer<'_>) -> bool {
+        // One digest per algorithm in use, however many pins share it.
+        let mut digests: Vec<(PinAlgorithm, Vec<u8>)> = Vec::new();
+        self.pins.iter().any(|pin| {
+            let algorithm = pin.algorithm();
+            let position = match digests.iter().position(|(known, _)| *known == algorithm) {
+                Some(position) => position,
+                None => {
+                    digests.push((algorithm, algorithm.digest(certificate.as_ref())));
+                    digests.len() - 1
+                }
+            };
+            *pin.digest() == *digests[position].1
+        })
+    }
+}
+
+impl ServerCertVerifier for PinnedServerCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if self.allows(end_entity) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let mismatch =
+            CertificatePinMismatch { presented: end_entity.clone().into_owned(), expected: Arc::clone(&self.pins) };
+        Err(TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(mismatch)))))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12(&self.provider, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13(&self.provider, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Makes `config` accept a server only when its leaf certificate matches one of `pins` (several pins allow a
+/// planned change of certificate). The TLS handshake signature is still verified with `config`'s crypto
+/// provider, as without pins, so a server must also hold the key of the certificate it presents. Works on a
+/// config with or without a client certificate ([`client_config`], [`client_config_with_client_auth`]).
+///
+/// Replaces whatever server verifier `config` had, including one the caller installed; a second call
+/// replaces the first. A session ticket stored by a connection made with another verifier is not resumed
+/// (rustls ties resumption to the verifier), so a pinned config never skips the pin check.
+///
+/// # Errors
+///
+/// [`NoPins`] when `pins` is empty; `config` is left as it was.
+pub fn pin_server_certificate(config: &mut ClientConfig, pins: Vec<CertificatePin>) -> Result<(), NoPins> {
+    if pins.is_empty() {
+        return Err(NoPins);
+    }
+    let provider = Arc::clone(config.crypto_provider());
+    config.dangerous().set_certificate_verifier(Arc::new(PinnedServerCert { provider, pins: pins.into() }));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -631,6 +869,273 @@ mod tests {
         assert_eq!(pin, CertificatePin::of(&CertificateDer::from(TEST_CERT_DER.to_vec()), PinAlgorithm::Sha256));
         assert!(pin.matches(&CertificateDer::from(TEST_CERT_DER.to_vec())));
         drop(server.await.unwrap());
+    }
+
+    // ---- pinning the server certificate -------------------------------------------------------------
+
+    fn test_cert() -> CertificateDer<'static> {
+        CertificateDer::from(TEST_CERT_DER.to_vec())
+    }
+
+    fn right_pin() -> CertificatePin {
+        CertificatePin::of(&test_cert(), PinAlgorithm::Sha256)
+    }
+
+    fn wrong_pin() -> CertificatePin {
+        abc_pin()
+    }
+
+    fn pinned(pins: Vec<CertificatePin>) -> ClientConfig {
+        let mut config = client_config();
+        pin_server_certificate(&mut config, pins).unwrap();
+        config
+    }
+
+    /// Connects `config` to an in-process server with `server_config`, returning the client's result and
+    /// whether the server's handshake completed.
+    async fn connect_to(
+        config: ClientConfig,
+        server_config: ServerConfig,
+    ) -> (std::io::Result<TlsStream<tokio::io::DuplexStream>>, bool) {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server =
+            tokio::spawn(async move { TlsAcceptor::from(Arc::new(server_config)).accept(server_io).await.is_ok() });
+        let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+        let client = connect_with_config(client_io, server_name, Arc::new(config)).await;
+        (client, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn pinned_config_connects_to_the_pinned_server() {
+        let (client, server_done) = connect_to(pinned(vec![right_pin()]), test_server_config()).await;
+        assert!(server_done);
+        assert_eq!(peer_certificates(&client.unwrap()).map(<[_]>::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_pin_fails_the_tls_handshake_before_any_message() {
+        let (client, server_done) = connect_to(pinned(vec![wrong_pin()]), test_server_config()).await;
+        let error = client.expect_err("a certificate that matches no pin is refused");
+        assert!(!server_done, "the server's handshake does not complete, so no Mumble frame can follow");
+        let mismatch = pin_mismatch(&error).expect("the refusal carries the mismatch");
+        assert_eq!(mismatch.presented_certificate().as_ref(), TEST_CERT_DER);
+        assert_eq!(mismatch.presented_pin(PinAlgorithm::Sha256), right_pin());
+        assert_eq!(mismatch.expected(), [wrong_pin()]);
+        assert!(mismatch.to_string().contains("1 pinned"));
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_a_pin_mismatch_is_not_reported_as_one() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        drop(server_io); // nothing to handshake with
+        let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+        let error = connect_with_config(client_io, server_name, Arc::new(pinned(vec![right_pin()]))).await.unwrap_err();
+        assert!(pin_mismatch(&error).is_none());
+        assert!(pin_mismatch(&std::io::Error::other("plain")).is_none());
+    }
+
+    #[tokio::test]
+    async fn any_of_several_pins_is_enough() {
+        let (client, _) = connect_to(pinned(vec![wrong_pin(), right_pin()]), test_server_config()).await;
+        client.unwrap();
+        let (client, _) = connect_to(pinned(vec![right_pin(), wrong_pin()]), test_server_config()).await;
+        client.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pins_work_with_a_client_certificate() {
+        let key = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()));
+        let with_pins = |pins| {
+            let mut config = client_config_with_client_auth(vec![test_cert()], key()).unwrap();
+            pin_server_certificate(&mut config, pins).unwrap();
+            config
+        };
+        let (client, server_done) = connect_to(with_pins(vec![right_pin()]), client_auth_server_config()).await;
+        client.unwrap();
+        assert!(server_done, "the server saw the client certificate");
+        let (client, server_done) = connect_to(with_pins(vec![wrong_pin()]), client_auth_server_config()).await;
+        assert!(pin_mismatch(&client.unwrap_err()).is_some());
+        assert!(!server_done);
+    }
+
+    #[tokio::test]
+    async fn no_pins_is_refused_and_leaves_the_config_alone() {
+        let mut config = client_config();
+        assert_eq!(pin_server_certificate(&mut config, vec![]), Err(NoPins));
+        assert!(NoPins.to_string().contains("no certificate pin"));
+        // Still the accept-any verifier it was.
+        connect_to(config, test_server_config()).await.0.unwrap();
+        // And a config that was pinned stays pinned after a refused second call.
+        let mut config = pinned(vec![wrong_pin()]);
+        assert_eq!(pin_server_certificate(&mut config, vec![]), Err(NoPins));
+        assert!(connect_to(config, test_server_config()).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn pinning_replaces_the_verifier() {
+        let mut config = pinned(vec![right_pin()]);
+        pin_server_certificate(&mut config, vec![wrong_pin()]).unwrap();
+        assert!(connect_to(config, test_server_config()).await.0.is_err(), "the old pin is gone");
+        let mut config = pinned(vec![wrong_pin()]);
+        pin_server_certificate(&mut config, vec![right_pin()]).unwrap();
+        connect_to(config, test_server_config()).await.0.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stored_ticket_does_not_skip_the_pin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // The server sends TLS 1.3 tickets after the handshake; the client stores one when it reads.
+        let server_config = Arc::new(test_server_config());
+        let session = |config: Arc<ClientConfig>| {
+            let server_config = Arc::clone(&server_config);
+            async move {
+                let (client_io, server_io) = tokio::io::duplex(8192);
+                let server = tokio::spawn(async move {
+                    let mut tls = TlsAcceptor::from(server_config).accept(server_io).await.unwrap();
+                    tls.write_all(b"x").await.unwrap();
+                    tls.flush().await.unwrap();
+                    tls
+                });
+                let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
+                let client = connect_with_config(client_io, server_name, config).await;
+                let outcome = match client {
+                    Ok(mut tls) => {
+                        let mut byte = [0u8; 1];
+                        tls.read_exact(&mut byte).await.unwrap();
+                        Ok(tls.get_ref().1.handshake_kind())
+                    }
+                    Err(error) => Err(error),
+                };
+                drop(server.await);
+                outcome
+            }
+        };
+        let open = Arc::new(client_config());
+        assert_eq!(session(Arc::clone(&open)).await.unwrap(), Some(rustls::HandshakeKind::Full));
+        assert_eq!(
+            session(Arc::clone(&open)).await.unwrap(),
+            Some(rustls::HandshakeKind::Resumed),
+            "the accept-any config resumes, so the ticket is really stored"
+        );
+        // A copy of that config shares its ticket store; with a wrong pin it must still refuse the server.
+        let mut wrong = (*open).clone();
+        pin_server_certificate(&mut wrong, vec![wrong_pin()]).unwrap();
+        let error = session(Arc::new(wrong)).await.expect_err("a ticket must not stand in for the pin");
+        assert!(pin_mismatch(&error).is_some());
+    }
+
+    /// A server that presents the pinned certificate but signs with another key.
+    #[derive(Debug)]
+    struct ImpostorResolver(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for ImpostorResolver {
+        fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pin_does_not_replace_the_proof_of_the_key() {
+        let other_key = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(RSA_KEY_PKCS1_DER.to_vec()));
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&other_key).unwrap();
+        let impostor = ImpostorResolver(Arc::new(rustls::sign::CertifiedKey::new(vec![test_cert()], signing_key)));
+        let server_config = || {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(ImpostorResolver(Arc::clone(&impostor.0))))
+        };
+        // The certificate is the pinned one, but the server cannot sign for it: refused, by a signature
+        // error and not as a pin mismatch.
+        let (client, server_done) = connect_to(pinned(vec![right_pin()]), server_config()).await;
+        let error = client.expect_err("the handshake signature does not verify");
+        assert!(pin_mismatch(&error).is_none());
+        assert!(!server_done);
+        // The accept-any config has the same check.
+        assert!(connect_to(client_config(), server_config()).await.0.is_err());
+    }
+
+    #[test]
+    fn a_verifier_without_pins_accepts_nothing() {
+        // Unreachable through `pin_server_certificate`, which refuses an empty list; the verifier is safe on its own.
+        let verifier = PinnedServerCert {
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            pins: Arc::from(Vec::<CertificatePin>::new()),
+        };
+        let name = ServerName::try_from("librumble-test.invalid").unwrap();
+        let verdict = verifier.verify_server_cert(&test_cert(), &[], &name, &[], UnixTime::now());
+        assert!(verdict.is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_address_reports_the_mismatch() {
+        use crate::connect::{connect_address, ConnectError, ConnectStage, Timeouts};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            TlsAcceptor::from(Arc::new(test_server_config())).accept(stream).await.is_ok()
+        });
+        let error = connect_address(
+            address,
+            ServerName::try_from("librumble-test.invalid").unwrap(),
+            Arc::new(pinned(vec![wrong_pin()])),
+            &Timeouts::default(),
+            || {},
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(error, ConnectError::Tls(_)));
+        assert_eq!(error.stage(), Some(ConnectStage::TlsHandshake));
+        assert_eq!(error.pin_mismatch().unwrap().presented_pin(PinAlgorithm::Sha256), right_pin());
+        assert!(!server.await.unwrap());
+        // Other errors carry none.
+        assert!(ConnectError::NoAddress.pin_mismatch().is_none());
+    }
+
+    /// Trust on first use for a client with no user (a bot): the first certificate of a server is accepted
+    /// and recorded without interaction, later connections are pinned to it, a changed certificate is refused
+    /// with the pin of what was presented.
+    #[tokio::test]
+    async fn trust_on_first_use_without_interaction() {
+        // First use: accept anything, then read the pin before sending any Mumble message.
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server =
+            tokio::spawn(
+                async move { TlsAcceptor::from(Arc::new(test_server_config())).accept(server_io).await.unwrap() },
+            );
+        let name = || ServerName::try_from("librumble-test.invalid").unwrap();
+        let stream = connect(client_io, name()).await.unwrap();
+        let recorded = peer_pin(&stream, PinAlgorithm::Sha256).unwrap().to_string(); // what the application stores
+        drop((stream, server.await.unwrap()));
+
+        // Later: the stored text becomes the pin; the same certificate is accepted.
+        let stored: CertificatePin = recorded.parse().unwrap();
+        connect_to(pinned(vec![stored.clone()]), test_server_config()).await.0.unwrap();
+
+        // The server now presents another certificate: refused, and the refusal carries its pin.
+        let other = CertificateDer::from(RSA_CERT_DER.to_vec());
+        let other_server = || {
+            // An RSA certificate needs its own key; reuse the client-auth fixture pair as a server identity.
+            let key = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(RSA_KEY_PKCS1_DER.to_vec()));
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![CertificateDer::from(RSA_CERT_DER.to_vec())], key)
+                .unwrap()
+        };
+        let (client, _) = connect_to(pinned(vec![stored]), other_server()).await;
+        let error = client.unwrap_err();
+        let mismatch = pin_mismatch(&error).unwrap();
+        assert_eq!(mismatch.presented_pin(PinAlgorithm::Sha256), CertificatePin::of(&other, PinAlgorithm::Sha256));
+        assert_ne!(mismatch.presented_pin(PinAlgorithm::Sha256).to_string(), recorded);
     }
 
     // ---- the buffered reader, writer and split over a real TLS stream ----------------------------
