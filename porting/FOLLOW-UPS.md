@@ -15,24 +15,24 @@ consumers' pins moved together.
 
 | Id | Item | Source | Status |
 | --- | --- | --- | --- |
-| F-R1-1 | Recursive decode of the legacy `0xF8` varint marker (`udp/legacy.rs`) and an unbounded `UDPTunnel` payload: a server that claims to be pre-1.5 can abort the process (stack overflow, reproduced) | `porting/reviews/2026-12-11-rust-review.md` 1 | open (wave 1, WP-L06) |
 | F-R1-2 | `CryptOcb2::decrypt` authenticated nothing with an empty tag and panicked with one longer than 16 bytes (inherited from libmumble) | review 2 | open (Mello-Bot/librumble#9) |
 | F-R1-3 | `handshake::Credentials` keeps the password and tokens in public, cloneable, never-zeroed `String`s (librumble-bot works around it, W1) | review 3 | open (wave 2, breaking) |
-| F-R1-4 | OCB2 key and nonces travel in cloneable, never-zeroed types (`CryptSetup`, `HandshakeOutcome`, `Message`/`Event`); wave 1 zeroes them on `Drop` and keeps `Clone` | review 4 | open (wave 1, WP-L06) |
-| F-R1-5 | One Opus decoder per server-chosen `sender_session`, without a cap | review 5 | open (wave 1, WP-L06) |
+| F-R1-4 | OCB2 key and nonces travel in cloneable, never-zeroed types (`CryptSetup`, `HandshakeOutcome`, `Message`/`Event`). Wave 1 (WP-L06) did `CryptSetupUpdate` (zeroized on drop, `Clone` kept) and `Zeroize` for `CryptSetup`, so consumers wipe the copies they own; `Drop` on the prost type, `HandshakeOutcome`, `Message` and `Event` is breaking (E0509 in `CryptSetup { .., ..Default }` and in moves out of `HandshakeOutcome`) and moves to wave 2, with findings 3 and 17 | review 4; ADR-0058 D-9 | open (wave 2, breaking) |
 | F-R1-6 | State collected during the handshake, before `ServerSync`, has no limit | review 6 | open (wave 2, breaking) |
 | F-R1-7 | Public error enums are not `#[non_exhaustive]`, unlike `ConnectError` | review 7 | open (wave 2, breaking) |
 | F-R1-8 | Project rules not enforced by tools: no workspace `[lints]` table, missing docs (161 items in `mumble-client`), `#[allow]` without `reason` | review 8 | owner |
-| F-R1-9 | `connect_host` dials every resolved address with no hook to reserve a connection budget per address (librumble-bot W2) | review 9 | open (wave 1, WP-L06) |
-| F-R1-10 | No help to pin or verify the server certificate; the bot verifies nothing. The method (TOFU, configured fingerprint, both) is decided on the WP-L06 plan | review 10 | open (wave 1, WP-L06) |
-| F-R1-11 | `late`/`lost` counters can go below zero and wrap to `u32::MAX` | review 11 | open (wave 1, WP-L06) |
-| F-R1-12 | `Debug` missing on `VoiceSession`, `VoiceCryptState`, `CryptOcb2`, `Encoder`, `Decoder` (redacted where secret) | review 12 | open (wave 1, WP-L06) |
 | F-R1-13 | Comments that are not timeless, and 21 references to `PORTING.md`, which is not in the repository | review 13 | owner |
-| F-R1-14 | `unwrap`/`assert` without a justification in library code | review 14 | open (wave 1, WP-L06) |
 | F-R1-15 | Rough edges of the public API (`Channels` instead of `u8`, `&mut self` getters, `bool` toggles, unused `_now`, `ServerSync` without session becoming 0, `Reject` printed with `{:?}`) | review 15 | open (wave 2, breaking) |
 | F-R1-16 | Reserved or parallel surface: empty `openssl` feature, empty `server` crate, deprecated `UdpFallbackPolicy`, unbuffered free functions duplicating `Connection` | review 16 | open (wave 2, breaking) |
 | F-R1-17 | Generated protocol types in the public API (`Message`, `HandshakeOutcome`, `VoiceSession::new`) | review 17 | open (wave 2, breaking) |
-| F-R1-P | `impl From<&VoiceCryptState> for PingStats`: both consumers build `PingStats` by hand | review "b" 4 | open (wave 1, WP-L06) |
+| F-R1-1b | A distinct error for a legacy varint that nests the `0xF8` marker more than 8 times (today `UnexpectedEof`, as upstream's single validity flag) | WP-L06 T1 | open (wave 2, with F-R1-7) |
+| F-R1-1c | `DecryptError::TooLong`: a pre-decryption limit on UDP datagrams (1024 like the official client, or 1028 like Murmur's largest), treated by `ResyncRule` as neither failure nor good | WP-L06 plan D-8 (R6-01) | open (wave 2, after F-R1-7) |
+| F-R1-10b | SPKI pins (`CertificatePin` constructor over the public key; needs an X.509 parser) | WP-L06 D-2 | open |
+| F-R1-10c | Check Grumble against the 1024-byte tunnel limit | WP-L06 plan 2.1 | open |
+| F-R1-10d | The bot's certificate support and its default policy (pins, roots, first-use record) | WP-L06 D-14 | upstream (librumble-bot) |
+| F-R1-10e | near stores a pin per Mumble client or records the first certificate, and shows a changed one | WP-L06 D-14 | upstream (near) |
+| F-R1-5b | Measure the libopus decoder state size (`opus_decoder_get_size`) and correct the estimate in the rustdoc of `DEFAULT_MAX_DECODERS` | WP-L06 D-6 | open |
+| F-R1-4b | Wiping librumble's own read-path copies of a `CryptSetup` frame (`tcp.rs` frame buffer); rustls's own buffers stay out of reach | WP-L06 D-9 (C) | open |
 | F-R1-A1 | Shared server-state model (roster reducer): rumble (`state/roster.rs`) and librumble-bot (`state/apply.rs`) each have one, with different `ChannelRemove` semantics. Against PORTING §10: a separate plan and an ADR after both waves (owner, 2026-12-11) | review "b" 1; librumble-bot review A1 | owner (separate plan) |
 | F-R1-A2 | Blob model (empty, inline or hash field; Murmur's 128 UTF-16 rule; `RequestBlob` answer recognition); rumble does not handle hash-only textures | librumble-bot review A2 | open |
 | F-R1-A3 | Adaptive frame limit after `ServerConfig` in `Connection`/`ConnectionReader` | librumble-bot review A3 | open |
@@ -45,4 +45,13 @@ consumers' pins moved together.
 
 ## Closed
 
-None.
+| Id | Item | Closed by |
+| --- | --- | --- |
+| F-R1-1 | Recursive decode of the legacy `0xF8` varint marker (`udp/legacy.rs`) and an unbounded `UDPTunnel` payload: a server that claims to be pre-1.5 can abort the process (stack overflow, reproduced) | fix(legacy-udp) and fix(voice) of WP-L06; a distinct error for over-nested markers is wave 2 (row below) |
+| F-R1-5 | One Opus decoder per server-chosen `sender_session`, without a cap | feat(voice) of WP-L06 |
+| F-R1-9 | `connect_host` dials every resolved address with no hook to reserve a connection budget per address (librumble-bot W2) | feat(connect) of WP-L06; the bot adopting it is a librumble-bot row |
+| F-R1-10 | No help to pin or verify the server certificate; the bot verifies nothing. The method (TOFU, configured fingerprint, both) is decided on the WP-L06 plan | feat(tls) of WP-L06 (library part); the bot and near use it in their own work packages (D-14) |
+| F-R1-11 | `late`/`lost` counters can go below zero and wrap to `u32::MAX` | fix(voice-crypto) of WP-L06 |
+| F-R1-12 | `Debug` missing on `VoiceSession`, `VoiceCryptState`, `CryptOcb2`, `Encoder`, `Decoder` (redacted where secret) | feat(voice) and feat(mumble-crypto) of WP-L06 |
+| F-R1-14 | `unwrap`/`assert` without a justification in library code | refactor(legacy-udp) and docs(voice-crypto) of WP-L06 |
+| F-R1-P | `impl From<&VoiceCryptState> for PingStats`: both consumers build `PingStats` by hand | feat(ping) of WP-L06 |
