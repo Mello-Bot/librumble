@@ -209,21 +209,22 @@ impl CryptOcb2 {
 
     /// Decrypts `ciphertext` into `out` (must be exactly the same length), verifying `tag` — the
     /// first `N` bytes of the full 16-byte tag (§7.5 truncates the wire tag to 3 bytes, so `N` is 3
-    /// on the wire and [`TAG_SIZE`] for a full tag). `N` is checked at compile time to lie in
+    /// on the wire and [`TAG_SIZE`] for a full tag). `N` is checked at build time to lie in
     /// [`MIN_TAG_SIZE`]`..=`[`TAG_SIZE`], so the tag is always computed and compared (DEV-33,
-    /// STEP_6.md):
+    /// STEP_6.md). The check runs at monomorphization: `cargo build` and `cargo test` report it,
+    /// `cargo check`, `cargo clippy` and rust-analyzer do not.
     ///
     /// ```compile_fail
     /// # use mumble_crypto::{CryptOcb2, KEY_SIZE, NONCE_SIZE};
     /// let ocb = CryptOcb2::new(&[0; KEY_SIZE]);
-    /// // An empty tag would decrypt without authenticating: rejected at compile time.
+    /// // An empty tag would decrypt without authenticating: rejected at build time.
     /// let _ = ocb.decrypt(&[0; NONCE_SIZE], &[], &mut [], &[0u8; 0]);
     /// ```
     ///
     /// ```compile_fail
     /// # use mumble_crypto::{CryptOcb2, KEY_SIZE, NONCE_SIZE};
     /// let ocb = CryptOcb2::new(&[0; KEY_SIZE]);
-    /// // A tag longer than the 16 bytes OCB2 computes: rejected at compile time.
+    /// // A tag longer than the 16 bytes OCB2 computes: rejected at build time.
     /// let _ = ocb.decrypt(&[0; NONCE_SIZE], &[], &mut [], &[0u8; 17]);
     /// ```
     ///
@@ -233,6 +234,11 @@ impl CryptOcb2 {
     /// fork's `std::equal` is not, and DEV-21 (STEP_6.md) extends the fix PORTING.md §7.6 explicitly
     /// asks for on the tag to this comparison too, since both compare secret-key-derived material
     /// against attacker-controlled input in a decrypt path.
+    ///
+    /// # Errors
+    /// [`AuthenticationFailed`] when the tag does not match or the counter-cryptanalysis check
+    /// rejects the packet. OCB2 writes plaintext before it can check the tag, so on an error `out`
+    /// is filled with zeros: it never holds unauthenticated plaintext.
     ///
     /// # Panics
     /// If `out.len() != ciphertext.len()`.
@@ -284,6 +290,7 @@ impl CryptOcb2 {
         // Counter-cryptanalysis (§7.4 point 1): reject if the reconstructed final block collides
         // with `delta` -- the exact condition a forged packet in the described attack would need.
         if bool::from(final_block.ct_eq(&delta)) {
+            out.fill(0); // the full blocks are already written.
             return Err(AuthenticationFailed);
         }
 
@@ -295,6 +302,7 @@ impl CryptOcb2 {
         if bool::from(computed_tag[..N].ct_eq(tag)) {
             Ok(())
         } else {
+            out.fill(0);
             Err(AuthenticationFailed)
         }
     }
@@ -435,6 +443,43 @@ mod tests {
 
         let mut out = vec![0u8; plaintext.len()];
         assert_eq!(ocb.decrypt(&nonce, &ciphertext, &mut out, &tag), Err(AuthenticationFailed));
+    }
+
+    #[test]
+    fn decrypt_rejects_a_tampered_wire_tag_and_clears_the_output() {
+        let ocb = cipher();
+        let nonce = [0x45; NONCE_SIZE];
+        // Longer than one block, so full blocks are written before the tag is checked.
+        let plaintext = b"a voice payload longer than one OCB2 block".to_vec();
+
+        let mut ciphertext = vec![0u8; plaintext.len()];
+        let mut tag = [0u8; TAG_SIZE];
+        ocb.encrypt(&nonce, &plaintext, &mut ciphertext, &mut tag);
+
+        let mut wire_tag = [tag[0], tag[1], tag[2]];
+        wire_tag[2] ^= 1;
+
+        let mut out = vec![0xAA; plaintext.len()];
+        assert_eq!(ocb.decrypt(&nonce, &ciphertext, &mut out, &wire_tag), Err(AuthenticationFailed));
+        assert!(out.iter().all(|&b| b == 0), "no unauthenticated plaintext is left in out");
+    }
+
+    #[test]
+    fn decrypt_accepts_the_shortest_and_the_full_tag() {
+        let ocb = cipher();
+        let nonce = [0x46; NONCE_SIZE];
+        let plaintext = b"bounds of the tag length".to_vec();
+
+        let mut ciphertext = vec![0u8; plaintext.len()];
+        let mut tag = [0u8; TAG_SIZE];
+        ocb.encrypt(&nonce, &plaintext, &mut ciphertext, &mut tag);
+
+        let mut out = vec![0u8; plaintext.len()];
+        let shortest: &[u8; MIN_TAG_SIZE] = tag.first_chunk().unwrap(); // MIN_TAG_SIZE <= TAG_SIZE.
+        assert_eq!(ocb.decrypt(&nonce, &ciphertext, &mut out, shortest), Ok(()));
+        assert_eq!(out, plaintext);
+        assert_eq!(ocb.decrypt(&nonce, &ciphertext, &mut out, &tag), Ok(()));
+        assert_eq!(out, plaintext);
     }
 
     #[test]
