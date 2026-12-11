@@ -227,3 +227,17 @@ other step, as §12 itself notes.
   — independent of this step's crypto work except that decrypted `Audio.opus_data` bytes (once
   `VoiceCryptState::decrypt` + `udp::decode` are eventually wired together, STEP 8) are what STEP_7's
   decoder will actually consume.
+
+## Amendment, 2026-12-11: the decrypt tag has a checked, fixed length (DEV-33)
+
+- **[DEV-33] `CryptOcb2::decrypt` takes `tag: &[u8; N]` with `N` in `MIN_TAG_SIZE..=TAG_SIZE` (3 to 16),
+  checked at compile time, instead of the fork's `BufViewConst tag`.** The fork (`CryptOCB2.cpp:181-200`)
+  returns the plaintext without computing the tag when `tag` is empty, and its `std::equal` over
+  `tag.begin()..tag.end()` reads past the 16-byte computed tag when `tag` is longer (undefined behaviour;
+  a slice-index panic in the first port). The port copied both: an empty tag decrypted without
+  authenticating. The official client has neither path: `CryptStateOCB2::ocb_decrypt` always writes the
+  computed tag and its caller always compares 3 bytes. A fixed-size array makes both misuses fail to
+  compile (two `compile_fail` doc tests); 3 is the shortest tag accepted, the wire format's length (§7.5).
+  No wire byte changes. `voice_crypto` splits the 4-byte header with `split_first_chunk`, so the wire tag
+  reaches OCB2 as `&[u8; 3]`. Found by the 2026-12-11 Rust review; fix approved by the owner the same day.
+  A breaking change of `mumble-crypto`'s public API; no consumer outside this workspace calls it.
