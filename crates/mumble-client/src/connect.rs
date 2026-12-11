@@ -38,7 +38,7 @@ use crate::ping::{MAX_IN_FLIGHT_PINGS, PING_INTERVAL};
 #[cfg(feature = "rustls")]
 mod dial;
 #[cfg(feature = "rustls")]
-pub use dial::{connect_address, connect_host};
+pub use dial::{connect_address, connect_host, connect_host_with};
 
 /// `iConnectionTimeoutDurationMsec`'s default (`Settings.h`): TCP connect plus TLS handshake, per resolved
 /// address.
@@ -163,6 +163,9 @@ impl StageEnd {
 pub enum ConnectStage {
     /// Resolving the host name to addresses.
     Resolve,
+    /// Waiting for the caller's connection budget before an address is tried, see
+    /// [`connect_host_with`]. Only the overall deadline ends this stage.
+    Budget,
     /// The TCP connect to one address.
     TcpConnect,
     /// The TLS handshake over a connected TCP stream.
@@ -175,6 +178,7 @@ impl fmt::Display for ConnectStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             ConnectStage::Resolve => "host name resolution",
+            ConnectStage::Budget => "waiting for the connection budget",
             ConnectStage::TcpConnect => "TCP connect",
             ConnectStage::TlsHandshake => "TLS handshake",
             ConnectStage::MumbleHandshake => "Mumble handshake",
@@ -332,6 +336,19 @@ mod tests {
         // A huge duration does not overflow the instant.
         let huge = Timeouts::default().stage_end(Duration::MAX);
         assert_eq!(huge.after, MAX_WINDOW);
+    }
+
+    #[test]
+    fn budget_stage_display() {
+        assert_eq!(ConnectStage::Budget.to_string(), "waiting for the connection budget");
+        let timed_out =
+            ConnectError::TimedOut { stage: ConnectStage::Budget, after: Duration::from_secs(5), overall: true };
+        assert_eq!(timed_out.stage(), Some(ConnectStage::Budget));
+        assert!(timed_out.is_timeout());
+        assert_eq!(
+            timed_out.to_string(),
+            "waiting for the connection budget timed out: the overall deadline passed after 5s"
+        );
     }
 
     #[test]
