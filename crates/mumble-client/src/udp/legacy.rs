@@ -19,7 +19,8 @@ use bytes::Bytes;
 // PacketDataStream-equivalent varint codec (§5.2)
 // ---------------------------------------------------------------------------------------------
 
-/// The buffer ran out of bytes before a read could complete.
+/// The buffer ran out of bytes before a read could complete, or [`VarintReader::read_u64`] met a varint that
+/// nests the `0xF8` negation marker more than 8 times (upstream reports both through one validity flag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnexpectedEof;
 
@@ -75,6 +76,10 @@ fn write_varint(value: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// How many `0xF8` negation markers a varint may nest: upstream refuses a ninth (`PacketDataStream.h:247`,
+/// `recursionLevel >= 8`).
+const MAX_NEGATION_MARKERS: u32 = 8;
+
 /// A cursor over a byte slice, reading `PacketDataStream`-encoded fields (§5.2). The counterpart to
 /// `VarintWriter` below.
 #[derive(Debug, Clone)]
@@ -117,9 +122,36 @@ impl<'a> VarintReader<'a> {
     /// Reads one `PacketDataStream`-encoded varint (`operator>>(uint64_t&)`,
     /// `PacketDataStream.hpp:100-136`), including the negative-number markers `0xF8`/`0xFC..=0xFF` —
     /// see `write_varint`'s doc comment for why those exist even for logically-unsigned fields.
+    ///
+    /// A `0xF8` marker negates the varint that follows it, and that varint may start with another
+    /// marker. Upstream refuses a ninth nested marker (`PacketDataStream.h:247`, `recursionLevel >=
+    /// 8`); so does this reader, which decodes the markers in a loop, so the stack use does not depend on
+    /// the input.
+    ///
+    /// # Errors
+    ///
+    /// [`UnexpectedEof`] when the buffer ends inside the value, **or** when the value nests the
+    /// negation marker more than 8 times: upstream reports both through the one validity flag of its
+    /// stream, and a distinct error would change this public signature.
     pub fn read_u64(&mut self) -> Result<u64, UnexpectedEof> {
-        let tmp = self.next_byte()?;
+        let mut markers = 0u32;
+        loop {
+            let first = self.next_byte()?;
+            if first & 0xFC != 0xF8 {
+                let value = self.read_plain(first)?;
+                // Each marker negates once, which is upstream's `~decode_next_int(level + 1)` unrolled.
+                return Ok(if markers % 2 == 1 { !value } else { value });
+            }
+            if markers == MAX_NEGATION_MARKERS {
+                return Err(UnexpectedEof);
+            }
+            markers += 1;
+        }
+    }
 
+    /// Decodes the varint whose first byte is `first` and that is not a `0xF8` negation marker.
+    fn read_plain(&mut self, first: u64) -> Result<u64, UnexpectedEof> {
+        let tmp = first;
         Ok(if (tmp & 0x80) == 0x00 {
             tmp & 0x7F
         } else if (tmp & 0xC0) == 0x80 {
@@ -139,8 +171,8 @@ impl<'a> VarintReader<'a> {
                         | self.next_byte()? << 8
                         | self.next_byte()?
                 }
-                0xF8 => !self.read_u64()?,
-                _ => !(tmp & 0x03), // 0xFC: the -1..=-4 shortcase.
+                // 0xF8 is consumed by `read_u64`; only the 0xFC -1..=-4 shortcase is left.
+                _ => !(tmp & 0x03),
             }
         } else if (tmp & 0xF0) == 0xE0 {
             (tmp & 0x0F) << 24 | self.next_byte()? << 16 | self.next_byte()? << 8 | self.next_byte()?
@@ -534,6 +566,47 @@ mod tests {
         let mut reader = VarintReader::new(&bytes);
         assert_eq!(reader.read_i64().unwrap(), value, "round-trip failed for {value}");
         assert_eq!(reader.remaining(), 0, "leftover bytes after reading {value}");
+    }
+
+    #[test]
+    fn a_long_chain_of_negation_markers_is_an_error_not_a_stack_overflow() {
+        // A recursive decoder needs a frame per marker; on a 64 KiB stack a million of them abort the process.
+        let mut bytes = vec![0xF8u8; 1_000_000];
+        bytes.push(0x00);
+        let outcome = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || VarintReader::new(&bytes).read_u64())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(outcome, Err(UnexpectedEof));
+    }
+
+    #[test]
+    fn negation_markers_follow_upstream() {
+        let read = |bytes: &[u8]| VarintReader::new(bytes).read_u64();
+        assert_eq!(read(&[0xF8, 0x05]), Ok(!5u64));
+        assert_eq!(read(&[0xF8, 0xF8, 0x05]), Ok(5));
+        assert_eq!(read(&[0xF8, 0xF8, 0xF8, 0x05]), Ok(!5u64));
+        let nested = |markers: usize, tail: &[u8]| {
+            let mut bytes = vec![0xF8u8; markers];
+            bytes.extend_from_slice(tail);
+            VarintReader::new(&bytes).read_u64()
+        };
+        // Up to 8 nested markers (`recursionLevel < 8`), a ninth is refused.
+        assert_eq!(nested(8, &[0x05]), Ok(5));
+        assert_eq!(nested(7, &[0x05]), Ok(!5u64));
+        assert_eq!(nested(9, &[0x05]), Err(UnexpectedEof));
+        assert_eq!(nested(9, &[]), Err(UnexpectedEof));
+        // The marker negates every kind of value that follows, the `0xFC` short case included.
+        assert_eq!(read(&[0xFC]), Ok(u64::MAX));
+        assert_eq!(read(&[0xF8, 0xFC]), Ok(0));
+        assert_eq!(read(&[0xFD]), Ok(!1u64));
+        assert_eq!(read(&[0xF8, 0xFD]), Ok(1));
+        assert_eq!(read(&[0xF8, 0x80, 0x10]), Ok(!0x10u64));
+        // A marker with nothing behind it is the end of the buffer.
+        assert_eq!(read(&[0xF8]), Err(UnexpectedEof));
+        assert_eq!(read(&[]), Err(UnexpectedEof));
     }
 
     #[test]
