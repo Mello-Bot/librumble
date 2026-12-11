@@ -59,6 +59,7 @@ use crate::connect::{self, Timeouts};
 
 use crate::message::{self, Message, MessageError};
 use crate::tcp::MessageType;
+use crate::voice_crypto::VoiceCryptState;
 
 /// `iPingIntervalMsec`'s default (`mumble/src/mumble/Settings.h:487`).
 pub const PING_INTERVAL: Duration = Duration::from_millis(5000);
@@ -185,14 +186,23 @@ impl KeepAlive {
     }
 }
 
-/// Rolling connection-quality counters carried in the TCP `Ping` message (§4.3). All-zero until
-/// STEP 6 wires up the real OCB2 session bookkeeping these are sourced from.
+/// Rolling connection-quality counters carried in the TCP `Ping` message (§4.3). Sourced from the OCB2 session
+/// bookkeeping: `PingStats::from(session.crypt_state())` reads them, and `PingStats::default()` (all zero) is
+/// what to send before a voice session exists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PingStats {
     pub good: u32,
     pub late: u32,
     pub lost: u32,
     pub resync: u32,
+}
+
+impl From<&VoiceCryptState> for PingStats {
+    /// The four counters a TCP `Ping` reports, as the official client fills them from its crypt state
+    /// (`ServerHandler.cpp:650-656`).
+    fn from(crypt: &VoiceCryptState) -> Self {
+        Self { good: crypt.good(), late: crypt.late(), lost: crypt.lost(), resync: crypt.resync() }
+    }
 }
 
 /// Builds the TCP `Ping` message for one keepalive tick.
@@ -220,6 +230,37 @@ pub async fn send_ping<W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use crate::message::read_message;
+
+    #[test]
+    fn ping_stats_from_crypt_state() {
+        use crate::voice_crypto::VoiceCryptState;
+
+        let key = [0x11; 16];
+        let (mut nonce_a, mut nonce_b) = ([0u8; 16], [0u8; 16]);
+        nonce_a[1] = 1;
+        nonce_b[1] = 2;
+        let mut sender = VoiceCryptState::new(&key, nonce_a, nonce_b);
+        let mut receiver = VoiceCryptState::new(&key, nonce_b, nonce_a);
+        assert_eq!(PingStats::from(&receiver), PingStats::default());
+
+        let packets: Vec<Vec<u8>> = (1..=4u8).map(|i| sender.encrypt(&[i; 10]).unwrap()).collect();
+        for index in [0, 3, 1] {
+            receiver.decrypt(&packets[index]).unwrap(); // p4 first counts two lost, p2 arrives late
+        }
+        receiver.apply_decrypt_iv_resync(&sender.encrypt_iv());
+        let stats = PingStats::from(&receiver);
+        assert_eq!(
+            stats,
+            PingStats {
+                good: receiver.good(),
+                late: receiver.late(),
+                lost: receiver.lost(),
+                resync: receiver.resync()
+            }
+        );
+        assert_eq!((stats.good, stats.late, stats.resync), (3, 1, 1));
+        assert!(stats.lost > 0);
+    }
 
     #[test]
     fn ping_interval_matches_upstream_default() {
