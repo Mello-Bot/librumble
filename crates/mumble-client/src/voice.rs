@@ -116,7 +116,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
 use tokio::time::Instant;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
 use crate::handshake;
@@ -180,6 +180,13 @@ pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> W
 /// upstream references this was resolved against.
 ///
 /// `Debug` prints the variant name only: the key and nonces are never formatted.
+///
+/// The key and nonces are wiped when a value is dropped ([`Zeroize`], [`ZeroizeOnDrop`]); a `clone` wipes
+/// itself the same way. Moving the arrays out by value copies them, and a copy that was moved or `Copy`-ed
+/// onto the stack is outside what a destructor can wipe: bind them by reference (`ref key`) where that is
+/// possible. This type is the library's own copy; the `CryptSetup` message it was classified from, and its
+/// frame in the transport buffers, are the caller's and the transport's to wipe (see
+/// [`HandshakeOutcome::crypt_setup`](crate::handshake::HandshakeOutcome::crypt_setup)).
 #[derive(Clone, PartialEq, Eq)]
 pub enum CryptSetupUpdate {
     /// `key` + `client_nonce` + `server_nonce` all present: the *only* point the OCB2 key is ever set
@@ -195,6 +202,29 @@ pub enum CryptSetupUpdate {
     /// this side's own current encrypt IV (`build_decrypt_iv_reply`).
     UnexpectedShape,
 }
+
+impl Zeroize for CryptSetupUpdate {
+    /// Overwrites the key and nonces of the current variant with zeros, in place.
+    fn zeroize(&mut self) {
+        match self {
+            Self::InitialKeyExchange { key, client_nonce, server_nonce } => {
+                key.zeroize();
+                client_nonce.zeroize();
+                server_nonce.zeroize();
+            }
+            Self::ServerInitiatedDecryptIvResync { server_nonce } => server_nonce.zeroize(),
+            Self::UnexpectedShape => {}
+        }
+    }
+}
+
+impl Drop for CryptSetupUpdate {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CryptSetupUpdate {}
 
 impl std::fmt::Debug for CryptSetupUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -759,8 +789,8 @@ impl VoiceSession {
         encoder: Encoder,
     ) -> Result<Self, VoiceSessionError> {
         match classify_crypt_setup(crypt_setup)? {
-            CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce } => Ok(Self {
-                crypt: VoiceCryptState::new(&key, client_nonce, server_nonce),
+            CryptSetupUpdate::InitialKeyExchange { ref key, ref client_nonce, ref server_nonce } => Ok(Self {
+                crypt: VoiceCryptState::new(key, *client_nonce, *server_nonce),
                 encoder,
                 decoders: DecoderTable::new(),
                 decode_channels: DecodeChannels::default(),
@@ -2054,6 +2084,37 @@ mod tests {
         assert_eq!(client.tunnel_payload.capacity(), MAX_OPUS_PAYLOAD);
         assert_eq!(client.opus_encode_scratch.len(), MAX_OPUS_PAYLOAD);
         assert_eq!(client.opus_decode_scratch.len(), MAX_OPUS_FRAME_SAMPLES * 2);
+    }
+
+    #[test]
+    fn crypt_setup_update_zeroizes() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<CryptSetupUpdate>();
+        // The wiping happens in a destructor, which only a type that needs one gets.
+        assert!(std::mem::needs_drop::<CryptSetupUpdate>());
+
+        let mut initial = CryptSetupUpdate::InitialKeyExchange {
+            key: [0xAB; KEY_SIZE],
+            client_nonce: [0xCD; NONCE_SIZE],
+            server_nonce: [0xEF; NONCE_SIZE],
+        };
+        initial.zeroize();
+        match &initial {
+            CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce } => {
+                assert_eq!((key, client_nonce, server_nonce), (&[0; KEY_SIZE], &[0; NONCE_SIZE], &[0; NONCE_SIZE]));
+            }
+            other => panic!("the variant changed: {other:?}"),
+        }
+
+        let mut resync = CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: [0xEF; NONCE_SIZE] };
+        let copy = resync.clone();
+        resync.zeroize();
+        assert_eq!(resync, CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: [0; NONCE_SIZE] });
+        assert_ne!(copy, resync, "a clone is independent of the value that was wiped");
+
+        let mut shape = CryptSetupUpdate::UnexpectedShape;
+        shape.zeroize();
+        assert_eq!(shape, CryptSetupUpdate::UnexpectedShape);
     }
 
     #[test]
