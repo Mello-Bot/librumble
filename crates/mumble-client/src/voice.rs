@@ -990,7 +990,12 @@ impl VoiceSession {
     ///
     /// Stricter than the UDP decoders, as the official client and the server are: a payload of one byte
     /// or less, and a protobuf `Audio` without `opus_data`, are errors
-    /// (`MumbleProtocol.cpp:608-611, 909-911`).
+    /// (`MumbleProtocol.cpp:608-611, 909-911`). So is a payload above [`MAX_UDP_PACKET_SIZE`] bytes: the
+    /// server drops one as well (`Server.cpp:1786-1791`), and a server never sends one, because it builds
+    /// the tunnelled plaintext with the encoder that refuses more than that (`MumbleProtocol.cpp:95-102`,
+    /// `Server.cpp:1186-1190`; the 4 bytes that make a UDP datagram of up to 1028 bytes are the OCB2 header,
+    /// which a tunnel does not carry). The size is checked before anything is parsed, so an oversize payload
+    /// costs nothing and never touches the crypto state.
     ///
     /// A tunnelled `Ping` is returned as [`RawVoiceEvent::Ping`], although the official client ignores
     /// pings that arrive through the tunnel (`ServerHandler.cpp:680-683`); a consumer that wants to match
@@ -1000,14 +1005,14 @@ impl VoiceSession {
     ///
     /// # Errors
     ///
-    /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, does not parse, or is an
-    /// `Audio` without Opus data.
+    /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, too long, does not parse,
+    /// or is an `Audio` without Opus data.
     pub fn decode_tunnel_packet_raw(&self, payload: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
         self.decode_tunnel_packet_raw_ref(payload).map(RawVoiceEvent::from)
     }
 
     /// [`Self::decode_tunnel_packet_raw`] without allocating: the Opus payload of the returned event
-    /// borrows `payload`.
+    /// borrows `payload`. A payload above [`MAX_UDP_PACKET_SIZE`] bytes is refused, as there.
     ///
     /// # Errors
     ///
@@ -1023,7 +1028,9 @@ impl VoiceSession {
     /// [`Self::decode_packet`], for a client that plays the audio. A tunnelled ping is reported as
     /// [`VoiceEvent::Ping`], as the raw variant does.
     ///
-    /// Allocates the returned PCM; [`Self::decode_tunnel_packet_into`] appends to a reused buffer.
+    /// Allocates the returned PCM; [`Self::decode_tunnel_packet_into`] appends to a reused buffer. A payload
+    /// above [`MAX_UDP_PACKET_SIZE`] bytes is refused with [`VoiceSessionError::UnrecognizedPacket`], as by
+    /// [`Self::decode_tunnel_packet_raw`].
     pub fn decode_tunnel_packet(&mut self, payload: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
         let mut pcm = Vec::new();
         let decoded = self.decode_tunnel_packet_into(payload, &mut pcm)?;
@@ -1035,8 +1042,8 @@ impl VoiceSession {
     ///
     /// # Errors
     ///
-    /// As [`Self::decode_tunnel_packet`]. On error, and for a ping or an unsupported legacy codec,
-    /// `pcm` is unchanged.
+    /// As [`Self::decode_tunnel_packet`] (a payload above [`MAX_UDP_PACKET_SIZE`] bytes included). On error,
+    /// and for a ping or an unsupported legacy codec, `pcm` is unchanged.
     pub fn decode_tunnel_packet_into(
         &mut self,
         payload: &[u8],
@@ -1098,7 +1105,7 @@ fn voice_event(decoded: DecodedVoice, pcm: Vec<i16>) -> VoiceEvent {
 /// The tunnel's parse: the UDP dispatch plus the stricter checks of
 /// [`VoiceSession::decode_tunnel_packet_raw`].
 fn tunnel_event(format: WireFormat, payload: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
-    if payload.len() <= 1 {
+    if payload.len() <= 1 || payload.len() > MAX_UDP_PACKET_SIZE {
         return Err(VoiceSessionError::UnrecognizedPacket);
     }
     let event = parse_plaintext_ref(format, payload)?;
@@ -2212,6 +2219,140 @@ mod tests {
 
     fn channel_energy(pcm: &[i16], channel: usize) -> f64 {
         pcm.iter().skip(channel).step_by(2).map(|&s| f64::from(s).powi(2)).sum()
+    }
+
+    /// `bytes` with an unknown protobuf field (number 15, length-delimited) appended so that the total is
+    /// exactly `target` bytes; every protobuf decoder here skips it.
+    fn pad_protobuf_to(mut bytes: Vec<u8>, target: usize) -> Vec<u8> {
+        let room = target - bytes.len();
+        let field_len = (0..room)
+            .find(|&len| 1 + if len < 128 { 1 } else { 2 } + len == room)
+            .expect("a padding field of exactly this size exists");
+        bytes.push(15 << 3 | 2);
+        // The protobuf varint of a length below 2^14: 7 bits per byte, low group first.
+        if field_len < 128 {
+            bytes.push(field_len as u8);
+        } else {
+            bytes.extend_from_slice(&[(field_len & 0x7F) as u8 | 0x80, (field_len >> 7) as u8]);
+        }
+        bytes.resize(target, 0);
+        bytes
+    }
+
+    fn audio_plaintext(opus: &[u8]) -> Vec<u8> {
+        let audio = mumble_proto::udp::Audio {
+            header: Some(mumble_proto::udp::audio::Header::Context(2)),
+            sender_session: 7,
+            frame_number: 1,
+            opus_data: opus.to_vec(),
+            ..Default::default()
+        };
+        udp::encode(&udp::UdpMessage::Audio(audio)).to_vec()
+    }
+
+    #[test]
+    fn the_tunnel_size_boundary() {
+        // Raw decoders: the Opus bytes are not decoded on this path, so any bytes will do.
+        let (_, server) = session_pair(Some(&modern_server_version()));
+        let base = audio_plaintext(&[1, 2, 3]);
+        for (len, ok) in
+            [(MAX_UDP_PACKET_SIZE - 1, true), (MAX_UDP_PACKET_SIZE, true), (MAX_UDP_PACKET_SIZE + 1, false)]
+        {
+            let payload = pad_protobuf_to(base.clone(), len);
+            assert_eq!(payload.len(), len);
+            assert_eq!(server.decode_tunnel_packet_raw(&payload).is_ok(), ok, "protobuf, {len} bytes");
+            assert_eq!(server.decode_tunnel_packet_raw_ref(&payload).is_ok(), ok, "protobuf, {len} bytes, borrowed");
+            if !ok {
+                assert!(matches!(
+                    server.decode_tunnel_packet_raw_ref(&payload),
+                    Err(VoiceSessionError::UnrecognizedPacket)
+                ));
+            }
+        }
+
+        #[cfg(feature = "legacy-udp")]
+        {
+            let (_, legacy) = session_pair(Some(&ancient_server_version()));
+            let mut writer = udp::legacy::VarintWriter::new();
+            writer.write_u64(8);
+            writer.write_u64(1);
+            writer.write_u64(3); // an Opus frame of 3 bytes, not the last one
+            let mut base = vec![(udp::legacy::LegacyType::VoiceOpus as u8) << 5 | 2];
+            base.extend_from_slice(&writer.into_inner());
+            base.extend_from_slice(&[1, 2, 3]);
+            for (len, ok) in
+                [(MAX_UDP_PACKET_SIZE - 1, true), (MAX_UDP_PACKET_SIZE, true), (MAX_UDP_PACKET_SIZE + 1, false)]
+            {
+                let mut payload = base.clone();
+                payload.resize(len, 0); // positional data follows the frame and is not read
+                assert_eq!(legacy.decode_tunnel_packet_raw(&payload).is_ok(), ok, "legacy, {len} bytes");
+                assert_eq!(legacy.decode_tunnel_packet_raw_ref(&payload).is_ok(), ok, "legacy, {len} bytes, borrowed");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tunnel_size_boundary_with_opus() {
+        let (_, mut server) = session_pair(Some(&modern_server_version()));
+        let base = audio_plaintext(&opus_packet(1));
+        let mut pcm = Vec::new();
+        let at_limit = pad_protobuf_to(base.clone(), MAX_UDP_PACKET_SIZE);
+        assert!(matches!(server.decode_tunnel_packet(&at_limit), Ok(VoiceEvent::Audio { .. })));
+        assert!(server.decode_tunnel_packet_into(&at_limit, &mut pcm).is_ok());
+        assert_eq!(pcm.len(), FRAME_SAMPLES);
+
+        let over = pad_protobuf_to(base, MAX_UDP_PACKET_SIZE + 1);
+        pcm.clear();
+        assert!(matches!(server.decode_tunnel_packet(&over), Err(VoiceSessionError::UnrecognizedPacket)));
+        assert!(matches!(
+            server.decode_tunnel_packet_into(&over, &mut pcm),
+            Err(VoiceSessionError::UnrecognizedPacket)
+        ));
+        assert!(pcm.is_empty(), "an oversize tunnel leaves the PCM buffer unchanged");
+    }
+
+    #[test]
+    fn an_oversize_tunnel_does_not_touch_the_crypt_state() {
+        let (_client, mut server) = session_pair(Some(&modern_server_version()));
+        let before = counters(&server);
+        let iv = server.crypt_state().encrypt_iv();
+        assert!(server.decode_tunnel_packet(&vec![0x20; 5000]).is_err());
+        assert_eq!(counters(&server), before);
+        assert_eq!(server.crypt_state().encrypt_iv(), iv);
+    }
+
+    #[cfg(feature = "legacy-udp")]
+    #[test]
+    fn the_reported_tunnel_does_not_abort() {
+        // The review's reproduction: a legacy session and a payload of 0x80 followed by 0xF8 markers.
+        let run = |markers: usize| {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let (_, session) = session_pair(Some(&ancient_server_version()));
+                    let mut payload = vec![0x80];
+                    payload.resize(1 + markers, 0xF8);
+                    session.decode_tunnel_packet_raw(&payload)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        // Over the size limit: refused before any parsing.
+        assert!(matches!(run(100_000), Err(VoiceSessionError::UnrecognizedPacket)));
+        // Under it, through the varint path.
+        assert!(matches!(run(1_000), Err(VoiceSessionError::UnrecognizedPacket)));
+    }
+
+    #[test]
+    fn a_1028_byte_datagram_still_decodes() {
+        // Murmur's largest datagram: 1024 bytes of plaintext and the 4-byte OCB2 header. The tunnel limit
+        // must not reach the UDP path.
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        let plaintext = pad_protobuf_to(audio_plaintext(&opus_packet(1)), MAX_UDP_PACKET_SIZE);
+        let datagram = crate::voice_crypto::tests::encrypt_oversize(&mut client.crypt, &plaintext);
+        assert_eq!(datagram.len(), 1028);
+        assert!(matches!(server.decode_packet(&datagram), Ok(VoiceEvent::Audio { .. })));
     }
 
     #[test]
