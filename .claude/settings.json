@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "extraKnownMarketplaces": {
+    "beautiful-rust": {
+      "source": {
+        "source": "github",
+        "repo": "morganlinton/BeautifulRust",
+        "sha": "355776404b0a115df476401f86e3cbe2bc9cd15d"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "beautiful-rust@beautiful-rust": true
+  }
+}
