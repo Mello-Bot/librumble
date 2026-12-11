@@ -237,7 +237,9 @@ other step, as §12 itself notes.
   a slice-index panic in the first port). The port copied both: an empty tag decrypted without
   authenticating. The official client has neither path: `CryptStateOCB2::ocb_decrypt` always writes the
   computed tag and its caller always compares 3 bytes. A fixed-size array makes both misuses fail to
-  compile (two `compile_fail` doc tests); 3 is the shortest tag accepted, the wire format's length (§7.5).
+  build (two `compile_fail` doc tests; the check runs at monomorphization, so `cargo check` does not report
+  it); 3 is the shortest tag accepted, the wire format's length (§7.5). On an error `decrypt` also fills `out`
+  with zeros, since OCB2 writes the full blocks before it checks the tag; the fork leaves them in place.
   No wire byte changes. `voice_crypto` splits the 4-byte header with `split_first_chunk`, so the wire tag
   reaches OCB2 as `&[u8; 3]`. Found by the 2026-12-11 Rust review; fix approved by the owner the same day.
   A breaking change of `mumble-crypto`'s public API; no consumer outside this workspace calls it.
