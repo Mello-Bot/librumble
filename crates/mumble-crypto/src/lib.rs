@@ -19,6 +19,9 @@ pub const BLOCK_SIZE: usize = 16;
 pub const KEY_SIZE: usize = 16;
 pub const NONCE_SIZE: usize = 16;
 pub const TAG_SIZE: usize = 16;
+/// The shortest tag [`CryptOcb2::decrypt`] verifies: the 3 bytes of the wire format (§7.5). A
+/// shorter prefix would authenticate too little to be worth checking.
+pub const MIN_TAG_SIZE: usize = 3;
 
 /// OCB2's GF(2¹²⁸) reduction polynomial constant (`libmumble/src/CryptOCB2.cpp:380,390`).
 const REDUCTION_POLY: u8 = 0x87;
@@ -204,10 +207,25 @@ impl CryptOcb2 {
         *tag_out = self.encrypt_block(xor_block(&delta, &checksum));
     }
 
-    /// Decrypts `ciphertext` into `out` (must be exactly the same length), verifying `tag` — which
-    /// may be a truncated prefix of the full 16-byte tag (§7.5 truncates the wire tag to 3 bytes; a
-    /// shorter `tag` here compares only that many bytes, matching `CryptOCB2.cpp:200`'s
-    /// caller-length-bounded `std::equal`).
+    /// Decrypts `ciphertext` into `out` (must be exactly the same length), verifying `tag` — the
+    /// first `N` bytes of the full 16-byte tag (§7.5 truncates the wire tag to 3 bytes, so `N` is 3
+    /// on the wire and [`TAG_SIZE`] for a full tag). `N` is checked at compile time to lie in
+    /// [`MIN_TAG_SIZE`]`..=`[`TAG_SIZE`], so the tag is always computed and compared (DEV-33,
+    /// STEP_6.md):
+    ///
+    /// ```compile_fail
+    /// # use mumble_crypto::{CryptOcb2, KEY_SIZE, NONCE_SIZE};
+    /// let ocb = CryptOcb2::new(&[0; KEY_SIZE]);
+    /// // An empty tag would decrypt without authenticating: rejected at compile time.
+    /// let _ = ocb.decrypt(&[0; NONCE_SIZE], &[], &mut [], &[0u8; 0]);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use mumble_crypto::{CryptOcb2, KEY_SIZE, NONCE_SIZE};
+    /// let ocb = CryptOcb2::new(&[0; KEY_SIZE]);
+    /// // A tag longer than the 16 bytes OCB2 computes: rejected at compile time.
+    /// let _ = ocb.decrypt(&[0; NONCE_SIZE], &[], &mut [], &[0u8; 17]);
+    /// ```
     ///
     /// Mirrors `CryptOCB2::decrypt` (`CryptOCB2.cpp:122-205`), including the mandatory
     /// counter-cryptanalysis final-block-collision mitigation (§7.4 point 1). Tag and
@@ -218,13 +236,19 @@ impl CryptOcb2 {
     ///
     /// # Panics
     /// If `out.len() != ciphertext.len()`.
-    pub fn decrypt(
+    pub fn decrypt<const N: usize>(
         &self,
         nonce: &[u8; NONCE_SIZE],
         ciphertext: &[u8],
         out: &mut [u8],
-        tag: &[u8],
+        tag: &[u8; N],
     ) -> Result<(), AuthenticationFailed> {
+        const {
+            assert!(
+                N >= MIN_TAG_SIZE && N <= TAG_SIZE,
+                "mumble-crypto: a tag is between MIN_TAG_SIZE and TAG_SIZE bytes long"
+            );
+        }
         assert_eq!(out.len(), ciphertext.len(), "mumble-crypto: out must be exactly as long as ciphertext");
 
         let mut delta = self.encrypt_block(*nonce); // always forward AES, even when decrypting.
@@ -265,14 +289,10 @@ impl CryptOcb2 {
 
         out[offset..].copy_from_slice(&final_block[..remainder.len()]);
 
-        if tag.is_empty() {
-            return Ok(());
-        }
-
         s3(&mut delta);
         let computed_tag = self.encrypt_block(xor_block(&delta, &checksum));
 
-        if bool::from(computed_tag[..tag.len()].ct_eq(tag)) {
+        if bool::from(computed_tag[..N].ct_eq(tag)) {
             Ok(())
         } else {
             Err(AuthenticationFailed)
@@ -442,7 +462,8 @@ mod tests {
         ocb.encrypt(&nonce, &plaintext, &mut ciphertext, &mut tag);
 
         let mut out = vec![0u8; plaintext.len()];
-        assert!(ocb.decrypt(&nonce, &ciphertext, &mut out, &tag[..3]).is_ok());
+        let wire_tag: [u8; MIN_TAG_SIZE] = [tag[0], tag[1], tag[2]];
+        assert!(ocb.decrypt(&nonce, &ciphertext, &mut out, &wire_tag).is_ok());
         assert_eq!(out, plaintext);
     }
 

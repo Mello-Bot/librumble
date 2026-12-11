@@ -298,13 +298,11 @@ impl VoiceCryptState {
         packet: &[u8],
         out: impl FnOnce(usize) -> &'b mut [u8],
     ) -> Result<usize, DecryptError> {
-        if packet.len() < WIRE_HEADER_LEN {
+        // The header is the nonce byte and the 3-byte truncated tag (§7.5): a fixed-size tag, so OCB2
+        // always authenticates it (DEV-33, STEP_6.md).
+        let Some((&[nonce_byte, ref tag @ ..], ciphertext)) = packet.split_first_chunk::<WIRE_HEADER_LEN>() else {
             return Err(DecryptError::TooShort);
-        }
-
-        let nonce_byte = packet[0];
-        let tag = &packet[1..4];
-        let ciphertext = &packet[4..];
+        };
 
         let prev_nonce = self.decrypt_nonce;
         let mut restore = false;
@@ -451,13 +449,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn reference_decrypt(state: &mut VoiceCryptState, packet: &[u8]) -> Result<Vec<u8>, DecryptError> {
-        if packet.len() < WIRE_HEADER_LEN {
+        // The header is the nonce byte and the 3-byte truncated tag (§7.5): a fixed-size tag, so OCB2
+        // always authenticates it (DEV-33, STEP_6.md).
+        let Some((&[nonce_byte, ref tag @ ..], ciphertext)) = packet.split_first_chunk::<WIRE_HEADER_LEN>() else {
             return Err(DecryptError::TooShort);
-        }
-
-        let nonce_byte = packet[0];
-        let tag = &packet[1..4];
-        let ciphertext = &packet[4..];
+        };
 
         let prev_nonce = state.decrypt_nonce;
         let mut restore = false;
