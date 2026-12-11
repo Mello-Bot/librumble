@@ -140,6 +140,19 @@ pub struct VoiceCryptState {
     resync: u32,
 }
 
+/// Prints the four counters of the TCP `Ping` and nothing else: never the key schedule, the nonces or the
+/// replay history.
+impl std::fmt::Debug for VoiceCryptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceCryptState")
+            .field("good", &self.good)
+            .field("late", &self.late)
+            .field("lost", &self.lost)
+            .field("resync", &self.resync)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VoiceCryptState {
     /// `key` is shared by both directions (`CryptSetup.key`, §6.1 point 4); `encrypt_nonce`/
     /// `decrypt_nonce` are the initial per-direction nonces (`CryptSetup.client_nonce`/
@@ -831,6 +844,25 @@ pub(crate) mod tests {
         assert_eq!(receiver.good(), 0);
         receiver.apply_decrypt_iv_resync(&sender.encrypt_iv());
         assert_eq!(receiver.resync(), 0);
+    }
+
+    /// What a `Debug` output of a secret-holding type must not contain: the bytes of the test key and nonces in
+    /// decimal or hex, any array, or the name of a secret field.
+    pub(crate) fn assert_no_secret(shown: &str) {
+        for needle in ["171", "205", "ab", "cd", "AB", "CD", "[", "key", "nonce", "history", "Nonce", "Key"] {
+            assert!(!shown.contains(needle), "{needle:?} in {shown}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_key_material() {
+        let mut state = VoiceCryptState::new(&[0xAB; KEY_SIZE], [0xCD; NONCE_SIZE], [0xCD; NONCE_SIZE]);
+        let shown = format!("{state:?}");
+        assert_eq!(shown, "VoiceCryptState { good: 0, late: 0, lost: 0, resync: 0, .. }");
+        assert_no_secret(&shown);
+        state.apply_decrypt_iv_resync(&[0xCD; NONCE_SIZE]);
+        assert_eq!(format!("{state:?}"), "VoiceCryptState { good: 0, late: 0, lost: 0, resync: 1, .. }");
+        assert_no_secret(&format!("{state:#?}"));
     }
 
     #[test]

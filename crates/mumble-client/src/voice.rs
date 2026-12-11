@@ -764,6 +764,20 @@ pub struct VoiceSession {
     plain: Zeroizing<Vec<u8>>,
 }
 
+/// Prints the wire format, the channel layout, the sender count and cap, and the crypt state's counters;
+/// never the key, the nonces, the replay history or any audio.
+impl std::fmt::Debug for VoiceSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceSession")
+            .field("format", &self.format)
+            .field("decode_channels", &self.decode_channels)
+            .field("senders", &self.decoder_count())
+            .field("max_decoders", &self.max_decoders())
+            .field("crypt", &self.crypt)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The initial capacity of the session's plaintext buffer: twice [`MAX_UDP_PACKET_SIZE`], the size
 /// both known consumers read datagrams into, so only a larger datagram makes it grow.
 const PLAIN_CAPACITY: usize = 2 * MAX_UDP_PACKET_SIZE;
@@ -2560,6 +2574,24 @@ mod tests {
     fn hear(client: &mut VoiceSession, server: &mut VoiceSession, sender: u32, frame: u64) {
         let packet = relayed_audio_packet(client, sender, frame, &opus_packet(1));
         assert!(matches!(server.decode_packet(&packet), Ok(VoiceEvent::Audio { .. })), "sender {sender}");
+    }
+
+    #[test]
+    fn debug_redacts_key_material() {
+        let setup = mumble_proto::tcp::CryptSetup {
+            key: Some(vec![0xAB; KEY_SIZE]),
+            client_nonce: Some(vec![0xCD; NONCE_SIZE]),
+            server_nonce: Some(vec![0xCD; NONCE_SIZE]),
+        };
+        let session = VoiceSession::new(&setup, Some(&modern_server_version()), mono_encoder()).unwrap();
+        let shown = format!("{session:?}");
+        assert_eq!(
+            shown,
+            "VoiceSession { format: Protobuf, decode_channels: Mono, senders: 0, max_decoders: 256, \
+             crypt: VoiceCryptState { good: 0, late: 0, lost: 0, resync: 0, .. }, .. }"
+        );
+        crate::voice_crypto::tests::assert_no_secret(&shown);
+        crate::voice_crypto::tests::assert_no_secret(&format!("{session:#?}"));
     }
 
     #[test]
