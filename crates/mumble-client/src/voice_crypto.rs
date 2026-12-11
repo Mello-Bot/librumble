@@ -365,7 +365,8 @@ impl VoiceCryptState {
         let plaintext = out(ciphertext.len());
         assert_eq!(plaintext.len(), ciphertext.len(), "decrypt_with: wrong output length");
         if self.decrypt.decrypt(&self.decrypt_nonce, ciphertext, plaintext, tag).is_err() {
-            // OCB2 wrote the (unauthenticated) plaintext before comparing the tag.
+            // `CryptOcb2::decrypt` already zeroes `plaintext` on an error; kept so this layer does
+            // not depend on it.
             plaintext.fill(0);
             self.decrypt_nonce = prev_nonce;
             return Err(DecryptError::Rejected);
@@ -784,6 +785,18 @@ pub(crate) mod tests {
         // not have corrupted the receiver's nonce state.
         let next = sender.encrypt(&[6u8; 10]).unwrap();
         assert!(receiver.decrypt(&next).is_ok());
+    }
+
+    #[test]
+    fn a_packet_with_a_tampered_wire_tag_is_rejected() {
+        let (mut sender, mut receiver) = pair();
+
+        for i in 1..4 {
+            let mut packet = sender.encrypt(&[7u8; 10]).unwrap();
+            packet[i] ^= 1;
+            assert_eq!(receiver.decrypt(&packet), Err(DecryptError::Rejected), "tag byte {i}");
+        }
+        assert_eq!(receiver.good(), 0);
     }
 
     #[test]
