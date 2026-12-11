@@ -298,13 +298,11 @@ impl VoiceCryptState {
         packet: &[u8],
         out: impl FnOnce(usize) -> &'b mut [u8],
     ) -> Result<usize, DecryptError> {
-        if packet.len() < WIRE_HEADER_LEN {
+        // The header is the nonce byte and the 3-byte truncated tag (§7.5): a fixed-size tag, so OCB2
+        // always authenticates it (DEV-33, STEP_6.md).
+        let Some((&[nonce_byte, ref tag @ ..], ciphertext)) = packet.split_first_chunk::<WIRE_HEADER_LEN>() else {
             return Err(DecryptError::TooShort);
-        }
-
-        let nonce_byte = packet[0];
-        let tag = &packet[1..4];
-        let ciphertext = &packet[4..];
+        };
 
         let prev_nonce = self.decrypt_nonce;
         let mut restore = false;
@@ -367,7 +365,8 @@ impl VoiceCryptState {
         let plaintext = out(ciphertext.len());
         assert_eq!(plaintext.len(), ciphertext.len(), "decrypt_with: wrong output length");
         if self.decrypt.decrypt(&self.decrypt_nonce, ciphertext, plaintext, tag).is_err() {
-            // OCB2 wrote the (unauthenticated) plaintext before comparing the tag.
+            // `CryptOcb2::decrypt` already zeroes `plaintext` on an error; kept so this layer does
+            // not depend on it.
             plaintext.fill(0);
             self.decrypt_nonce = prev_nonce;
             return Err(DecryptError::Rejected);
@@ -451,13 +450,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn reference_decrypt(state: &mut VoiceCryptState, packet: &[u8]) -> Result<Vec<u8>, DecryptError> {
-        if packet.len() < WIRE_HEADER_LEN {
+        // The header is the nonce byte and the 3-byte truncated tag (§7.5): a fixed-size tag, so OCB2
+        // always authenticates it (DEV-33, STEP_6.md).
+        let Some((&[nonce_byte, ref tag @ ..], ciphertext)) = packet.split_first_chunk::<WIRE_HEADER_LEN>() else {
             return Err(DecryptError::TooShort);
-        }
-
-        let nonce_byte = packet[0];
-        let tag = &packet[1..4];
-        let ciphertext = &packet[4..];
+        };
 
         let prev_nonce = state.decrypt_nonce;
         let mut restore = false;
@@ -788,6 +785,18 @@ pub(crate) mod tests {
         // not have corrupted the receiver's nonce state.
         let next = sender.encrypt(&[6u8; 10]).unwrap();
         assert!(receiver.decrypt(&next).is_ok());
+    }
+
+    #[test]
+    fn a_packet_with_a_tampered_wire_tag_is_rejected() {
+        let (mut sender, mut receiver) = pair();
+
+        for i in 1..4 {
+            let mut packet = sender.encrypt(&[7u8; 10]).unwrap();
+            packet[i] ^= 1;
+            assert_eq!(receiver.decrypt(&packet), Err(DecryptError::Rejected), "tag byte {i}");
+        }
+        assert_eq!(receiver.good(), 0);
     }
 
     #[test]
