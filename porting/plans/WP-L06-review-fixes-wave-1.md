@@ -1,8 +1,9 @@
 # WP-L06 — librumble: review fixes, wave 1 (additive only)
 
-**Status:** Draft rev. 2 (2026-12-11), answering the adversarial review `WP-L06-review-fixes-wave-1.review.md` (0
-blocking, 4 major, 9 minor; every finding answered in §12). For the owner: nothing here is decided until the owner
-answers §10, and nothing is implemented before that.
+**Status:** Accepted, rev. 3 (2026-12-11). Rev. 2 answered the adversarial review `WP-L06-review-fixes-wave-1.review.md`
+(0 blocking, 4 major, 9 minor; every finding answered in §12); rev. 3 records the owner's decisions of 2026-12-11 in §13
+and in ADR-0058 (`porting/decisions/ADR-0058-review-fixes-wave-1.md`). Tasks T8-T10 wait for the merge of
+Mello-Bot/librumble#9 (D-12 (A)); T0-T7 and the consumer checks of T11 that do not depend on them are implemented first.
 **Target repository:** `librumble`, worktree `/home/user/librumble-wp-l06`, branch `claude/vibrant-planck-m2scxi-wp-l06`,
 base `origin/main` at `ac75709` (WP-L05 merged). Crates `mumble-client` (most items), `mumble-crypto` (one `Debug`),
 `mumble-proto` (one trait impl, only under D-9 (A)).
@@ -1058,3 +1059,47 @@ adds that file) has merged and this branch is rebased on it (R6-12).
 | R6-11 resumption across verifiers | minor | **Accepted.** Regression test; `pin_server_certificate` documents that it replaces the verifier and that tickets of another verifier are not resumed | §3.5, §6.4 |
 | R6-12 `FOLLOW-UPS.md` on two branches | minor | **Accepted.** Rows go to the work log first and move into the register after that branch merges | §7 (T12), §11 |
 | R6-13 decodable payload at the boundary | minor | **Accepted.** Raw decoders for the size boundary; a real Opus frame padded with positional data for the decoding paths | §6.1 |
+
+---
+
+## 13. Owner decisions (2026-12-11), rev. 3
+
+The owner answered §10 on 2026-12-11. Every decision is as recommended by rev. 2; the one addition is the owner's
+requirement for unattended bots under D-1. The ADR is `porting/decisions/ADR-0058-review-fixes-wave-1.md`.
+
+| Decision | Outcome |
+| --- | --- |
+| D-1 | (d): "PKIX valid, or pinned", as the official client, plus the TOFU tools of (c). **Addition (owner):** bots have no interface, so the library must let the application accept and record the first certificate of a server without interaction, and must give the fingerprint of the presented certificate in a refusal. See "Rev. 3 addition" below |
+| D-2 | (A): the DER of the whole leaf certificate |
+| D-3 | (A): `aws-lc-rs` as a direct optional dependency of `mumble-client` under feature `rustls` |
+| D-4 | (A): `sha256:<hex>` |
+| D-5 | (A): `connect_host_with` with `ConnectStage::Budget` |
+| D-6 | (A): cap 256, least-recently-heard eviction, capacity reserved |
+| D-7 | (A): up to 8 nested markers |
+| D-8 | (B): no limit on UDP datagrams in wave 1 |
+| D-9 | (A): `CryptSetupUpdate` zeroizes; `Zeroize` for the prost `CryptSetup`; no `Drop` on the prost types |
+| D-10 | (A): `zeroize` recorded for `mumble-client` and `mumble-proto` |
+| D-11 | (B): upstream's code to the letter |
+| D-12 | (A): T8-T10 only after Mello-Bot/librumble#9 has merged; they are not part of the first implementation run |
+| D-13 | (A): consumers align in their own work packages |
+| D-14 | (B): handed to the work packages of the bot and of near; the library decides no policy |
+
+**Rev. 3 addition (D-1, unattended bots).** The mechanisms of §3.5 already cover the two needs; rev. 3 makes them
+explicit and tested, and adds one small helper:
+
+- *Accepting and recording the first certificate without interaction.* The application connects with the accept-any
+  config ([`client_config`]) or a PKIX-only one, and after the TLS handshake and before `Connection::establish` (so
+  before the password is sent) reads the leaf with `tls::peer_pin(&stream, PinAlgorithm::Sha256)` (new, additive:
+  `Option<CertificatePin>` of the leaf of `peer_certificates`, one line over `CertificatePin::of`), applies its policy
+  (a bot: record it) and stores `pin.to_string()`. Later connections use `pin_server_certificate` or
+  `pin_or_pkix_server_certificate`. The module documentation carries this flow as a `no_run` example for a bot, next
+  to the interactive one, and a test runs it end to end (first use accepted and recorded, second connection pinned
+  and accepted, changed certificate refused).
+- *The fingerprint in a refusal.* `CertificatePinMismatch::presented_pin(algorithm)` and `presented_certificate()`,
+  reachable through `ConnectError::pin_mismatch()` and `tls::pin_mismatch(&io::Error)` (§3.5), give the pin of the
+  certificate that was refused, with no second connection.
+- The library still decides no policy (D-14 (B)): whether a bot records the first certificate, and what it does on a
+  change, belongs to the work packages of the bot and of near.
+
+Effects on the tasks: T6 also adds `peer_pin`; T7 adds the TOFU example and the end-to-end test; T8-T10 are deferred
+as above. §7 and §9 are otherwise unchanged.
