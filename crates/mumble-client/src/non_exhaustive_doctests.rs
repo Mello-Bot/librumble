@@ -300,7 +300,7 @@ pub fn opus_error_kind_matched_with_a_wildcard() {}
 ///         LegacyVoiceError::Empty => 0,
 ///         LegacyVoiceError::UnknownType(..) => 0,
 ///         LegacyVoiceError::NotVoice => 0,
-///         LegacyVoiceError::Truncated(..) => 0,
+///         LegacyVoiceError::Varint(..) => 0,
 ///     }
 /// }
 /// ```
@@ -316,7 +316,7 @@ pub fn legacy_voice_error_matched_without_a_wildcard() {}
 ///         LegacyVoiceError::Empty => 0,
 ///         LegacyVoiceError::UnknownType(..) => 0,
 ///         LegacyVoiceError::NotVoice => 0,
-///         LegacyVoiceError::Truncated(..) => 0,
+///         LegacyVoiceError::Varint(..) => 0,
 ///         _ => 1,
 ///     }
 /// }
