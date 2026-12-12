@@ -316,7 +316,7 @@ pub const RESYNC_AFTER: Duration = Duration::from_secs(5);
 /// - `Err(VoiceSessionError::Decrypt(DecryptError::TooLong))` → nothing, as `TooShort`: the datagram is dropped before
 ///   it is decrypted.
 ///
-/// Tunnelled packets are never decrypted and never
+/// [`ResyncRule::observe_datagram`] does this classification. Tunnelled packets are never decrypted and never
 /// count. The rule does not reset on a server-initiated resync (upstream does not either). A plain value without
 /// I/O; every method takes the current instant.
 #[derive(Debug, Clone)]
@@ -329,6 +329,24 @@ impl ResyncRule {
     /// A rule for a voice session that starts at `now`.
     pub fn new(now: Instant) -> Self {
         Self { last_good: now, last_request: now }
+    }
+
+    /// Applies the outcome of decoding one **UDP datagram** to the rule and returns whether to send
+    /// [`build_resync_request`] now.
+    ///
+    /// `Ok(_)` and the errors after a successful authentication (`UnrecognizedPacket`, an Opus failure, and so on)
+    /// count as decrypted; `Decrypt(Rejected)` is a failure; `Decrypt(TooShort | TooLong)` count as neither (the
+    /// datagram was dropped before decryption, as the official client does). A tunnelled packet is not a datagram
+    /// and is not passed here. Any other `Decrypt` error counts as neither.
+    pub fn observe_datagram<T>(&mut self, result: &Result<T, VoiceSessionError>, now: Instant) -> bool {
+        match result {
+            Err(VoiceSessionError::Decrypt(DecryptError::Rejected)) => self.on_decrypt_failure(now),
+            Err(VoiceSessionError::Decrypt(_)) => false,
+            Ok(_) | Err(_) => {
+                self.on_decrypted(now);
+                false
+            }
+        }
     }
 
     /// A UDP datagram decrypted, whether or not it then decoded.
@@ -3276,5 +3294,37 @@ mod tests {
         assert!(!rule.on_decrypt_failure(secs(start, 10_000)));
         assert!(!rule.on_decrypt_failure(secs(start, 14_000)));
         assert!(rule.on_decrypt_failure(secs(start, 14_001)));
+    }
+
+    #[test]
+    fn resync_rule_observe_datagram_follows_the_contract() {
+        let start = Instant::now();
+        let ok: Result<(), VoiceSessionError> = Ok(());
+        let unrecognized: Result<(), VoiceSessionError> = Err(VoiceSessionError::UnrecognizedPacket);
+        let rejected: Result<(), VoiceSessionError> = Err(VoiceSessionError::Decrypt(DecryptError::Rejected));
+        let too_short: Result<(), VoiceSessionError> = Err(VoiceSessionError::Decrypt(DecryptError::TooShort));
+        let too_long: Result<(), VoiceSessionError> = Err(VoiceSessionError::Decrypt(DecryptError::TooLong));
+
+        // A datagram that decrypted, decoded or not, postpones the request: the failure at 10 s is not yet due.
+        for decrypted in [&ok, &unrecognized] {
+            let mut rule = ResyncRule::new(start);
+            assert!(!rule.observe_datagram(decrypted, secs(start, 9_000)));
+            assert!(!rule.observe_datagram(&rejected, secs(start, 10_000)));
+            assert!(rule.observe_datagram(&rejected, secs(start, 14_001)));
+        }
+
+        // A rejected datagram is a failure: due after five quiet seconds, once per five seconds.
+        let mut rule = ResyncRule::new(start);
+        assert!(!rule.observe_datagram(&rejected, secs(start, 5_000)));
+        assert!(rule.observe_datagram(&rejected, secs(start, 5_001)));
+        assert!(!rule.observe_datagram(&rejected, secs(start, 6_000)));
+
+        // Dropped before decryption: neither a failure nor good. They never request, and they do not postpone one.
+        for dropped in [&too_short, &too_long] {
+            let mut rule = ResyncRule::new(start);
+            assert!(!rule.observe_datagram(dropped, secs(start, 9_000)));
+            assert!(!rule.observe_datagram(dropped, secs(start, 20_000)));
+            assert!(rule.observe_datagram(&rejected, secs(start, 20_001)));
+        }
     }
 }
