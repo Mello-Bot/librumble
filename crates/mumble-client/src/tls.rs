@@ -17,8 +17,10 @@
 //! [`client_config`] accepts any certificate, because the official client's trust decision is the application's.
 //! This module offers the parts of that decision, and keeps no store and no policy:
 //!
-//! - [`CertificatePin`]: the SHA-256 of the leaf certificate, with its algorithm, in a text form
-//!   (`sha256:<hex>`) an application can store;
+//! - [`CertificatePin`]: the SHA-256 of the leaf certificate, with its algorithm. The library does not define
+//!   how a pin is stored: the application keeps [`algorithm`](CertificatePin::algorithm) and
+//!   [`digest`](CertificatePin::digest) in its own format, and rebuilds the pin with
+//!   [`CertificatePin::from_digest`];
 //! - [`pin_server_certificate`]: a config that accepts only a certificate with one of the given pins, and fails
 //!   the TLS handshake, before any Mumble message is sent, when none matches;
 //! - [`pin_or_pkix_server_certificate`]: the official client's rule, "valid, or pinned": a certificate whose
@@ -36,12 +38,13 @@
 //! use mumble_client::connect::{connect_host, Timeouts};
 //! use mumble_client::tls::{self, CertificatePin, PinAlgorithm};
 //!
-//! # async fn run(stored: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+//! // `stored` is the digest the application recorded for this server, in its own format.
+//! # async fn run(stored: Option<Vec<u8>>) -> Result<(), Box<dyn std::error::Error>> {
 //! let timeouts = Timeouts::default();
 //! let (stream, _address) = match stored {
 //!     // A server seen before: only the certificate recorded for it is accepted.
-//!     Some(text) => {
-//!         let pin: CertificatePin = text.parse()?;
+//!     Some(digest) => {
+//!         let pin = CertificatePin::from_digest(PinAlgorithm::Sha256, &digest)?;
 //!         let mut config = tls::client_config();
 //!         tls::pin_server_certificate(&mut config, vec![pin])?;
 //!         match connect_host("mumble.example.org", 64738, Arc::new(config), &timeouts).await {
@@ -49,7 +52,7 @@
 //!             Err(error) => {
 //!                 if let Some(mismatch) = error.pin_mismatch() {
 //!                     // The certificate changed: stop, and show or log what the server presented.
-//!                     eprintln!("presented {}", mismatch.presented_pin(PinAlgorithm::Sha256));
+//!                     eprintln!("presented {:?}", mismatch.presented_pin(PinAlgorithm::Sha256));
 //!                 }
 //!                 return Err(error.into());
 //!             }
@@ -60,8 +63,9 @@
 //!         let connected =
 //!             connect_host("mumble.example.org", 64738, Arc::new(tls::client_config()), &timeouts).await?;
 //!         if let Some(pin) = tls::peer_pin(&connected.0, PinAlgorithm::Sha256) {
-//!             let _text_to_store = pin.to_string(); // `sha256:...`
-//!             // Persist it here; then continue with `Connection::establish` on `connected.0`.
+//!             let (_algorithm, _digest) = (pin.algorithm(), pin.digest().to_vec());
+//!             // Persist them here, in the application's format; then continue with
+//!             // `Connection::establish` on `connected.0`.
 //!         }
 //!         connected
 //!     }
@@ -80,7 +84,6 @@
 //! connects with a config shared between connections.
 
 use std::fmt;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -242,7 +245,8 @@ pub enum PinAlgorithm {
 }
 
 impl PinAlgorithm {
-    /// The name used in the text form of a pin: `sha256`.
+    /// A short label for the algorithm, `sha256`, for logs and messages. It is not a storage format: the
+    /// library does not define how a pin is stored.
     pub const fn name(self) -> &'static str {
         match self {
             PinAlgorithm::Sha256 => "sha256",
@@ -254,11 +258,6 @@ impl PinAlgorithm {
         match self {
             PinAlgorithm::Sha256 => 32,
         }
-    }
-
-    /// The algorithm a text-form prefix names (ASCII case-insensitive), `None` for an unknown name.
-    fn from_name(name: &str) -> Option<Self> {
-        [PinAlgorithm::Sha256].into_iter().find(|algorithm| algorithm.name().eq_ignore_ascii_case(name))
     }
 
     /// The digest of `data`: the only place that names the implementation.
@@ -278,9 +277,11 @@ impl fmt::Display for PinAlgorithm {
 /// A pin of a server certificate: the digest of its DER encoding (the leaf, the first certificate of
 /// [`peer_certificates`]), with the algorithm that made it.
 ///
-/// The text form is `sha256:` and the lower-case hex digest, written by [`Display`](fmt::Display) and read by
-/// [`FromStr`]: the algorithm travels with the value, so a stored pin keeps its meaning when another algorithm
-/// is added. Not secret: [`Debug`](fmt::Debug) prints the text form.
+/// librumble does not define how a pin is stored, and offers no text form: storing pins is the application's
+/// job. It keeps [`algorithm`](Self::algorithm) and [`digest`](Self::digest) in its own format (a file, a
+/// database column) and rebuilds the pin with [`from_digest`](Self::from_digest); keeping the algorithm next to
+/// the digest lets a stored pin keep its meaning when another algorithm is added. Not secret:
+/// [`Debug`](fmt::Debug) prints the algorithm and the hex digest, for logs only.
 ///
 /// A pin identifies a certificate, not a key: a renewed certificate has a different pin even with the same
 /// key. An application that wants renewals to pass without a new pin uses
@@ -297,18 +298,14 @@ impl CertificatePin {
         Self { algorithm, digest: algorithm.digest(certificate.as_ref()).into_boxed_slice() }
     }
 
-    /// A pin from a stored digest.
+    /// A pin from a digest the application stored, in its own format.
     ///
     /// # Errors
     ///
-    /// [`PinParseError::WrongLength`] when `digest` is not [`PinAlgorithm::digest_len`] bytes long.
-    pub fn from_digest(algorithm: PinAlgorithm, digest: &[u8]) -> Result<Self, PinParseError> {
+    /// [`PinLengthError`] when `digest` is not [`PinAlgorithm::digest_len`] bytes long.
+    pub fn from_digest(algorithm: PinAlgorithm, digest: &[u8]) -> Result<Self, PinLengthError> {
         if digest.len() != algorithm.digest_len() {
-            return Err(PinParseError::WrongLength {
-                algorithm,
-                expected: algorithm.digest_len(),
-                found: digest.len(),
-            });
+            return Err(PinLengthError { algorithm, expected: algorithm.digest_len(), found: digest.len() });
         }
         Ok(Self { algorithm, digest: digest.into() })
     }
@@ -330,99 +327,43 @@ impl CertificatePin {
     }
 }
 
-impl fmt::Display for CertificatePin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:", self.algorithm)?;
-        self.digest.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
-
 impl fmt::Debug for CertificatePin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("CertificatePin").field(&format_args!("{self}")).finish()
-    }
-}
-
-impl FromStr for CertificatePin {
-    type Err = PinParseError;
-
-    /// Reads `<algorithm>:<hex digest>`. After a known algorithm name the digest may be in lower or upper case,
-    /// either as plain hexadecimal digits or as bytes of two digits joined by single `:` (the form a certificate
-    /// viewer shows), so a fingerprint can be pasted after typing `sha256:`. Any other placement of `:` is
-    /// [`PinParseError::InvalidHex`]. Surrounding white space is ignored. A bare digest, with no algorithm, is
-    /// refused: a pin that does not say what it hashes is not a pin.
-    ///
-    /// # Errors
-    ///
-    /// [`PinParseError`]; an unknown algorithm is an error, never "no pin".
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let text = text.trim();
-        let (name, digest) = text.split_once(':').unwrap_or((text, ""));
-        let Some(algorithm) = PinAlgorithm::from_name(name) else {
-            // A digest, optionally with `:` between its bytes, is not an algorithm name that is unknown.
-            let bare = !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
-            return Err(if bare || name.is_empty() {
-                PinParseError::MissingAlgorithm
-            } else {
-                PinParseError::UnknownAlgorithm(name.to_owned())
-            });
-        };
-        let hex_byte = |pair: &str| {
-            let valid = pair.len() == 2 && pair.bytes().all(|c| c.is_ascii_hexdigit());
-            // `from_str_radix` accepts exactly the two hexadecimal digits checked above.
-            u8::from_str_radix(pair, 16).ok().filter(|_| valid).ok_or(PinParseError::InvalidHex)
-        };
-        let bytes: Vec<u8> = if digest.contains(':') {
-            digest.split(':').map(hex_byte).collect::<Result<_, _>>()?
-        } else if digest.len() % 2 == 0 && digest.is_ascii() {
-            // Chunks of an ASCII string of even length are two bytes each.
-            digest
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|pair| hex_byte(std::str::from_utf8(pair).unwrap_or("")))
-                .collect::<Result<_, _>>()?
-        } else {
-            return Err(PinParseError::InvalidHex);
-        };
-        Self::from_digest(algorithm, &bytes)
-    }
-}
-
-/// Why a pin could not be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PinParseError {
-    /// No `<algorithm>:` prefix, including a bare digest such as `AB:CD:...` or 64 hex digits.
-    MissingAlgorithm,
-    /// A prefix that names no [`PinAlgorithm`].
-    UnknownAlgorithm(String),
-    /// The digest is not hexadecimal.
-    InvalidHex,
-    /// The digest has the wrong length for its algorithm.
-    WrongLength {
-        /// The algorithm the pin names.
-        algorithm: PinAlgorithm,
-        /// The digest length it needs, in bytes.
-        expected: usize,
-        /// The length that was given, in bytes.
-        found: usize,
-    },
-}
-
-impl fmt::Display for PinParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PinParseError::MissingAlgorithm => f.write_str("the pin has no algorithm prefix such as `sha256:`"),
-            PinParseError::UnknownAlgorithm(name) => write!(f, "unknown pin algorithm {name:?}"),
-            PinParseError::InvalidHex => f.write_str("the pin digest is not hexadecimal"),
-            PinParseError::WrongLength { algorithm, expected, found } => {
-                write!(f, "a {algorithm} digest is {expected} bytes long, not {found}")
+        struct Hex<'a>(&'a [u8]);
+        impl fmt::Debug for Hex<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"")?;
+                self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))?;
+                f.write_str("\"")
             }
         }
+        f.debug_struct("CertificatePin")
+            .field("algorithm", &self.algorithm)
+            .field("digest", &Hex(&self.digest))
+            .finish()
     }
 }
 
-impl std::error::Error for PinParseError {}
+/// [`CertificatePin::from_digest`] was given a digest of the wrong length for its algorithm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PinLengthError {
+    /// The algorithm the digest was given for.
+    pub algorithm: PinAlgorithm,
+    /// The digest length it needs, in bytes.
+    pub expected: usize,
+    /// The length that was given, in bytes.
+    pub found: usize,
+}
+
+impl fmt::Display for PinLengthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let PinLengthError { algorithm, expected, found } = self;
+        write!(f, "a {algorithm} digest is {expected} bytes long, not {found}")
+    }
+}
+
+impl std::error::Error for PinLengthError {}
 
 /// The pin of the leaf certificate the server presented in the handshake of `stream`, `None` when it
 /// presented none: the first-use step of trust on first use, taken after TLS and before the Mumble handshake
@@ -470,7 +411,8 @@ impl CertificatePinMismatch {
         &self.presented
     }
 
-    /// The pin of the presented certificate with `algorithm`, in the form to store.
+    /// The pin of the presented certificate with `algorithm`; the application stores its
+    /// [`algorithm`](CertificatePin::algorithm) and [`digest`](CertificatePin::digest) in its own format.
     pub fn presented_pin(&self, algorithm: PinAlgorithm) -> CertificatePin {
         CertificatePin::of(&self.presented, algorithm)
     }
@@ -860,90 +802,39 @@ mod tests {
         CertificatePin::of(&CertificateDer::from(b"abc".to_vec()), PinAlgorithm::Sha256)
     }
 
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     #[test]
     fn sha256_matches_the_fips_vector() {
-        assert_eq!(abc_pin().to_string(), format!("sha256:{SHA256_ABC}"));
-        assert_eq!(PinAlgorithm::Sha256.digest(b"").len(), PinAlgorithm::Sha256.digest_len());
-        assert!(abc_pin().matches(&CertificateDer::from(b"abc".to_vec())));
-        assert!(!abc_pin().matches(&CertificateDer::from(b"abd".to_vec())));
-    }
-
-    #[test]
-    fn pin_text_round_trip() {
         let pin = abc_pin();
-        let text = pin.to_string();
-        assert_eq!(text, format!("sha256:{SHA256_ABC}"));
-        assert_eq!(text.parse::<CertificatePin>().unwrap(), pin);
-        // Upper case, and `:` between bytes, as a certificate viewer shows a fingerprint.
-        assert_eq!(format!("sha256:{}", SHA256_ABC.to_uppercase()).parse::<CertificatePin>().unwrap(), pin);
-        let colons: Vec<String> =
-            SHA256_ABC.as_bytes().chunks(2).map(|b| String::from_utf8_lossy(b).into_owned()).collect();
-        assert_eq!(format!("sha256:{}", colons.join(":")).parse::<CertificatePin>().unwrap(), pin);
-        assert_eq!(format!("  SHA256:{SHA256_ABC}\n").parse::<CertificatePin>().unwrap(), pin);
-        assert_eq!(format!("{pin:?}"), format!("CertificatePin(sha256:{SHA256_ABC})"));
+        assert_eq!(hex(pin.digest()), SHA256_ABC);
         assert_eq!(pin.algorithm(), PinAlgorithm::Sha256);
-        assert_eq!(pin.digest().len(), 32);
+        assert_eq!(pin.digest().len(), PinAlgorithm::Sha256.digest_len());
+        assert_eq!(PinAlgorithm::Sha256.digest(b"").len(), PinAlgorithm::Sha256.digest_len());
+        assert!(pin.matches(&CertificateDer::from(b"abc".to_vec())));
+        assert!(!pin.matches(&CertificateDer::from(b"abd".to_vec())));
     }
 
     #[test]
-    fn pin_parse_errors() {
-        let parse = |text: &str| text.parse::<CertificatePin>();
-        assert_eq!(parse(&format!("sha1:{}", &SHA256_ABC[..40])), Err(PinParseError::UnknownAlgorithm("sha1".into())));
-        assert_eq!(parse(&format!("md5:{}", &SHA256_ABC[..32])), Err(PinParseError::UnknownAlgorithm("md5".into())));
-        // A bare digest says nothing about what it hashes, with or without separators.
-        assert_eq!(parse(SHA256_ABC), Err(PinParseError::MissingAlgorithm));
-        assert_eq!(parse("AB:CD:EF"), Err(PinParseError::MissingAlgorithm));
-        assert_eq!(parse(""), Err(PinParseError::MissingAlgorithm));
-        assert_eq!(parse(&format!(":{SHA256_ABC}")), Err(PinParseError::MissingAlgorithm));
+    fn pin_debug_prints_the_algorithm_and_the_hex_digest() {
         assert_eq!(
-            parse("sha256"),
-            Err(PinParseError::WrongLength { algorithm: PinAlgorithm::Sha256, expected: 32, found: 0 })
+            format!("{:?}", abc_pin()),
+            format!("CertificatePin {{ algorithm: Sha256, digest: \"{SHA256_ABC}\" }}")
         );
-        assert_eq!(
-            parse(&format!("sha256:{}", &SHA256_ABC[..63])),
-            Err(PinParseError::InvalidHex),
-            "an odd number of digits"
-        );
-        assert_eq!(parse(&format!("sha256:{}zz", &SHA256_ABC[..62])), Err(PinParseError::InvalidHex));
-        let short = &SHA256_ABC[..62];
-        assert_eq!(
-            parse(&format!("sha256:{short}")),
-            Err(PinParseError::WrongLength { algorithm: PinAlgorithm::Sha256, expected: 32, found: 31 })
-        );
-        assert_eq!(
-            parse(&format!("sha256:{SHA256_ABC}00")),
-            Err(PinParseError::WrongLength { algorithm: PinAlgorithm::Sha256, expected: 32, found: 33 })
-        );
-        assert!(PinParseError::InvalidHex.to_string().contains("hexadecimal"));
-    }
-
-    #[test]
-    fn pin_parse_rejects_misplaced_colons() {
-        let parse = |text: &str| text.parse::<CertificatePin>();
-        let colons: String =
-            SHA256_ABC.as_bytes().chunks(2).map(|p| std::str::from_utf8(p).unwrap()).collect::<Vec<_>>().join(":");
-        let expected = parse(&format!("sha256:{SHA256_ABC}")).unwrap();
-        assert_eq!(parse(&format!("sha256:{colons}")), Ok(expected));
-        let nibble_colon = format!("sha256:{}:0", &SHA256_ABC[..63]);
-        for bad in [
-            nibble_colon,
-            format!("sha256::::{SHA256_ABC}:::"),
-            format!("sha256:{colons}:"),
-            format!("sha256::{colons}"),
-            format!("sha256:{}::{}", &colons[..2], &colons[3..]),
-            format!("sha256:{}:{}", &SHA256_ABC[..3], &colons[4..]),
-        ] {
-            assert_eq!(parse(&bad), Err(PinParseError::InvalidHex), "{bad}");
-        }
+        assert_eq!(PinAlgorithm::Sha256.to_string(), "sha256");
     }
 
     #[test]
     fn from_digest_checks_the_length() {
         assert_eq!(CertificatePin::from_digest(PinAlgorithm::Sha256, abc_pin().digest()).unwrap(), abc_pin());
-        assert_eq!(
-            CertificatePin::from_digest(PinAlgorithm::Sha256, &[0; 20]),
-            Err(PinParseError::WrongLength { algorithm: PinAlgorithm::Sha256, expected: 32, found: 20 })
-        );
+        for found in [0, 20, 31, 33] {
+            let error = CertificatePin::from_digest(PinAlgorithm::Sha256, &vec![0; found]).unwrap_err();
+            assert_eq!(error, PinLengthError { algorithm: PinAlgorithm::Sha256, expected: 32, found });
+        }
+        let error = CertificatePin::from_digest(PinAlgorithm::Sha256, &[0; 20]).unwrap_err();
+        assert_eq!(error.to_string(), "a sha256 digest is 32 bytes long, not 20");
     }
 
     #[tokio::test]
@@ -1297,11 +1188,13 @@ mod tests {
             );
         let name = || ServerName::try_from("librumble-test.invalid").unwrap();
         let stream = connect(client_io, name()).await.unwrap();
-        let recorded = peer_pin(&stream, PinAlgorithm::Sha256).unwrap().to_string(); // what the application stores
+        let pin = peer_pin(&stream, PinAlgorithm::Sha256).unwrap();
+        // What the application stores, in its own format.
+        let recorded = (pin.algorithm(), pin.digest().to_vec());
         drop((stream, server.await.unwrap()));
 
-        // Later: the stored text becomes the pin; the same certificate is accepted.
-        let stored: CertificatePin = recorded.parse().unwrap();
+        // Later: the stored digest becomes the pin; the same certificate is accepted.
+        let stored = CertificatePin::from_digest(recorded.0, &recorded.1).unwrap();
         connect_to(pinned(vec![stored.clone()]), test_server_config()).await.0.unwrap();
 
         // The server now presents another certificate: refused, and the refusal carries its pin.
@@ -1321,7 +1214,7 @@ mod tests {
         let error = client.unwrap_err();
         let mismatch = pin_mismatch(&error).unwrap();
         assert_eq!(mismatch.presented_pin(PinAlgorithm::Sha256), CertificatePin::of(&other, PinAlgorithm::Sha256));
-        assert_ne!(mismatch.presented_pin(PinAlgorithm::Sha256).to_string(), recorded);
+        assert_ne!(mismatch.presented_pin(PinAlgorithm::Sha256).digest(), recorded.1.as_slice());
     }
 
     // ---- the buffered reader, writer and split over a real TLS stream ----------------------------

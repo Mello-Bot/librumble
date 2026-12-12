@@ -36,8 +36,9 @@ Suitable as the base of a long-running client or bot:
   4 UDP pings), keep probing UDP and return when 4 datagrams got through each way, Force TCP, and a hint of
   what to remember per server (the caller persists it). Upstream's crypt-resync rule is `voice::ResyncRule`.
 - The server certificate can be verified by the application's policy, which the library does not hold:
-  `tls::CertificatePin` (`sha256:<hex>` of the leaf certificate), `tls::pin_server_certificate` (a pinned
-  handshake that fails before any Mumble message), `tls::pin_or_pkix_server_certificate` (the official client's
+  `tls::CertificatePin` (the SHA-256 of the leaf certificate, with no text form: the application stores its
+  algorithm and digest in its own format), `tls::pin_server_certificate` (a pinned handshake that fails before
+  any Mumble message), `tls::pin_or_pkix_server_certificate` (the official client's
   "valid, or pinned", with roots the application supplies), and `tls::peer_pin` and the typed
   `CertificatePinMismatch` to record the first certificate of a server without interaction (trust on first use,
   for a client with no user) or to show it. `tls::client_config` still accepts any certificate.
