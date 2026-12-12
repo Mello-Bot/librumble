@@ -13,7 +13,7 @@
 //! `UdpTunnel` is the one entry that deliberately does **not** follow the same
 //! decode-via-`prost::Message` pattern as everything else — see its variant doc for why.
 
-use bytes::{BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -244,7 +244,9 @@ impl From<prost::DecodeError> for MessageError {
 
 /// Reads and decodes exactly one message.
 ///
-/// Reads through [`tcp::read_frame`], so it carries the same limit and is not cancel-safe.
+/// Reads through [`tcp::read_frame`], so it carries the same limit, is not cancel-safe and does not wipe what it
+/// reads. It is for a peer that hands the stream on, a server, or a test fake; a client reads through
+/// [`Connection`](crate::connection::Connection).
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, MessageError> {
     decode_frame(tcp::read_frame(reader).await?)
 }
@@ -307,7 +309,7 @@ fn decode_typed(message_type: MessageType, payload: &[u8]) -> Result<Message, pr
         MessageType::CryptSetup => {
             // Decoded straight into the wiping wrapper: a payload that fails half-way is wiped as well.
             let mut target = Zeroizing::new(t::CryptSetup::default());
-            target.merge(payload)?;
+            target.merge(WipingSlice(payload))?;
             Message::CryptSetup(SecretCryptSetup(target))
         }
         MessageType::ContextActionModify => Message::ContextActionModify(t::ContextActionModify::decode(payload)?),
@@ -324,6 +326,36 @@ fn decode_typed(message_type: MessageType, payload: &[u8]) -> Result<Message, pr
             Message::PluginDataTransmission(t::PluginDataTransmission::decode(payload)?)
         }
     })
+}
+
+/// A slice read for a message that carries secrets: it behaves as the slice does, except that `copy_to_bytes` copies
+/// into a buffer that wipes itself when its last handle drops.
+///
+/// prost reads a `bytes` field with `copy_to_bytes` and copies the result into the field's `Vec`. For a slice that
+/// intermediate is an ordinary `Bytes` that frees its copy of the field unwiped.
+struct WipingSlice<'a>(&'a [u8]);
+
+impl Buf for WipingSlice<'_> {
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.0
+    }
+
+    fn advance(&mut self, count: usize) {
+        // The `Buf` contract panics past the end; prost never asks for more than `remaining`, so saturate.
+        self.0 = self.0.get(count..).unwrap_or_default();
+    }
+
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        let len = len.min(self.0.len());
+        let mut copy = Zeroizing::new(Vec::with_capacity(len));
+        copy.extend_from_slice(&self.0[..len]);
+        self.advance(len);
+        Bytes::from_owner(copy)
+    }
 }
 
 /// Appends one frame (header, then `message` encoded in place) to `out`.
@@ -364,6 +396,9 @@ pub(crate) fn encode_raw_frame_into<B: BufMut>(
 }
 
 /// Encodes `message` and writes it as one frame tagged `message_type`.
+///
+/// For a peer that hands the stream on, a server, or a test fake; a client sends through
+/// [`Connection`](crate::connection::Connection). It encodes into an ordinary buffer that is not wiped.
 pub async fn write_message<W: AsyncWrite + Unpin, M: prost::Message>(
     writer: &mut W,
     message_type: MessageType,

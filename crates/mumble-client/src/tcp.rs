@@ -20,6 +20,7 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Every TCP frame is a 2-byte big-endian type ID + 4-byte big-endian payload length.
 pub(crate) const HEADER_LEN: usize = 6;
@@ -244,6 +245,11 @@ pub(crate) fn check_outgoing_len(length: usize) -> Result<(), PayloadTooLarge> {
 /// more, which makes it fit for a bare stream that is handed on afterwards, but it is **not
 /// cancel-safe**: a future dropped half-way has consumed bytes that are gone. Use
 /// `connection::Connection`, which reads through a buffer, where the read is raced against other events.
+///
+/// This function is for a peer that hands the stream on, a server, or a test fake; a client reads through
+/// `connection::Connection`. It does **not** wipe what it reads: the payload grows in an ordinary `Vec` (and a
+/// partial read goes through tokio's probe buffer), so a `CryptSetup` read here leaves key bytes in freed memory.
+/// `Connection` reads through a frame reader that wipes them.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, FramingError> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header).await?;
@@ -266,6 +272,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, F
 
 /// Writes one frame: 6-byte header (big-endian type ID + big-endian payload length) followed by the
 /// payload bytes verbatim.
+///
+/// Like [`read_frame`], this is for a peer that hands the stream on, a server, or a test fake; a client sends
+/// through `connection::Connection`.
 ///
 /// # Errors
 ///
@@ -304,6 +313,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// state updates) never pin the read buffer; a larger one is split off without a copy and the buffer
 /// is replaced, so the big allocation is owned by that payload alone. The peak per connection is about
 /// the limit plus the header and one read.
+///
+/// # Key material
+///
+/// A `CryptSetup` frame carries the voice key. Its payload is copied into a buffer that wipes itself when the last
+/// handle of the returned `Bytes` drops, the bytes it occupied in the read buffer are overwritten before they are
+/// consumed, and the read buffer is never grown (moved, or slid within its allocation) while such a frame is only
+/// partly buffered. What stays outside this reader's reach is listed at [`SecretCryptSetup`](crate::message::SecretCryptSetup).
 ///
 /// # End of stream
 ///
@@ -354,21 +370,48 @@ impl FrameReader {
         }
 
         self.buf.advance(HEADER_LEN);
-        let payload = if size <= COPY_OUT_MAX {
+        let payload = if type_id == u16::from(MessageType::CryptSetup) {
+            // The payload carries the voice key: copy it into a buffer that never grows and wipes itself when
+            // its last `Bytes` handle drops, then overwrite the read buffer's copy before it is consumed.
+            let mut secret = Zeroizing::new(Vec::with_capacity(size));
+            secret.extend_from_slice(&self.buf[..size]);
+            self.buf[..size].zeroize();
+            self.buf.advance(size);
+            Bytes::from_owner(secret)
+        } else if size <= COPY_OUT_MAX {
             let payload = Bytes::copy_from_slice(&self.buf[..size]);
             self.buf.advance(size);
             payload
         } else {
             let payload = self.buf.split_to(size).freeze();
             // The remainder still shares the payload's allocation: move it into a fresh buffer so the
-            // large allocation is released together with the payload.
-            let rest = std::mem::take(&mut self.buf);
+            // large allocation is released together with the payload. What follows a large frame can be the
+            // start of a `CryptSetup`, so the remainder is zeroed once it is copied.
+            let mut rest = std::mem::take(&mut self.buf);
             let mut fresh = BytesMut::with_capacity(READ_CHUNK.max(rest.len()));
             fresh.extend_from_slice(&rest);
+            rest[..].zeroize();
             self.buf = fresh;
             payload
         };
         Ok(Some(Frame { type_id, payload }))
+    }
+
+    /// Makes room for `additional` more bytes the way [`BytesMut::reserve`] does, except that a buffer that has to
+    /// move is replaced and the old one is zeroed first.
+    ///
+    /// Used while a partial `CryptSetup` frame sits at the front of the buffer: `BytesMut::reserve` would either
+    /// free the old allocation with the partial key in it, or slide the bytes to the front of the same allocation
+    /// and leave the source bytes in its spare capacity. A partial `CryptSetup` can only be at the front (a frame
+    /// behind it would mean the front one is complete), so checking the buffered header is enough.
+    fn grow_wiping(&mut self, additional: usize) {
+        if self.buf.capacity() - self.buf.len() >= additional {
+            return;
+        }
+        let mut grown = BytesMut::with_capacity(self.buf.len() + additional);
+        grown.extend_from_slice(&self.buf);
+        self.buf[..].zeroize();
+        self.buf = grown;
     }
 
     /// The header at the front of the buffer, once all 6 bytes are there.
@@ -393,7 +436,14 @@ impl FrameReader {
             }
             match self.peek_header() {
                 // `try_decode` has validated the size against the limit, so this reserve is bounded.
-                Some((_, size)) => self.buf.reserve(HEADER_LEN + size as usize - self.buf.len()),
+                Some((type_id, size)) => {
+                    let additional = HEADER_LEN + size as usize - self.buf.len();
+                    if type_id == u16::from(MessageType::CryptSetup) {
+                        self.grow_wiping(additional);
+                    } else {
+                        self.buf.reserve(additional);
+                    }
+                }
                 None => self.buf.reserve(READ_CHUNK),
             }
             if reader.read_buf(&mut self.buf).await? == 0 {
@@ -577,6 +627,76 @@ mod tests {
         let err = read_frame(&mut probe).await.unwrap_err();
         assert!(matches!(err, FramingError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
         assert!(probe.peak_request <= 64 * 1024, "a reader was asked for {} bytes", probe.peak_request);
+    }
+
+    /// The `CryptSetup` type id, as the reader sees it.
+    const CRYPT_SETUP: u16 = MessageType::CryptSetup as u16;
+
+    #[tokio::test]
+    async fn a_crypt_setup_payload_is_owned_by_a_wiping_buffer() {
+        let secret = [0x5Au8; 48];
+        let mut bytes = frame_bytes(CRYPT_SETUP, &secret);
+        bytes.extend_from_slice(&frame_bytes(MessageType::Ping.into(), &[1, 2, 3]));
+        let mut reader = FrameReader::new(FrameLimit::PROTOCOL_MAX);
+        let mut cursor: &[u8] = &bytes;
+
+        let crypt = reader.read_frame(&mut cursor).await.unwrap().unwrap();
+        let ping = reader.read_frame(&mut cursor).await.unwrap().unwrap();
+
+        assert_eq!(crypt.payload.as_ref(), secret.as_slice());
+        // Owner-backed `Bytes` (the wiping buffer) is never unique; the copy of any other type is.
+        assert!(!crypt.payload.is_unique());
+        assert_eq!(ping.payload.as_ref(), [1, 2, 3].as_slice());
+        assert!(ping.payload.is_unique());
+    }
+
+    #[tokio::test]
+    async fn crypt_setup_frames_survive_every_split_and_every_size() {
+        // Below, at and above the copy-out threshold, delivered one byte at a time and in one piece.
+        for size in [0usize, 1, 54, COPY_OUT_MAX, COPY_OUT_MAX + 1, 100_000] {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut bytes = frame_bytes(CRYPT_SETUP, &payload);
+            bytes.extend_from_slice(&frame_bytes(MessageType::Ping.into(), &[7]));
+
+            for trickle in [true, false] {
+                let mut reader = FrameReader::new(FrameLimit::PROTOCOL_MAX);
+                let mut source: Pin<Box<dyn AsyncRead + Send>> = if trickle {
+                    Box::pin(Trickle::new(bytes.clone(), End::Eof))
+                } else {
+                    Box::pin(std::io::Cursor::new(bytes.clone()))
+                };
+                let crypt = reader.read_frame(&mut source).await.unwrap().unwrap();
+                assert_eq!(crypt.type_id, CRYPT_SETUP);
+                assert_eq!(crypt.payload.as_ref(), payload.as_slice(), "size {size}, trickle {trickle}");
+                let ping = reader.read_frame(&mut source).await.unwrap().unwrap();
+                assert_eq!(ping.payload.as_ref(), [7].as_slice());
+                assert!(reader.read_frame(&mut source).await.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_crypt_setup_is_never_moved_by_a_plain_reserve() {
+        // A buffer with no spare capacity left and a partial `CryptSetup` at its front must grow through
+        // `grow_wiping`: the old allocation ends up zeroed, the data intact in the new one.
+        let mut reader = FrameReader::new(FrameLimit::PROTOCOL_MAX);
+        let secret = [0xC3u8; 40];
+        let header = header_only(CRYPT_SETUP, secret.len() as u32);
+        reader.buf = BytesMut::with_capacity(header.len() + 4);
+        reader.buf.extend_from_slice(&header);
+        reader.buf.extend_from_slice(&secret[..4]);
+        assert_eq!(reader.buf.capacity() - reader.buf.len(), 0);
+
+        let old_start = reader.buf.as_ptr();
+        reader.grow_wiping(secret.len() - 4);
+
+        assert_ne!(reader.buf.as_ptr(), old_start, "the buffer was replaced");
+        assert!(reader.buf.capacity() - reader.buf.len() >= secret.len() - 4);
+        assert_eq!(&reader.buf[HEADER_LEN..], &secret[..4]);
+        // Enough room already: nothing moves.
+        let start = reader.buf.as_ptr();
+        reader.grow_wiping(1);
+        assert_eq!(reader.buf.as_ptr(), start);
     }
 
     #[tokio::test]
