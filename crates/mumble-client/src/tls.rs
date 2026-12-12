@@ -733,7 +733,7 @@ mod tests {
         let outcome = handshake::perform_handshake(
             &mut client_tls,
             &handshake::ClientInfo::default(),
-            &handshake::Credentials { username: "librumble-test".into(), password: None, tokens: vec![] },
+            &handshake::Credentials::new("librumble-test"),
         )
         .await
         .unwrap();
@@ -1446,7 +1446,7 @@ mod tests {
         let (connection, outcome) = crate::connection::Connection::from_stream(
             client_tls,
             &handshake::ClientInfo::default(),
-            &handshake::Credentials { username: "librumble-test".into(), password: None, tokens: vec![] },
+            &handshake::Credentials::new("librumble-test"),
         )
         .await
         .unwrap();

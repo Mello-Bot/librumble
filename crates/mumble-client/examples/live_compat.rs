@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         os_version: std::env::consts::ARCH.to_string(),
         ..Default::default()
     };
-    let credentials = handshake::Credentials { username, password: Some(password), tokens: vec![] };
+    let credentials = handshake::Credentials::new(username).with_password(password);
 
     println!("sending Version + Authenticate via connection::Connection, waiting for ServerSync ...");
     let (mut connection, outcome) =

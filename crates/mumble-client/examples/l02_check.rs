@@ -138,7 +138,10 @@ async fn connect(
         os_version: std::env::consts::ARCH.to_string(),
         ..Default::default()
     };
-    let credentials = Credentials { username: username.to_string(), password, tokens: vec![] };
+    let credentials = match password {
+        Some(password) => Credentials::new(username).with_password(password),
+        None => Credentials::new(username),
+    };
     let options = ConnectionOptions::default().with_client_type(client_type);
     let connected =
         tokio::time::timeout(STEP, Connection::from_stream_with_options(stream, &info, &credentials, options))

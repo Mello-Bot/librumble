@@ -94,14 +94,80 @@ impl Default for ClientInfo {
     }
 }
 
-/// Credentials/session parameters sent in the `Authenticate` message.
+/// The username and the secrets sent in `Authenticate`.
 ///
-/// `Debug` redacts the password and the access tokens.
+/// The password and the access tokens are kept in [`Zeroizing`] buffers and wiped when the value (or any clone of it)
+/// is dropped. `Debug` prints the username and the number of secrets, never a secret; there is no `Display`, and no
+/// getter returns a secret: the handshake is the only reader.
+///
+/// ```
+/// use mumble_client::handshake::Credentials;
+/// use zeroize::Zeroizing;
+///
+/// let credentials = Credentials::new("alice")
+///     .with_password(Zeroizing::new(String::from("server-password")))
+///     .with_token(String::from("operators"));
+/// assert_eq!(credentials.username(), "alice");
+/// assert!(credentials.has_password());
+/// assert_eq!(credentials.token_count(), 1);
+/// ```
 #[derive(Clone, Default)]
 pub struct Credentials {
-    pub username: String,
-    pub password: Option<String>,
-    pub tokens: Vec<String>,
+    username: String,
+    password: Option<Zeroizing<String>>,
+    tokens: Vec<Zeroizing<String>>,
+}
+
+impl Credentials {
+    /// Credentials with a username and no secret.
+    ///
+    /// The username is not a secret (the server shows it to every user), so it is a plain `String`.
+    pub fn new(username: impl Into<String>) -> Self {
+        Self { username: username.into(), password: None, tokens: Vec::new() }
+    }
+
+    /// Sets the server or user password.
+    ///
+    /// A `String` is accepted and moved into a wiping buffer; prefer passing a `Zeroizing<String>` built where the
+    /// secret is read, so that no plain copy is left behind.
+    #[must_use]
+    pub fn with_password(mut self, password: impl Into<Zeroizing<String>>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Adds an access token (`Authenticate.tokens`).
+    #[must_use]
+    pub fn with_token(mut self, token: impl Into<Zeroizing<String>>) -> Self {
+        self.tokens.push(token.into());
+        self
+    }
+
+    /// Replaces the access tokens.
+    #[must_use]
+    pub fn with_tokens<I, T>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<Zeroizing<String>>,
+    {
+        self.tokens = tokens.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The username.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Whether a password is set (never the password).
+    pub fn has_password(&self) -> bool {
+        self.password.is_some()
+    }
+
+    /// The number of access tokens.
+    pub fn token_count(&self) -> usize {
+        self.tokens.len()
+    }
 }
 
 impl std::fmt::Debug for Credentials {
@@ -152,8 +218,8 @@ impl Drop for SecretAuthenticate {
 fn build_authenticate_message(credentials: &Credentials, client_type: ClientType) -> SecretAuthenticate {
     SecretAuthenticate(mumble_proto::tcp::Authenticate {
         username: Some(credentials.username.clone()),
-        password: credentials.password.clone(),
-        tokens: credentials.tokens.clone(),
+        password: credentials.password.as_ref().map(|password| password.as_str().to_owned()),
+        tokens: credentials.tokens.iter().map(|token| token.as_str().to_owned()).collect(),
         // The client always advertises Opus support (§6.1 point 2); this port doesn't implement the
         // legacy CELT/Speex codecs (§5.2's scope decision), so `celt_versions` stays empty.
         opus: Some(true),
@@ -536,11 +602,9 @@ mod tests {
 
     #[test]
     fn the_authenticate_message_is_wiped_of_its_secrets() {
-        let credentials = Credentials {
-            username: "alice".into(),
-            password: Some("hunter2-secret".into()),
-            tokens: vec!["token-secret".into(), "another-token".into()],
-        };
+        let credentials = Credentials::new("alice")
+            .with_password(String::from("hunter2-secret"))
+            .with_tokens(["token-secret", "another-token"].map(String::from));
         let mut authenticate = build_authenticate_message(&credentials, ClientType::Regular);
         assert_eq!(authenticate.0.password.as_deref(), Some("hunter2-secret"));
         assert_eq!(authenticate.0.tokens.len(), 2);
@@ -553,16 +617,16 @@ mod tests {
         assert_eq!(authenticate.0.username.as_deref(), Some("alice"));
         assert_eq!(authenticate.0.opus, Some(true));
         // The caller's credentials are untouched.
-        assert_eq!(credentials.password.as_deref(), Some("hunter2-secret"));
+        assert!(credentials.has_password());
+        assert_eq!(credentials.token_count(), 2);
+        assert_eq!(credentials.password.as_ref().map(|password| password.as_str()), Some("hunter2-secret"));
     }
 
     #[test]
     fn credentials_debug_redacts_password_and_tokens() {
-        let credentials = Credentials {
-            username: "alice".into(),
-            password: Some("hunter2-secret".into()),
-            tokens: vec!["token-one-secret".into(), "token-two-secret".into()],
-        };
+        let credentials = Credentials::new("alice")
+            .with_password(String::from("hunter2-secret"))
+            .with_tokens(["token-one-secret", "token-two-secret"].map(String::from));
         let shown = format!("{credentials:?}");
         assert!(shown.contains("alice"));
         assert!(!shown.contains("hunter2-secret"));
@@ -571,6 +635,32 @@ mod tests {
         assert!(shown.contains("<redacted>"));
         assert!(shown.contains("2 redacted"));
         assert!(format!("{:?}", Credentials::default()).contains("None"));
+    }
+
+    #[test]
+    fn credentials_keep_secrets_in_wiping_buffers() {
+        // Compile-time proof: these bounds fail to build if a field stops wiping itself on drop.
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let credentials = Credentials::new("alice").with_password(String::from("pw")).with_token(String::from("t"));
+        assert_zeroize_on_drop(&credentials.password);
+        assert_zeroize_on_drop(&credentials.tokens);
+    }
+
+    #[test]
+    fn credentials_builders_set_each_field() {
+        let credentials = Credentials::new("alice");
+        assert_eq!(credentials.username(), "alice");
+        assert!(!credentials.has_password());
+        assert_eq!(credentials.token_count(), 0);
+
+        let credentials =
+            credentials.with_password(zeroize::Zeroizing::new(String::from("pw"))).with_token(String::from("one"));
+        assert!(credentials.has_password());
+        assert_eq!(credentials.token_count(), 1);
+        // `with_tokens` replaces the tokens added before.
+        let credentials = credentials.with_tokens(["a", "b", "c"].map(String::from));
+        assert_eq!(credentials.token_count(), 3);
+        assert!(credentials.clone().has_password());
     }
 
     #[test]
@@ -606,7 +696,7 @@ mod tests {
     }
 
     fn golden_credentials() -> Credentials {
-        Credentials { username: "alice".into(), password: Some("pw".into()), tokens: vec!["t1".into()] }
+        Credentials::new("alice").with_password(String::from("pw")).with_token(String::from("t1"))
     }
 
     #[tokio::test]

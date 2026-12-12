@@ -54,7 +54,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn credentials() -> Credentials {
-        Credentials { username: "alice".into(), password: None, tokens: vec![] }
+        Credentials::new("alice")
     }
 
     #[cfg(feature = "rustls")]

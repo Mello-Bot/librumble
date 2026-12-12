@@ -385,11 +385,9 @@ mod tests {
             server_io.write_all(&reply).await.unwrap();
             server_io
         });
-        let credentials = crate::handshake::Credentials {
-            username: "alice".into(),
-            password: Some("hunter2-secret".into()),
-            tokens: vec!["token-secret".into()],
-        };
+        let credentials = crate::handshake::Credentials::new("alice")
+            .with_password(String::from("hunter2-secret"))
+            .with_token(String::from("token-secret"));
         let error = Connection::from_stream(client_io, &client_info(), &credentials).await.unwrap_err();
         drop(server.await.unwrap());
         error

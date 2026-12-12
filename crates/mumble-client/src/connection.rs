@@ -1510,11 +1510,9 @@ mod tests {
             let auth = serve_handshake(&mut server_io, &[]).await;
             (server_io, auth)
         });
-        let credentials = Credentials {
-            username: "alice".into(),
-            password: Some("hunter2-secret".into()),
-            tokens: vec!["token-secret".into()],
-        };
+        let credentials = Credentials::new("alice")
+            .with_password(String::from("hunter2-secret"))
+            .with_token(String::from("token-secret"));
         let (connection, _) = Connection::from_stream(client_io, &client_info(), &credentials).await.unwrap();
         let (_server_io, auth) = server.await.unwrap();
 
