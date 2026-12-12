@@ -10,10 +10,12 @@
 //! official client's bound (see [`connect::Timeouts::handshake_bound`](crate::connect::Timeouts::handshake_bound));
 //! a caller of [`perform_handshake`] wraps it in `tokio::time::timeout` itself.
 
+use std::collections::HashSet;
+
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::connection::ClientType;
+use crate::connection::{ClientType, ConnectionOptions};
 use crate::limits::ServerTextLimits;
 use crate::message::{self, Message, MessageError, SecretCryptSetup};
 use crate::tcp::{FrameReader, FramingError, MessageType, HEADER_LEN};
@@ -286,6 +288,8 @@ pub enum HandshakeError {
     /// The server sent `Reject` instead of completing the handshake (§6.2). Purely presentational
     /// upstream — no reject type triggers an automatic retry.
     Rejected(mumble_proto::tcp::Reject),
+    /// The state the server sent before `ServerSync` passed one of the bounds of [`HandshakeLimits`].
+    LimitExceeded(HandshakeLimit),
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -293,6 +297,9 @@ impl std::fmt::Display for HandshakeError {
         match self {
             HandshakeError::Message(e) => write!(f, "{e}"),
             HandshakeError::Rejected(reject) => write!(f, "server rejected connection: {reject:?}"),
+            HandshakeError::LimitExceeded(limit) => {
+                write!(f, "the server sent more state before ServerSync than allowed: {limit}")
+            }
         }
     }
 }
@@ -301,7 +308,7 @@ impl std::error::Error for HandshakeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             HandshakeError::Message(e) => Some(e),
-            HandshakeError::Rejected(_) => None,
+            HandshakeError::Rejected(_) | HandshakeError::LimitExceeded(_) => None,
         }
     }
 }
@@ -309,6 +316,268 @@ impl std::error::Error for HandshakeError {
 impl From<MessageError> for HandshakeError {
     fn from(e: MessageError) -> Self {
         HandshakeError::Message(e)
+    }
+}
+
+/// Bounds on what the handshake collects before `ServerSync`.
+///
+/// Only `ChannelState` and `UserState` accumulate (`Version`, `CryptSetup` and `ServerConfig` overwrite one slot, every
+/// other message is dropped), so these bounds cap what a server can make the client keep before it has said it is done.
+/// The memory the handshake keeps is bounded by `max_state_bytes` (an estimate of the decoded size, see below) plus the
+/// id sets (at most `max_channels + max_users` `u32`s in two hash sets, about 1.5 MiB at the defaults); the two vectors
+/// of the outcome grow by doubling, so their spare capacity can add as much again as the `size_of` part of the
+/// estimate. One frame being decoded is not in the estimate: it is bounded by the frame limit, and decoding can make it
+/// up to about 16 times larger (empty repeated strings) before it can be measured; that holds for every message after
+/// `ServerSync` too.
+///
+/// # Counting
+///
+/// The count bounds count **distinct** ids, not messages: a server sends one `ChannelState` per channel and then a
+/// second one for every channel that has links, and can send more than one `UserState` per session, so a bound on
+/// messages would refuse a conforming server below its own cap. A state whose id is already in the set does not count
+/// again. A state **without** an id (`channel_id` or `session` absent) cannot be matched to an entity and counts as a
+/// new one each time: a conforming server always sets the id in the handshake, so this never refuses one, and it
+/// cannot be used to slip past the cap. Repeated states for one id cost memory, which the byte estimate counts.
+///
+/// # The byte estimate
+///
+/// For each kept state, after it is decoded: `size_of` of the message, plus the `capacity()` of every `String` and
+/// `Vec<u8>` it owns, plus `capacity() * size_of::<element>()` of every repeated field, plus the capacity of each
+/// string of a repeated string field. The wire length would undercount what decoding builds (an empty entry of
+/// `temporary_access_tokens` is 3 wire bytes and a 24-byte `String`). On a 64-bit target a `UserState` weighs 328
+/// bytes and a `ChannelState` 184, plus their text: a user with a name, a certificate hash and an inline comment just
+/// under the 128 bytes above which a server sends a hash costs about 350 to 500 bytes, so the 16 MiB default admits
+/// about 33,000 to 48,000 users, while a server at its defaults (1000 users, 1000 channels) needs about 0.6 MiB. The
+/// byte bound trips first for large counts; the count bounds matter when a consumer sets them
+/// lower than the byte bound allows.
+///
+/// ```
+/// use mumble_client::handshake::HandshakeLimits;
+///
+/// let limits = HandshakeLimits::default().with_max_users(200).with_max_channels(50);
+/// assert_eq!(limits.max_users, 200);
+/// assert_eq!(limits.max_channels, 50);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HandshakeLimits {
+    /// Distinct `ChannelState.channel_id`s (default 65,536).
+    pub max_channels: usize,
+    /// Distinct `UserState.session`s (default 65,536).
+    pub max_users: usize,
+    /// Estimated memory of the kept `ChannelState`s and `UserState`s in bytes (default 16 MiB).
+    pub max_state_bytes: usize,
+}
+
+impl HandshakeLimits {
+    /// The default of [`max_channels`](Self::max_channels).
+    pub const DEFAULT_MAX_CHANNELS: usize = 65_536;
+    /// The default of [`max_users`](Self::max_users).
+    pub const DEFAULT_MAX_USERS: usize = 65_536;
+    /// The default of [`max_state_bytes`](Self::max_state_bytes): 16 MiB.
+    pub const DEFAULT_MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Sets the bound on distinct channels.
+    #[must_use]
+    pub fn with_max_channels(mut self, max_channels: usize) -> Self {
+        self.max_channels = max_channels;
+        self
+    }
+
+    /// Sets the bound on distinct users.
+    #[must_use]
+    pub fn with_max_users(mut self, max_users: usize) -> Self {
+        self.max_users = max_users;
+        self
+    }
+
+    /// Sets the bound on the estimated bytes of the collected state.
+    #[must_use]
+    pub fn with_max_state_bytes(mut self, max_state_bytes: usize) -> Self {
+        self.max_state_bytes = max_state_bytes;
+        self
+    }
+}
+
+impl Default for HandshakeLimits {
+    fn default() -> Self {
+        Self {
+            max_channels: Self::DEFAULT_MAX_CHANNELS,
+            max_users: Self::DEFAULT_MAX_USERS,
+            max_state_bytes: Self::DEFAULT_MAX_STATE_BYTES,
+        }
+    }
+}
+
+/// Which bound of [`HandshakeLimits`] the server passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HandshakeLimit {
+    /// More than `limit` distinct channels.
+    Channels {
+        /// The bound that was passed.
+        limit: usize,
+    },
+    /// More than `limit` distinct users.
+    Users {
+        /// The bound that was passed.
+        limit: usize,
+    },
+    /// More than `limit` estimated bytes of state.
+    StateBytes {
+        /// The bound that was passed.
+        limit: usize,
+    },
+}
+
+impl std::fmt::Display for HandshakeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HandshakeLimit::Channels { limit } => write!(f, "more than {limit} distinct channels"),
+            HandshakeLimit::Users { limit } => write!(f, "more than {limit} distinct users"),
+            HandshakeLimit::StateBytes { limit } => write!(f, "more than {limit} bytes of channel and user state"),
+        }
+    }
+}
+
+/// The estimated memory a decoded `ChannelState` keeps: `size_of` plus the capacity of every buffer it owns.
+fn channel_state_size(state: &mumble_proto::tcp::ChannelState) -> usize {
+    use std::mem::size_of;
+    // An exhaustive destructuring: a field added to the message stops this from compiling until it is counted.
+    let mumble_proto::tcp::ChannelState {
+        channel_id: _,
+        parent: _,
+        name,
+        links,
+        description,
+        links_add,
+        links_remove,
+        temporary: _,
+        position: _,
+        description_hash,
+        max_users: _,
+        is_enter_restricted: _,
+        can_enter: _,
+    } = state;
+    size_of::<mumble_proto::tcp::ChannelState>()
+        + string_capacity(name)
+        + string_capacity(description)
+        + bytes_capacity(description_hash)
+        + links.capacity() * size_of::<u32>()
+        + links_add.capacity() * size_of::<u32>()
+        + links_remove.capacity() * size_of::<u32>()
+}
+
+/// The estimated memory a decoded `UserState` keeps: `size_of` plus the capacity of every buffer it owns.
+fn user_state_size(state: &mumble_proto::tcp::UserState) -> usize {
+    use std::mem::size_of;
+    let mumble_proto::tcp::UserState {
+        session: _,
+        actor: _,
+        name,
+        user_id: _,
+        channel_id: _,
+        mute: _,
+        deaf: _,
+        suppress: _,
+        self_mute: _,
+        self_deaf: _,
+        texture,
+        plugin_context,
+        plugin_identity,
+        comment,
+        hash,
+        comment_hash,
+        texture_hash,
+        priority_speaker: _,
+        recording: _,
+        temporary_access_tokens,
+        listening_channel_add,
+        listening_channel_remove,
+        listening_volume_adjustment,
+    } = state;
+    size_of::<mumble_proto::tcp::UserState>()
+        + string_capacity(name)
+        + bytes_capacity(texture)
+        + bytes_capacity(plugin_context)
+        + string_capacity(plugin_identity)
+        + string_capacity(comment)
+        + string_capacity(hash)
+        + bytes_capacity(comment_hash)
+        + bytes_capacity(texture_hash)
+        + temporary_access_tokens.capacity() * size_of::<String>()
+        + temporary_access_tokens.iter().map(String::capacity).sum::<usize>()
+        + listening_channel_add.capacity() * size_of::<u32>()
+        + listening_channel_remove.capacity() * size_of::<u32>()
+        + listening_volume_adjustment.capacity() * size_of::<mumble_proto::tcp::user_state::VolumeAdjustment>()
+}
+
+fn string_capacity(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn bytes_capacity(value: &Option<Vec<u8>>) -> usize {
+    value.as_ref().map_or(0, Vec::capacity)
+}
+
+/// What `collect_outcome` has kept so far, to check against [`HandshakeLimits`].
+#[derive(Default)]
+struct StateBudget {
+    channel_ids: HashSet<u32>,
+    user_sessions: HashSet<u32>,
+    /// Entities counted without an id.
+    channels_without_id: usize,
+    users_without_id: usize,
+    bytes: usize,
+}
+
+impl StateBudget {
+    /// Counts one more `ChannelState` of `size` estimated bytes, or reports the bound it passes. Nothing is
+    /// recorded when it fails.
+    fn admit_channel(&mut self, id: Option<u32>, size: usize, limits: &HandshakeLimits) -> Result<(), HandshakeLimit> {
+        let is_new = id.is_none_or(|id| !self.channel_ids.contains(&id));
+        if is_new && self.channel_ids.len() + self.channels_without_id >= limits.max_channels {
+            return Err(HandshakeLimit::Channels { limit: limits.max_channels });
+        }
+        self.admit_bytes(size, limits)?;
+        match id {
+            Some(id) => {
+                self.channel_ids.insert(id);
+            }
+            None => self.channels_without_id += 1,
+        }
+        Ok(())
+    }
+
+    /// Counts one more `UserState` of `size` estimated bytes, or reports the bound it passes.
+    fn admit_user(
+        &mut self,
+        session: Option<u32>,
+        size: usize,
+        limits: &HandshakeLimits,
+    ) -> Result<(), HandshakeLimit> {
+        let is_new = session.is_none_or(|session| !self.user_sessions.contains(&session));
+        if is_new && self.user_sessions.len() + self.users_without_id >= limits.max_users {
+            return Err(HandshakeLimit::Users { limit: limits.max_users });
+        }
+        self.admit_bytes(size, limits)?;
+        match session {
+            Some(session) => {
+                self.user_sessions.insert(session);
+            }
+            None => self.users_without_id += 1,
+        }
+        Ok(())
+    }
+
+    fn admit_bytes(&mut self, size: usize, limits: &HandshakeLimits) -> Result<(), HandshakeLimit> {
+        match self.bytes.checked_add(size) {
+            Some(total) if total <= limits.max_state_bytes => {
+                self.bytes = total;
+                Ok(())
+            }
+            _ => Err(HandshakeLimit::StateBytes { limit: limits.max_state_bytes }),
+        }
     }
 }
 
@@ -380,20 +649,33 @@ async fn send_handshake_messages<S: AsyncWrite + Unpin>(
 /// Reads messages from `source` until `Reject` (`Err`) or `ServerSync` (`Ok`, §6.1 point 5).
 ///
 /// A `ServerConfig` seen before `ServerSync` is applied to `limits`; the caller keeps tracking the same
-/// value afterwards.
+/// value afterwards. The `ChannelState`s and `UserState`s kept stay within `bounds`: the handshake ends at the
+/// message that passes one, without waiting for `ServerSync`.
 async fn collect_outcome<M: MessageSource>(
     source: &mut M,
     limits: &mut ServerTextLimits,
+    bounds: &HandshakeLimits,
 ) -> Result<HandshakeOutcome, HandshakeError> {
     let mut outcome = HandshakeOutcome::default();
+    let mut budget = StateBudget::default();
 
     loop {
         match source.next_message().await? {
             Message::Reject(reject) => return Err(HandshakeError::Rejected(reject)),
             Message::Version(version) => outcome.server_version = Some(version),
             Message::CryptSetup(crypt_setup) => outcome.crypt_setup = Some(crypt_setup),
-            Message::ChannelState(channel_state) => outcome.channel_states.push(channel_state),
-            Message::UserState(user_state) => outcome.user_states.push(user_state),
+            Message::ChannelState(channel_state) => {
+                budget
+                    .admit_channel(channel_state.channel_id, channel_state_size(&channel_state), bounds)
+                    .map_err(HandshakeError::LimitExceeded)?;
+                outcome.channel_states.push(channel_state);
+            }
+            Message::UserState(user_state) => {
+                budget
+                    .admit_user(user_state.session, user_state_size(&user_state), bounds)
+                    .map_err(HandshakeError::LimitExceeded)?;
+                outcome.user_states.push(user_state);
+            }
             Message::ServerConfig(config) => limits.apply_server_config(&config),
             Message::ServerSync(server_sync) => {
                 outcome.session = server_sync.session.unwrap_or_default();
@@ -427,7 +709,7 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     send_handshake_messages(stream, client_info, credentials, ClientType::Regular).await?;
     // The limits are only tracked by a `Connection`; a bare stream has nobody to hand them to.
     let mut limits = ServerTextLimits::CLIENT_DEFAULT;
-    collect_outcome(&mut ExactSource(stream), &mut limits).await
+    collect_outcome(&mut ExactSource(stream), &mut limits, &HandshakeLimits::default()).await
 }
 
 /// The handshake of a `Connection`: like [`perform_handshake`], but reading through `reader`, so the
@@ -440,11 +722,11 @@ pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin
     limits: &mut ServerTextLimits,
     client_info: &ClientInfo,
     credentials: &Credentials,
-    client_type: ClientType,
+    options: &ConnectionOptions,
     repaired_decodes: &mut u64,
 ) -> Result<HandshakeOutcome, HandshakeError> {
-    send_handshake_messages(stream, client_info, credentials, client_type).await?;
-    collect_outcome(&mut BufferedSource { stream, reader, repaired_decodes }, limits).await
+    send_handshake_messages(stream, client_info, credentials, options.client_type).await?;
+    collect_outcome(&mut BufferedSource { stream, reader, repaired_decodes }, limits, &options.handshake_limits).await
 }
 
 #[cfg(test)]
@@ -778,5 +1060,311 @@ mod tests {
         assert_eq!(outcome.session, 3);
         assert_eq!(outcome.channel_states.len(), 1);
         assert_eq!(outcome.channel_states[0].name.as_deref(), Some("h\u{FFFD}\u{FFFD}"));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Handshake limits
+    // ---------------------------------------------------------------------------------------------
+
+    use crate::connection::Connection;
+    use std::time::Duration;
+
+    fn channel(id: u32, name_len: usize) -> mumble_proto::tcp::ChannelState {
+        mumble_proto::tcp::ChannelState { channel_id: Some(id), name: Some("n".repeat(name_len)), ..Default::default() }
+    }
+
+    fn links(id: u32, to: u32) -> mumble_proto::tcp::ChannelState {
+        mumble_proto::tcp::ChannelState { channel_id: Some(id), links: vec![to], ..Default::default() }
+    }
+
+    fn user(session: u32) -> mumble_proto::tcp::UserState {
+        mumble_proto::tcp::UserState {
+            session: Some(session),
+            name: Some(format!("user{session}")),
+            ..Default::default()
+        }
+    }
+
+    /// One frame of `message`.
+    fn frame_of<M: prost::Message>(message_type: MessageType, message: &M) -> Vec<u8> {
+        let mut out = Vec::new();
+        message::encode_frame_into(&mut out, message_type, message).unwrap();
+        out
+    }
+
+    fn sync() -> Vec<u8> {
+        frame_of(MessageType::ServerSync, &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() })
+    }
+
+    /// Runs `Connection::from_stream_with_options` against a server that sends `frames` and then stays silent.
+    async fn handshake_with(
+        options: ConnectionOptions,
+        frames: Vec<Vec<u8>>,
+    ) -> Result<HandshakeOutcome, HandshakeError> {
+        let (client, mut server) = tokio::io::duplex(16 * 1024 * 1024);
+        for frame in frames {
+            tokio::io::AsyncWriteExt::write_all(&mut server, &frame).await.unwrap();
+        }
+        let result = Connection::from_stream_with_options(client, &client_info(), &credentials(), options).await;
+        // The server's end stays open until the handshake is over: a closed stream would end it as well.
+        drop(server);
+        result.map(|(_connection, outcome)| outcome)
+    }
+
+    fn channel_frames(ids: impl IntoIterator<Item = u32>) -> Vec<Vec<u8>> {
+        ids.into_iter().map(|id| frame_of(MessageType::ChannelState, &channel(id, 4))).collect()
+    }
+
+    fn user_frames(sessions: impl IntoIterator<Item = u32>) -> Vec<Vec<u8>> {
+        sessions.into_iter().map(|session| frame_of(MessageType::UserState, &user(session))).collect()
+    }
+
+    fn with_limits(limits: HandshakeLimits) -> ConnectionOptions {
+        ConnectionOptions::default().with_handshake_limits(limits)
+    }
+
+    #[tokio::test]
+    async fn handshake_stops_at_the_channel_limit() {
+        let options = with_limits(HandshakeLimits::default().with_max_channels(3));
+        let mut frames = channel_frames(0..3);
+        frames.push(sync());
+        assert_eq!(handshake_with(options.clone(), frames).await.unwrap().channel_states.len(), 3);
+
+        let mut frames = channel_frames(0..4);
+        frames.push(sync());
+        let error = handshake_with(options, frames).await.unwrap_err();
+        assert!(matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::Channels { limit: 3 })), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn handshake_stops_at_the_user_limit() {
+        let options = with_limits(HandshakeLimits::default().with_max_users(2));
+        let mut frames = user_frames(1..=2);
+        frames.push(sync());
+        assert_eq!(handshake_with(options.clone(), frames).await.unwrap().user_states.len(), 2);
+
+        let mut frames = user_frames(1..=3);
+        frames.push(sync());
+        let error = handshake_with(options, frames).await.unwrap_err();
+        assert!(matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::Users { limit: 2 })), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn handshake_stops_at_the_byte_limit() {
+        let one = channel_state_size(&channel(0, 1000));
+        // Room for two states and a half.
+        let options = with_limits(HandshakeLimits::default().with_max_state_bytes(one * 5 / 2));
+        let framed = |count: u32| {
+            let mut frames: Vec<Vec<u8>> =
+                (0..count).map(|id| frame_of(MessageType::ChannelState, &channel(id, 1000))).collect();
+            frames.push(sync());
+            frames
+        };
+        assert_eq!(handshake_with(options.clone(), framed(2)).await.unwrap().channel_states.len(), 2);
+        let error = handshake_with(options.clone(), framed(3)).await.unwrap_err();
+        assert!(
+            matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::StateBytes { limit }) if limit == one * 5 / 2),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_ends_the_handshake_at_the_offending_frame() {
+        // `limit + 1` channel states and then nothing: no `ServerSync`, the stream stays open.
+        let options = with_limits(HandshakeLimits::default().with_max_channels(2));
+        let result = tokio::time::timeout(Duration::from_secs(60), handshake_with(options, channel_frames(0..3))).await;
+        let error = result.expect("the handshake must end at the offending frame, not wait for ServerSync");
+        assert!(matches!(error, Err(HandshakeError::LimitExceeded(HandshakeLimit::Channels { limit: 2 }))));
+    }
+
+    #[tokio::test]
+    async fn default_limits_admit_a_default_murmur() {
+        // 1000 users with an inline comment just under the 128 bytes that a server sends as a hash, 1000 channels,
+        // 100 of them linked (the server sends a second `ChannelState` for each).
+        let mut frames = channel_frames(0..1000);
+        frames.extend((0..100).map(|id| frame_of(MessageType::ChannelState, &links(id, id + 1))));
+        frames.extend((1..=1000).map(|session| {
+            let state = mumble_proto::tcp::UserState {
+                comment: Some("c".repeat(127)),
+                hash: Some("h".repeat(40)),
+                ..user(session)
+            };
+            frame_of(MessageType::UserState, &state)
+        }));
+        frames.push(sync());
+
+        let outcome = handshake_with(ConnectionOptions::default(), frames).await.unwrap();
+
+        assert_eq!(outcome.channel_states.len(), 1100);
+        assert_eq!(outcome.user_states.len(), 1000);
+    }
+
+    #[test]
+    fn the_defaults_are_the_documented_ones() {
+        let limits = HandshakeLimits::default();
+        assert_eq!(limits.max_channels, 65_536);
+        assert_eq!(limits.max_users, 65_536);
+        assert_eq!(limits.max_state_bytes, 16 * 1024 * 1024);
+        assert_eq!(ConnectionOptions::default().handshake_limits, limits);
+    }
+
+    #[tokio::test]
+    async fn linked_channels_do_not_count_twice() {
+        // N channel states, then K links messages for K of those ids, in the server's order.
+        let n = 10u32;
+        let mut frames = channel_frames(0..n);
+        frames.extend((0..4).map(|id| frame_of(MessageType::ChannelState, &links(id, id + 1))));
+        frames.push(sync());
+
+        let exact = with_limits(HandshakeLimits::default().with_max_channels(n as usize));
+        assert_eq!(handshake_with(exact, frames.clone()).await.unwrap().channel_states.len(), 14);
+
+        let one_less = with_limits(HandshakeLimits::default().with_max_channels(n as usize - 1));
+        let error = handshake_with(one_less, frames).await.unwrap_err();
+        assert!(
+            matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::Channels { limit }) if limit == n as usize - 1),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_states_for_one_id_are_bounded_by_bytes() {
+        let options = with_limits(HandshakeLimits::default().with_max_channels(10).with_max_state_bytes(20_000));
+        let mut frames: Vec<Vec<u8>> =
+            (0..100).map(|_| frame_of(MessageType::ChannelState, &channel(5, 1000))).collect();
+        frames.push(sync());
+
+        let error = handshake_with(options, frames).await.unwrap_err();
+
+        assert!(
+            matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::StateBytes { limit: 20_000 })),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_sent_twice_counts_once() {
+        let options = with_limits(HandshakeLimits::default().with_max_users(1));
+        let mut frames = user_frames([7, 7]);
+        frames.push(sync());
+        assert_eq!(handshake_with(options.clone(), frames).await.unwrap().user_states.len(), 2);
+
+        let mut frames = user_frames([7, 8]);
+        frames.push(sync());
+        let error = handshake_with(options, frames).await.unwrap_err();
+        assert!(matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::Users { limit: 1 })), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn states_without_an_id_count_as_new_entities() {
+        let idless_channel = frame_of(MessageType::ChannelState, &mumble_proto::tcp::ChannelState::default());
+        let idless_user = frame_of(MessageType::UserState, &mumble_proto::tcp::UserState::default());
+        let options = with_limits(HandshakeLimits::default().with_max_channels(3).with_max_users(3));
+
+        let mut frames = vec![idless_channel.clone(); 3];
+        frames.extend(vec![idless_user.clone(); 3]);
+        frames.push(sync());
+        let outcome = handshake_with(options.clone(), frames).await.unwrap();
+        assert_eq!((outcome.channel_states.len(), outcome.user_states.len()), (3, 3));
+
+        let mut frames = vec![idless_channel; 4];
+        frames.push(sync());
+        let error = handshake_with(options.clone(), frames).await.unwrap_err();
+        assert!(matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::Channels { limit: 3 })), "{error:?}");
+
+        let mut frames = vec![idless_user; 4];
+        frames.push(sync());
+        let error = handshake_with(options, frames).await.unwrap_err();
+        assert!(matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::Users { limit: 3 })), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_access_tokens_trip_the_estimate_not_the_wire_bytes() {
+        // 1000 empty tokens: 3 wire bytes each, but a 24-byte `String` each once decoded.
+        let state = mumble_proto::tcp::UserState { temporary_access_tokens: vec![String::new(); 1000], ..user(1) };
+        let frame = frame_of(MessageType::UserState, &state);
+        let wire_payload = frame.len() - HEADER_LEN;
+        assert!(wire_payload < 5_000, "{wire_payload}");
+        let mut frames = vec![frame];
+        frames.push(sync());
+
+        let between = with_limits(HandshakeLimits::default().with_max_state_bytes(10_000));
+        let error = handshake_with(between, frames.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, HandshakeError::LimitExceeded(HandshakeLimit::StateBytes { limit: 10_000 })),
+            "{error:?}"
+        );
+
+        let roomy = with_limits(HandshakeLimits::default().with_max_state_bytes(100_000));
+        assert_eq!(handshake_with(roomy, frames).await.unwrap().user_states.len(), 1);
+    }
+
+    #[test]
+    fn retained_size_counts_every_field() {
+        use mumble_proto::tcp::user_state::VolumeAdjustment;
+        use std::mem::size_of;
+        // Every field is written out: a field added to the `.proto` stops this from compiling until it is counted.
+        let channel = mumble_proto::tcp::ChannelState {
+            channel_id: Some(1),
+            parent: Some(0),
+            name: Some(String::with_capacity(10)),
+            links: Vec::with_capacity(3),
+            description: Some(String::with_capacity(20)),
+            links_add: Vec::with_capacity(5),
+            links_remove: Vec::with_capacity(7),
+            temporary: Some(false),
+            position: Some(0),
+            description_hash: Some(Vec::with_capacity(30)),
+            max_users: Some(0),
+            is_enter_restricted: Some(false),
+            can_enter: Some(true),
+        };
+        let expected = size_of::<mumble_proto::tcp::ChannelState>() + 10 + 3 * 4 + 20 + 5 * 4 + 7 * 4 + 30;
+        assert_eq!(channel_state_size(&channel), expected);
+
+        let mut tokens = Vec::with_capacity(4);
+        tokens.push(String::with_capacity(11));
+        tokens.push(String::with_capacity(13));
+        let user = mumble_proto::tcp::UserState {
+            session: Some(1),
+            actor: Some(0),
+            name: Some(String::with_capacity(10)),
+            user_id: Some(0),
+            channel_id: Some(0),
+            mute: Some(false),
+            deaf: Some(false),
+            suppress: Some(false),
+            self_mute: Some(false),
+            self_deaf: Some(false),
+            texture: Some(Vec::with_capacity(21)),
+            plugin_context: Some(Vec::with_capacity(22)),
+            plugin_identity: Some(String::with_capacity(23)),
+            comment: Some(String::with_capacity(24)),
+            hash: Some(String::with_capacity(25)),
+            comment_hash: Some(Vec::with_capacity(26)),
+            texture_hash: Some(Vec::with_capacity(27)),
+            priority_speaker: Some(false),
+            recording: Some(false),
+            temporary_access_tokens: tokens,
+            listening_channel_add: Vec::with_capacity(3),
+            listening_channel_remove: Vec::with_capacity(5),
+            listening_volume_adjustment: Vec::with_capacity(2),
+        };
+        let expected = size_of::<mumble_proto::tcp::UserState>()
+            + 10
+            + 21
+            + 22
+            + 23
+            + 24
+            + 25
+            + 26
+            + 27
+            + 4 * size_of::<String>()
+            + 11
+            + 13
+            + 3 * 4
+            + 5 * 4
+            + 2 * size_of::<VolumeAdjustment>();
+        assert_eq!(user_state_size(&user), expected);
     }
 }

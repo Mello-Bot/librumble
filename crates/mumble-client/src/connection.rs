@@ -73,7 +73,7 @@ use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::connect::{ConnectError, ConnectStage, Timeouts};
-use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
+use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeLimits, HandshakeOutcome};
 use crate::limits::{LimitExceeded, OutgoingMessage, ServerTextLimits};
 use crate::message::{self, Message, MessageError};
 use crate::ping::{self, PingStats};
@@ -131,6 +131,9 @@ pub struct ConnectionOptions {
     pub frame_limit: FrameLimit,
     /// The client type announced in `Authenticate` (default: [`ClientType::Regular`]).
     pub client_type: ClientType,
+    /// The bounds on the state the handshake collects before `ServerSync` (default:
+    /// [`HandshakeLimits::default`]).
+    pub handshake_limits: HandshakeLimits,
 }
 
 impl ConnectionOptions {
@@ -143,6 +146,13 @@ impl ConnectionOptions {
     /// Sets the client type announced to the server in `Authenticate`.
     pub fn with_client_type(mut self, client_type: ClientType) -> Self {
         self.client_type = client_type;
+        self
+    }
+
+    /// Sets the bounds on the state the handshake collects before `ServerSync`; a server that passes one ends the
+    /// handshake with [`HandshakeError::LimitExceeded`].
+    pub fn with_handshake_limits(mut self, limits: HandshakeLimits) -> Self {
+        self.handshake_limits = limits;
         self
     }
 }
@@ -457,7 +467,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             &mut limits,
             client_info,
             credentials,
-            options.client_type,
+            &options,
             &mut repaired_decodes,
         )
         .await?;

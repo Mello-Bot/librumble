@@ -90,6 +90,7 @@ pub fn framing_error_matched_with_a_wildcard() {}
 ///     match error {
 ///         HandshakeError::Message(..) => 0,
 ///         HandshakeError::Rejected(..) => 0,
+///         HandshakeError::LimitExceeded(..) => 0,
 ///     }
 /// }
 /// ```
@@ -103,6 +104,7 @@ pub fn handshake_error_matched_without_a_wildcard() {}
 ///     match error {
 ///         HandshakeError::Message(..) => 0,
 ///         HandshakeError::Rejected(..) => 0,
+///         HandshakeError::LimitExceeded(..) => 0,
 ///         _ => 1,
 ///     }
 /// }
