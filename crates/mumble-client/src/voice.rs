@@ -705,6 +705,9 @@ impl DecoderTable {
     fn decoder_for(&mut self, sender: u32, channels: usize) -> Result<&mut Decoder, OpusError> {
         self.heard = self.heard.wrapping_add(1);
         let stamp = self.heard;
+        // Eviction precedes the construction of the new decoder, which does not fail for its fixed arguments:
+        // `Decoder::new` rejects a channel count other than 1 or 2 and an unsupported sample rate, and both are
+        // constants here. A failure would still only drop one sender's decoder. Building it first would need a second lookup on the hot path to re-borrow the entry.
         if !self.map.contains_key(&sender) && self.map.len() >= self.max.get() {
             self.evict_least_recently_heard();
         }

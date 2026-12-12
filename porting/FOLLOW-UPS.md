@@ -25,7 +25,7 @@ consumers' pins moved together.
 | F-R1-15 | Rough edges of the public API (`Channels` instead of `u8`, `&mut self` getters, `bool` toggles, unused `_now`, `ServerSync` without session becoming 0, `Reject` printed with `{:?}`) | review 15 | open (wave 2, breaking) |
 | F-R1-16 | Reserved or parallel surface: empty `openssl` feature, empty `server` crate, deprecated `UdpFallbackPolicy`, unbuffered free functions duplicating `Connection` | review 16 | open (wave 2, breaking) |
 | F-R1-17 | Generated protocol types in the public API (`Message`, `HandshakeOutcome`, `VoiceSession::new`) | review 17 | open (wave 2, breaking) |
-| F-R1-1b | A distinct error for a legacy varint that nests the `0xF8` marker more than 8 times (today `UnexpectedEof`, as upstream's single validity flag) | WP-L06 T1 | open (wave 2, with F-R1-7) |
+| F-R1-1b | A distinct error for a legacy varint that nests the `0xF8` marker more than 8 times (reported as `UnexpectedEof`, as upstream's single validity flag) | WP-L06 T1 | open (wave 2, with F-R1-7) |
 | F-R1-1c | `DecryptError::TooLong`: a pre-decryption limit on UDP datagrams (1024 like the official client, or 1028 like Murmur's largest), treated by `ResyncRule` as neither failure nor good | WP-L06 plan D-8 (R6-01) | open (wave 2, after F-R1-7) |
 | F-R1-10b | SPKI pins (`CertificatePin` constructor over the public key; needs an X.509 parser) | WP-L06 D-2 | open |
 | F-R1-10c | Check Grumble against the 1024-byte tunnel limit | WP-L06 plan 2.1 | open |

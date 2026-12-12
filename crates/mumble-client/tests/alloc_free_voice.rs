@@ -662,7 +662,7 @@ fn a_new_sender_costs_at_most_one() {
     }
 }
 
-/// The first packet of each of `senders` new senders at a full table, then the steady state.
+/// Delivers one audio packet of `sender` and returns the allocations it cost.
 fn deliver_from(rig: &mut Rig, pcm: &mut Vec<i16>, opus: &[u8], sender: u32, frame: u64) -> u64 {
     let packet = rig.server.encrypt(&relayed_audio(sender, frame, opus, &[])).unwrap();
     count(|| {

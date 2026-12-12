@@ -229,8 +229,8 @@ impl ConnectError {
         }
     }
 
-    /// The pin mismatch, when a pinned config ([`crate::tls::pin_server_certificate`]) refused the server in the TLS
-    /// handshake ([`ConnectError::Tls`]): the certificate it presented and its pin, for a prompt or a record.
+    /// The pin mismatch, when a pinned config ([`crate::tls::pin_server_certificate`] or
+    /// [`crate::tls::pin_or_pkix_server_certificate`]) refused the server in the TLS handshake ([`ConnectError::Tls`]): the certificate it presented and its pin, for a prompt or a record.
     #[cfg(feature = "rustls")]
     pub fn pin_mismatch(&self) -> Option<&crate::tls::CertificatePinMismatch> {
         match self {
