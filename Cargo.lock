@@ -378,6 +378,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 name = "mumble-client"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "mumble-crypto",
  "mumble-proto",
@@ -406,6 +407,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protox",
+ "zeroize",
 ]
 
 [[package]]

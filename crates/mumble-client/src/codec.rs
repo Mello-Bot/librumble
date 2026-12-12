@@ -177,6 +177,12 @@ pub struct Encoder {
     channels: u8,
 }
 
+impl std::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encoder").field("channels", &self.channels).finish_non_exhaustive()
+    }
+}
+
 impl Encoder {
     pub fn new(channels: u8, sample_rate: u32, preset: Preset) -> Result<Self, OpusError> {
         let opus_channels = channels_from_u8(channels)?;
@@ -280,6 +286,12 @@ pub struct Decoder {
     channels: u8,
 }
 
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decoder").field("channels", &self.channels).finish_non_exhaustive()
+    }
+}
+
 impl Decoder {
     pub fn new(channels: u8, sample_rate: u32) -> Result<Self, OpusError> {
         let opus_channels = channels_from_u8(channels)?;
@@ -367,6 +379,14 @@ mod tests {
                 (sample_index as f32 * 0.1).sin() * 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn debug_prints_the_channel_count_only() {
+        let encoder = Encoder::new(2, SAMPLE_RATE, Preset::Voip).unwrap();
+        let decoder = Decoder::new(1, SAMPLE_RATE).unwrap();
+        assert_eq!(format!("{encoder:?}"), "Encoder { channels: 2, .. }");
+        assert_eq!(format!("{decoder:?}"), "Decoder { channels: 1, .. }");
     }
 
     #[test]

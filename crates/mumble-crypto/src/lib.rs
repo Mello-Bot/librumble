@@ -110,6 +110,13 @@ pub struct CryptOcb2 {
     cipher: Aes128,
 }
 
+/// Prints no field: the round keys derive from the voice key.
+impl std::fmt::Debug for CryptOcb2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CryptOcb2").finish_non_exhaustive()
+    }
+}
+
 impl CryptOcb2 {
     /// Sets up the fixed-key AES-128 state (`CryptOCB2::setKey`, `CryptOCB2.cpp:81-91`). No
     /// OCB-specific subkeys are precomputed — `delta` is derived fresh per message from the nonce
@@ -328,6 +335,12 @@ mod tests {
         ocb.decrypt(&nonce, &ciphertext, &mut decrypted, &tag).unwrap();
 
         assert_eq!(decrypted, plaintext, "round-trip failed for a {}-byte message", plaintext.len());
+    }
+
+    #[test]
+    fn debug_prints_no_key_material() {
+        let ocb = CryptOcb2::new(&[0xAB; KEY_SIZE]);
+        assert_eq!(format!("{ocb:?}"), "CryptOcb2 { .. }");
     }
 
     #[test]

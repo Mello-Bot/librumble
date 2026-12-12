@@ -18,7 +18,12 @@ fn main() -> io::Result<()> {
     compiler.include_source_info(true).include_imports(true);
     compiler.open_files(proto_files).map_err(io::Error::other)?;
 
-    prost_build::Config::new().skip_protoc_run().compile_fds(compiler.file_descriptor_set())?;
+    // `CryptSetup` carries the OCB2 key and nonces: it implements `Zeroize` (not `Drop`, which would break
+    // struct-update syntax and moves out of the message) so a consumer can wipe the copies it owns.
+    prost_build::Config::new()
+        .type_attribute("MumbleProto.CryptSetup", "#[derive(::zeroize::Zeroize)]")
+        .skip_protoc_run()
+        .compile_fds(compiler.file_descriptor_set())?;
 
     let pool = compiler.descriptor_pool();
     let table = generate_field_table(&pool)?;

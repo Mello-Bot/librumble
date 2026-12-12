@@ -661,3 +661,63 @@ fn a_new_sender_costs_at_most_one() {
         }
     }
 }
+
+/// Delivers one audio packet of `sender` and returns the allocations it cost.
+fn deliver_from(rig: &mut Rig, pcm: &mut Vec<i16>, opus: &[u8], sender: u32, frame: u64) -> u64 {
+    let packet = rig.server.encrypt(&relayed_audio(sender, frame, opus, &[])).unwrap();
+    count(|| {
+        pcm.clear();
+        rig.session.decode_packet_into(&packet, pcm).unwrap();
+    })
+    .0
+}
+
+#[test]
+fn a_new_sender_beyond_the_cap_costs_at_most_one() {
+    let mut rig = rig(Some(&modern()), mono_encoder());
+    rig.session.set_max_decoders(std::num::NonZeroUsize::new(3).unwrap());
+    let opus = opus_packet(0.07);
+    let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+    let mut frame = 0;
+    for sender in 1..=3 {
+        for _ in 0..5 {
+            frame += 1;
+            deliver_from(&mut rig, &mut pcm, &opus, sender, frame);
+        }
+    }
+    for new in 4..=8 {
+        frame += 1;
+        let first = deliver_from(&mut rig, &mut pcm, &opus, new, frame);
+        assert!(first <= 1, "first packet of sender {new}: {first}");
+        assert_eq!(rig.session.decoder_count(), 3);
+        // The senders still held decode without allocating.
+        for sender in new - 2..=new {
+            frame += 1;
+            assert_eq!(deliver_from(&mut rig, &mut pcm, &opus, sender, frame), 0, "sender {sender}");
+        }
+    }
+}
+
+#[test]
+fn churn_at_a_large_cap_allocates_nothing() {
+    // A cap above hashbrown's group width, where a `remove` can leave a tombstone: without the room the
+    // session reserves, the table would reallocate under this churn.
+    const CAP: usize = 256;
+    let mut rig = rig(Some(&modern()), mono_encoder());
+    rig.session.set_max_decoders(std::num::NonZeroUsize::new(CAP).unwrap());
+    let opus = opus_packet(0.07);
+    let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL);
+    let mut frame = 0;
+    for sender in 1..=CAP as u32 {
+        frame += 1;
+        deliver_from(&mut rig, &mut pcm, &opus, sender, frame);
+    }
+    assert_eq!(rig.session.decoder_count(), CAP);
+    let mut allocations = 0;
+    for sender in CAP as u32 + 1..=CAP as u32 + 100_000 {
+        frame += 1;
+        allocations += deliver_from(&mut rig, &mut pcm, &opus, sender, frame);
+    }
+    assert_eq!(rig.session.decoder_count(), CAP);
+    assert_eq!(allocations, 0, "a new sender at the cap allocates nothing in Rust");
+}

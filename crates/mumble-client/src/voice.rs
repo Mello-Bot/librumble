@@ -110,12 +110,13 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
 use tokio::time::Instant;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
 use crate::handshake;
@@ -179,6 +180,13 @@ pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> W
 /// upstream references this was resolved against.
 ///
 /// `Debug` prints the variant name only: the key and nonces are never formatted.
+///
+/// The key and nonces are wiped when a value is dropped ([`Zeroize`], [`ZeroizeOnDrop`]); a `clone` wipes
+/// itself the same way. Moving the arrays out by value copies them, and a copy that was moved or `Copy`-ed
+/// onto the stack is outside what a destructor can wipe: bind them by reference (`ref key`) where that is
+/// possible. This type is the library's own copy; the `CryptSetup` message it was classified from, and its
+/// frame in the transport buffers, are the caller's and the transport's to wipe (see
+/// [`HandshakeOutcome::crypt_setup`](crate::handshake::HandshakeOutcome::crypt_setup)).
 #[derive(Clone, PartialEq, Eq)]
 pub enum CryptSetupUpdate {
     /// `key` + `client_nonce` + `server_nonce` all present: the *only* point the OCB2 key is ever set
@@ -194,6 +202,29 @@ pub enum CryptSetupUpdate {
     /// this side's own current encrypt IV (`build_decrypt_iv_reply`).
     UnexpectedShape,
 }
+
+impl Zeroize for CryptSetupUpdate {
+    /// Overwrites the key and nonces of the current variant with zeros, in place.
+    fn zeroize(&mut self) {
+        match self {
+            Self::InitialKeyExchange { key, client_nonce, server_nonce } => {
+                key.zeroize();
+                client_nonce.zeroize();
+                server_nonce.zeroize();
+            }
+            Self::ServerInitiatedDecryptIvResync { server_nonce } => server_nonce.zeroize(),
+            Self::UnexpectedShape => {}
+        }
+    }
+}
+
+impl Drop for CryptSetupUpdate {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CryptSetupUpdate {}
 
 impl std::fmt::Debug for CryptSetupUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -583,14 +614,136 @@ impl From<RawVoiceEventRef<'_>> for RawVoiceEvent {
     }
 }
 
+/// The default number of per-sender Opus decoders a [`VoiceSession`] keeps (ADR-0058 D-6).
+///
+/// At most about 5-7 MB per session against a server that invents senders: a libopus decoder state is
+/// roughly 18 KB mono and 26 KB stereo. A consumer that knows the server's user limit
+/// (`ServerConfig.max_users`) may set its own with [`VoiceSession::set_max_decoders`].
+pub const DEFAULT_MAX_DECODERS: NonZeroUsize = match NonZeroUsize::new(256) {
+    Some(max) => max,
+    // 256 is not zero; the arm only keeps this constant free of `unwrap`.
+    None => NonZeroUsize::MIN,
+};
+
+/// The most entries [`DecoderTable`] reserves room for, whatever the cap: a cap above it still bounds the
+/// number of decoders but no longer promises that adding one allocates nothing.
+const MAX_RESERVED_DECODERS: usize = 1 << 16;
+
+/// One sender's Opus decoder and when it was last heard.
+struct SenderDecoder {
+    decoder: Decoder,
+    /// The value of [`DecoderTable::heard`] when this sender's last audio packet arrived.
+    last_heard: u64,
+}
+
+/// The per-sender Opus decoders of a session, at most `max` of them: when a packet arrives from a new
+/// sender and the table is full, the sender heard least recently loses its decoder.
+struct DecoderTable {
+    map: HashMap<u32, SenderDecoder>,
+    max: NonZeroUsize,
+    /// Counts the audio packets decoded; the stamp of `last_heard`. Wraps (after 2^64 packets).
+    heard: u64,
+}
+
+impl DecoderTable {
+    fn new() -> Self {
+        let mut table = Self { map: HashMap::new(), max: DEFAULT_MAX_DECODERS, heard: 0 };
+        table.reserve();
+        table
+    }
+
+    /// Reserves room for twice the cap plus two entries. A `remove` followed by an `insert` at a fixed
+    /// length can leave tombstones in the table (hashbrown), and the insert that finds none left rehashes:
+    /// in place, which allocates nothing, only while the live entries fill at most half the table. With
+    /// this room, `max + 1` entries always do.
+    fn reserve(&mut self) {
+        let wanted = self.max.get().saturating_mul(2).saturating_add(2).min(MAX_RESERVED_DECODERS);
+        self.map.reserve(wanted.saturating_sub(self.map.len()));
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, sender: u32) -> bool {
+        self.map.contains_key(&sender)
+    }
+
+    #[cfg(test)]
+    fn get(&self, sender: u32) -> Option<&Decoder> {
+        self.map.get(&sender).map(|entry| &entry.decoder)
+    }
+
+    fn remove(&mut self, sender: u32) -> bool {
+        self.map.remove(&sender).is_some()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    fn set_max(&mut self, max: NonZeroUsize) {
+        self.max = max;
+        while self.map.len() > max.get() && self.evict_least_recently_heard() {}
+        self.reserve();
+    }
+
+    /// Drops the decoder of the sender heard least recently; `false` when there is none.
+    fn evict_least_recently_heard(&mut self) -> bool {
+        let oldest = self.map.iter().min_by_key(|(_, entry)| entry.last_heard).map(|(&sender, _)| sender);
+        oldest.is_some_and(|sender| self.map.remove(&sender).is_some())
+    }
+
+    /// The decoder of `sender`, stamped as just heard. A sender without one gets a new decoder with
+    /// `channels` channels, after the least recently heard sender is dropped if the table is full.
+    fn decoder_for(&mut self, sender: u32, channels: usize) -> Result<&mut Decoder, OpusError> {
+        self.heard = self.heard.wrapping_add(1);
+        let stamp = self.heard;
+        // Eviction precedes the construction of the new decoder, which does not fail for its fixed arguments:
+        // `Decoder::new` rejects a channel count other than 1 or 2 and an unsupported sample rate, and both are
+        // constants here. A failure would still only drop one sender's decoder. Building it first would need a second lookup on the hot path to re-borrow the entry.
+        if !self.map.contains_key(&sender) && self.map.len() >= self.max.get() {
+            self.evict_least_recently_heard();
+        }
+        let entry = match self.map.entry(sender) {
+            Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.last_heard = stamp;
+                entry
+            }
+            // `channels` is 1 or 2, so the narrowing is lossless.
+            Entry::Vacant(entry) => entry.insert(SenderDecoder {
+                decoder: Decoder::new(channels as u8, codec::SAMPLE_RATE)?,
+                last_heard: stamp,
+            }),
+        };
+        Ok(&mut entry.decoder)
+    }
+}
+
 /// A client-side voice pipeline: one OCB2 crypto session (`voice_crypto::VoiceCryptState`), this
 /// client's own Opus encoder, and one Opus decoder per remote sender (`sender_session`) — decoder
 /// state (packet-loss-concealment continuity) must not be shared across independent senders' audio
 /// streams, unlike the crypto session, which is single, shared with the server on both directions.
+///
+/// # Bounded memory
+///
+/// The session keeps at most [`Self::max_decoders`] sender decoders ([`DEFAULT_MAX_DECODERS`] unless
+/// changed), whatever the server sends. A packet from a new sender, when the session holds that many,
+/// drops the decoder of the sender heard least recently first; that sender's next packet starts a fresh
+/// decoder, which loses only its packet-loss-concealment state. A server that changes the sender id on
+/// every packet therefore costs CPU (one libopus state created per packet), not memory. The room for the
+/// decoders is reserved when the cap is set, so a new sender at the cap allocates nothing in Rust.
 pub struct VoiceSession {
     crypt: VoiceCryptState,
     encoder: Encoder,
-    decoders: HashMap<u32, Decoder>,
+    decoders: DecoderTable,
     decode_channels: DecodeChannels,
     format: WireFormat,
     /// Reused decode target for [`Self::decode_opus_payload`], sized once to
@@ -614,6 +767,20 @@ pub struct VoiceSession {
     plain: Zeroizing<Vec<u8>>,
 }
 
+/// Prints the wire format, the channel layout, the sender count and cap, and the crypt state's counters;
+/// never the key, the nonces, the replay history or any audio.
+impl std::fmt::Debug for VoiceSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceSession")
+            .field("format", &self.format)
+            .field("decode_channels", &self.decode_channels)
+            .field("senders", &self.decoder_count())
+            .field("max_decoders", &self.max_decoders())
+            .field("crypt", &self.crypt)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The initial capacity of the session's plaintext buffer: twice [`MAX_UDP_PACKET_SIZE`], the size
 /// both known consumers read datagrams into, so only a larger datagram makes it grow.
 const PLAIN_CAPACITY: usize = 2 * MAX_UDP_PACKET_SIZE;
@@ -633,16 +800,19 @@ impl VoiceSession {
     /// `WireFormat` — see the module docs). `encoder` is this client's own outgoing Opus encoder,
     /// already configured by the caller (channel count, preset, bitrate — `rumble`'s concern, not
     /// this library's).
+    ///
+    /// `crypt_setup` carries the voice key: wipe the caller's copy once the session exists
+    /// (`crypt_setup.zeroize()`, [`zeroize::Zeroize`] is implemented for it), as the session keeps its own.
     pub fn new(
         crypt_setup: &mumble_proto::tcp::CryptSetup,
         server_version: Option<&mumble_proto::tcp::Version>,
         encoder: Encoder,
     ) -> Result<Self, VoiceSessionError> {
         match classify_crypt_setup(crypt_setup)? {
-            CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce } => Ok(Self {
-                crypt: VoiceCryptState::new(&key, client_nonce, server_nonce),
+            CryptSetupUpdate::InitialKeyExchange { ref key, ref client_nonce, ref server_nonce } => Ok(Self {
+                crypt: VoiceCryptState::new(key, *client_nonce, *server_nonce),
                 encoder,
-                decoders: HashMap::new(),
+                decoders: DecoderTable::new(),
                 decode_channels: DecodeChannels::default(),
                 format: wire_format_for(server_version),
                 opus_decode_scratch: Zeroizing::new(vec![0i16; MAX_OPUS_FRAME_SAMPLES * 2]),
@@ -670,6 +840,10 @@ impl VoiceSession {
     /// route every `Message::CryptSetup` a `Connection::next_event` yields after the initial handshake
     /// here. Returns the classified shape so the caller can react to `UnexpectedShape` (e.g. by
     /// sending `build_decrypt_iv_reply` back).
+    ///
+    /// A message with a `key` carries the voice key: wipe it afterwards (`msg.zeroize()`;
+    /// [`zeroize::Zeroize`] is implemented for `CryptSetup`). The returned [`CryptSetupUpdate`] wipes itself
+    /// when dropped.
     pub fn apply_crypt_setup_update(
         &mut self,
         msg: &mumble_proto::tcp::CryptSetup,
@@ -990,7 +1164,12 @@ impl VoiceSession {
     ///
     /// Stricter than the UDP decoders, as the official client and the server are: a payload of one byte
     /// or less, and a protobuf `Audio` without `opus_data`, are errors
-    /// (`MumbleProtocol.cpp:608-611, 909-911`).
+    /// (`MumbleProtocol.cpp:608-611, 909-911`). So is a payload above [`MAX_UDP_PACKET_SIZE`] bytes: the
+    /// server drops one as well (`Server.cpp:1786-1791`), and a server never sends one, because it builds
+    /// the tunnelled plaintext with the encoder that refuses more than that (`MumbleProtocol.cpp:95-102`,
+    /// `Server.cpp:1186-1190`; the 4 bytes that make a UDP datagram of up to 1028 bytes are the OCB2 header,
+    /// which a tunnel does not carry). The size is checked before anything is parsed, so an oversize payload
+    /// costs nothing and never touches the crypto state.
     ///
     /// A tunnelled `Ping` is returned as [`RawVoiceEvent::Ping`], although the official client ignores
     /// pings that arrive through the tunnel (`ServerHandler.cpp:680-683`); a consumer that wants to match
@@ -1000,14 +1179,14 @@ impl VoiceSession {
     ///
     /// # Errors
     ///
-    /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, does not parse, or is an
-    /// `Audio` without Opus data.
+    /// [`VoiceSessionError::UnrecognizedPacket`] for a payload that is too short, too long, does not parse,
+    /// or is an `Audio` without Opus data.
     pub fn decode_tunnel_packet_raw(&self, payload: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
         self.decode_tunnel_packet_raw_ref(payload).map(RawVoiceEvent::from)
     }
 
     /// [`Self::decode_tunnel_packet_raw`] without allocating: the Opus payload of the returned event
-    /// borrows `payload`.
+    /// borrows `payload`. A payload above [`MAX_UDP_PACKET_SIZE`] bytes is refused, as there.
     ///
     /// # Errors
     ///
@@ -1023,7 +1202,9 @@ impl VoiceSession {
     /// [`Self::decode_packet`], for a client that plays the audio. A tunnelled ping is reported as
     /// [`VoiceEvent::Ping`], as the raw variant does.
     ///
-    /// Allocates the returned PCM; [`Self::decode_tunnel_packet_into`] appends to a reused buffer.
+    /// Allocates the returned PCM; [`Self::decode_tunnel_packet_into`] appends to a reused buffer. A payload
+    /// above [`MAX_UDP_PACKET_SIZE`] bytes is refused with [`VoiceSessionError::UnrecognizedPacket`], as by
+    /// [`Self::decode_tunnel_packet_raw`].
     pub fn decode_tunnel_packet(&mut self, payload: &[u8]) -> Result<VoiceEvent, VoiceSessionError> {
         let mut pcm = Vec::new();
         let decoded = self.decode_tunnel_packet_into(payload, &mut pcm)?;
@@ -1035,8 +1216,8 @@ impl VoiceSession {
     ///
     /// # Errors
     ///
-    /// As [`Self::decode_tunnel_packet`]. On error, and for a ping or an unsupported legacy codec,
-    /// `pcm` is unchanged.
+    /// As [`Self::decode_tunnel_packet`] (a payload above [`MAX_UDP_PACKET_SIZE`] bytes included). On error,
+    /// and for a ping or an unsupported legacy codec, `pcm` is unchanged.
     pub fn decode_tunnel_packet_into(
         &mut self,
         payload: &[u8],
@@ -1052,7 +1233,25 @@ impl VoiceSession {
     /// Session ids are reused by the server: call this when a user leaves, or the next user to get that
     /// id would be decoded with the previous speaker's decoder state.
     pub fn forget_sender(&mut self, sender_session: u32) -> bool {
-        self.decoders.remove(&sender_session).is_some()
+        self.decoders.remove(sender_session)
+    }
+
+    /// The most per-sender Opus decoders the session keeps; [`DEFAULT_MAX_DECODERS`] unless changed.
+    pub fn max_decoders(&self) -> NonZeroUsize {
+        self.decoders.max
+    }
+
+    /// Changes the cap on the per-sender decoders (see [`VoiceSession`], "Bounded memory"). When the new cap
+    /// is lower than [`Self::decoder_count`], the least recently heard senders are dropped at once, as by
+    /// [`Self::forget_sender`]. Reserves the room for the new cap, so it may allocate: call it when the
+    /// session is set up, not per packet.
+    pub fn set_max_decoders(&mut self, max: NonZeroUsize) {
+        self.decoders.set_max(max);
+    }
+
+    /// The number of senders that have a decoder.
+    pub fn decoder_count(&self) -> usize {
+        self.decoders.len()
     }
 
     /// Drops the Opus decoders of every sender, for example after a reconnect.
@@ -1098,7 +1297,7 @@ fn voice_event(decoded: DecodedVoice, pcm: Vec<i16>) -> VoiceEvent {
 /// The tunnel's parse: the UDP dispatch plus the stricter checks of
 /// [`VoiceSession::decode_tunnel_packet_raw`].
 fn tunnel_event(format: WireFormat, payload: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSessionError> {
-    if payload.len() <= 1 {
+    if payload.len() <= 1 || payload.len() > MAX_UDP_PACKET_SIZE {
         return Err(VoiceSessionError::UnrecognizedPacket);
     }
     let event = parse_plaintext_ref(format, payload)?;
@@ -1145,7 +1344,7 @@ fn parse_plaintext_ref(format: WireFormat, plaintext: &[u8]) -> Result<RawVoiceE
 /// `scratch`, then appends the PCM to `pcm` with one `extend_from_slice`. Free over the session's
 /// fields so that the event may borrow the session's plaintext buffer meanwhile.
 fn decode_event(
-    decoders: &mut HashMap<u32, Decoder>,
+    decoders: &mut DecoderTable,
     channels: DecodeChannels,
     scratch: &mut Zeroizing<Vec<i16>>,
     event: RawVoiceEventRef<'_>,
@@ -1154,11 +1353,7 @@ fn decode_event(
     match event {
         RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
             let channels = channels.count();
-            let decoder = match decoders.entry(sender_session) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                // `count()` is 1 or 2, so the narrowing is lossless.
-                Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
-            };
+            let decoder = decoders.decoder_for(sender_session, channels)?;
             // The scratch is created for two channels, so this replacement never happens in practice;
             // `decode_i16` is given the room of the session's channel count.
             let room = MAX_OPUS_FRAME_SAMPLES * channels;
@@ -1418,10 +1613,9 @@ mod tests {
         opus_data: &[u8],
     ) -> Result<Vec<i16>, VoiceSessionError> {
         let channels = session.decode_channels.count();
-        let decoder = match session.decoders.entry(sender_session) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Decoder::new(channels as u8, codec::SAMPLE_RATE)?),
-        };
+        // The one edit of the base body: the table of the session replaces the plain map (the cap is far
+        // above the senders of these scenarios, so the decode is the same).
+        let decoder = session.decoders.decoder_for(sender_session, channels)?;
 
         let mut opus_decode_scratch = vec![0i16; MAX_OPUS_FRAME_SAMPLES * channels];
         let samples = decoder.decode_i16(opus_data, &mut opus_decode_scratch, false)?;
@@ -1917,6 +2111,37 @@ mod tests {
     }
 
     #[test]
+    fn crypt_setup_update_zeroizes() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<CryptSetupUpdate>();
+        // The wiping happens in a destructor, which only a type that needs one gets.
+        assert!(std::mem::needs_drop::<CryptSetupUpdate>());
+
+        let mut initial = CryptSetupUpdate::InitialKeyExchange {
+            key: [0xAB; KEY_SIZE],
+            client_nonce: [0xCD; NONCE_SIZE],
+            server_nonce: [0xEF; NONCE_SIZE],
+        };
+        initial.zeroize();
+        match &initial {
+            CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce } => {
+                assert_eq!((key, client_nonce, server_nonce), (&[0; KEY_SIZE], &[0; NONCE_SIZE], &[0; NONCE_SIZE]));
+            }
+            other => panic!("the variant changed: {other:?}"),
+        }
+
+        let mut resync = CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: [0xEF; NONCE_SIZE] };
+        let copy = resync.clone();
+        resync.zeroize();
+        assert_eq!(resync, CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: [0; NONCE_SIZE] });
+        assert_ne!(copy, resync, "a clone is independent of the value that was wiped");
+
+        let mut shape = CryptSetupUpdate::UnexpectedShape;
+        shape.zeroize();
+        assert_eq!(shape, CryptSetupUpdate::UnexpectedShape);
+    }
+
+    #[test]
     fn classify_crypt_setup_recognizes_all_three_shapes() {
         let (key, client_nonce, server_nonce) = key_and_nonces();
 
@@ -2214,6 +2439,258 @@ mod tests {
         pcm.iter().skip(channel).step_by(2).map(|&s| f64::from(s).powi(2)).sum()
     }
 
+    /// `bytes` with an unknown protobuf field (number 15, length-delimited) appended so that the total is
+    /// exactly `target` bytes; every protobuf decoder here skips it.
+    fn pad_protobuf_to(mut bytes: Vec<u8>, target: usize) -> Vec<u8> {
+        let room = target - bytes.len();
+        let field_len = (0..room)
+            .find(|&len| 1 + if len < 128 { 1 } else { 2 } + len == room)
+            .expect("a padding field of exactly this size exists");
+        bytes.push(15 << 3 | 2);
+        // The protobuf varint of a length below 2^14: 7 bits per byte, low group first.
+        if field_len < 128 {
+            bytes.push(field_len as u8);
+        } else {
+            bytes.extend_from_slice(&[(field_len & 0x7F) as u8 | 0x80, (field_len >> 7) as u8]);
+        }
+        bytes.resize(target, 0);
+        bytes
+    }
+
+    fn audio_plaintext(opus: &[u8]) -> Vec<u8> {
+        let audio = mumble_proto::udp::Audio {
+            header: Some(mumble_proto::udp::audio::Header::Context(2)),
+            sender_session: 7,
+            frame_number: 1,
+            opus_data: opus.to_vec(),
+            ..Default::default()
+        };
+        udp::encode(&udp::UdpMessage::Audio(audio)).to_vec()
+    }
+
+    #[test]
+    fn the_tunnel_size_boundary() {
+        // Raw decoders: the Opus bytes are not decoded on this path, so any bytes will do.
+        let (_, server) = session_pair(Some(&modern_server_version()));
+        let base = audio_plaintext(&[1, 2, 3]);
+        for (len, ok) in
+            [(MAX_UDP_PACKET_SIZE - 1, true), (MAX_UDP_PACKET_SIZE, true), (MAX_UDP_PACKET_SIZE + 1, false)]
+        {
+            let payload = pad_protobuf_to(base.clone(), len);
+            assert_eq!(payload.len(), len);
+            assert_eq!(server.decode_tunnel_packet_raw(&payload).is_ok(), ok, "protobuf, {len} bytes");
+            assert_eq!(server.decode_tunnel_packet_raw_ref(&payload).is_ok(), ok, "protobuf, {len} bytes, borrowed");
+            if !ok {
+                assert!(matches!(
+                    server.decode_tunnel_packet_raw_ref(&payload),
+                    Err(VoiceSessionError::UnrecognizedPacket)
+                ));
+            }
+        }
+
+        #[cfg(feature = "legacy-udp")]
+        {
+            let (_, legacy) = session_pair(Some(&ancient_server_version()));
+            let mut writer = udp::legacy::VarintWriter::new();
+            writer.write_u64(8);
+            writer.write_u64(1);
+            writer.write_u64(3); // an Opus frame of 3 bytes, not the last one
+            let mut base = vec![(udp::legacy::LegacyType::VoiceOpus as u8) << 5 | 2];
+            base.extend_from_slice(&writer.into_inner());
+            base.extend_from_slice(&[1, 2, 3]);
+            for (len, ok) in
+                [(MAX_UDP_PACKET_SIZE - 1, true), (MAX_UDP_PACKET_SIZE, true), (MAX_UDP_PACKET_SIZE + 1, false)]
+            {
+                let mut payload = base.clone();
+                payload.resize(len, 0); // positional data follows the frame and is not read
+                assert_eq!(legacy.decode_tunnel_packet_raw(&payload).is_ok(), ok, "legacy, {len} bytes");
+                assert_eq!(legacy.decode_tunnel_packet_raw_ref(&payload).is_ok(), ok, "legacy, {len} bytes, borrowed");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tunnel_size_boundary_with_opus() {
+        let (_, mut server) = session_pair(Some(&modern_server_version()));
+        let base = audio_plaintext(&opus_packet(1));
+        let mut pcm = Vec::new();
+        let at_limit = pad_protobuf_to(base.clone(), MAX_UDP_PACKET_SIZE);
+        assert!(matches!(server.decode_tunnel_packet(&at_limit), Ok(VoiceEvent::Audio { .. })));
+        assert!(server.decode_tunnel_packet_into(&at_limit, &mut pcm).is_ok());
+        assert_eq!(pcm.len(), FRAME_SAMPLES);
+
+        let over = pad_protobuf_to(base, MAX_UDP_PACKET_SIZE + 1);
+        pcm.clear();
+        assert!(matches!(server.decode_tunnel_packet(&over), Err(VoiceSessionError::UnrecognizedPacket)));
+        assert!(matches!(
+            server.decode_tunnel_packet_into(&over, &mut pcm),
+            Err(VoiceSessionError::UnrecognizedPacket)
+        ));
+        assert!(pcm.is_empty(), "an oversize tunnel leaves the PCM buffer unchanged");
+    }
+
+    #[test]
+    fn an_oversize_tunnel_does_not_touch_the_crypt_state() {
+        let (_client, mut server) = session_pair(Some(&modern_server_version()));
+        let before = counters(&server);
+        let iv = server.crypt_state().encrypt_iv();
+        assert!(server.decode_tunnel_packet(&vec![0x20; 5000]).is_err());
+        assert_eq!(counters(&server), before);
+        assert_eq!(server.crypt_state().encrypt_iv(), iv);
+    }
+
+    #[cfg(feature = "legacy-udp")]
+    #[test]
+    fn the_reported_tunnel_does_not_abort() {
+        // The review's reproduction: a legacy session and a payload of 0x80 followed by 0xF8 markers.
+        let run = |markers: usize| {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let (_, session) = session_pair(Some(&ancient_server_version()));
+                    let mut payload = vec![0x80];
+                    payload.resize(1 + markers, 0xF8);
+                    session.decode_tunnel_packet_raw(&payload)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        // Over the size limit: refused before any parsing.
+        assert!(matches!(run(100_000), Err(VoiceSessionError::UnrecognizedPacket)));
+        // Under it, through the varint path.
+        assert!(matches!(run(1_000), Err(VoiceSessionError::UnrecognizedPacket)));
+    }
+
+    #[test]
+    fn a_1028_byte_datagram_still_decodes() {
+        // Murmur's largest datagram: 1024 bytes of plaintext and the 4-byte OCB2 header. The tunnel limit
+        // must not reach the UDP path.
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        let plaintext = pad_protobuf_to(audio_plaintext(&opus_packet(1)), MAX_UDP_PACKET_SIZE);
+        let datagram = crate::voice_crypto::tests::encrypt_oversize(&mut client.crypt, &plaintext);
+        assert_eq!(datagram.len(), 1028);
+        assert!(matches!(server.decode_packet(&datagram), Ok(VoiceEvent::Audio { .. })));
+    }
+
+    /// Delivers one audio packet of `sender` to `server` through the UDP path.
+    fn hear(client: &mut VoiceSession, server: &mut VoiceSession, sender: u32, frame: u64) {
+        let packet = relayed_audio_packet(client, sender, frame, &opus_packet(1));
+        assert!(matches!(server.decode_packet(&packet), Ok(VoiceEvent::Audio { .. })), "sender {sender}");
+    }
+
+    #[test]
+    fn debug_redacts_key_material() {
+        let setup = mumble_proto::tcp::CryptSetup {
+            key: Some(vec![0xAB; KEY_SIZE]),
+            client_nonce: Some(vec![0xCD; NONCE_SIZE]),
+            server_nonce: Some(vec![0xCD; NONCE_SIZE]),
+        };
+        let session = VoiceSession::new(&setup, Some(&modern_server_version()), mono_encoder()).unwrap();
+        let shown = format!("{session:?}");
+        assert_eq!(
+            shown,
+            "VoiceSession { format: Protobuf, decode_channels: Mono, senders: 0, max_decoders: 256, \
+             crypt: VoiceCryptState { good: 0, late: 0, lost: 0, resync: 0, .. }, .. }"
+        );
+        crate::voice_crypto::tests::assert_no_secret(&shown);
+        crate::voice_crypto::tests::assert_no_secret(&format!("{session:#?}"));
+    }
+
+    #[test]
+    fn the_default_cap() {
+        let (_, server) = session_pair(Some(&modern_server_version()));
+        assert_eq!(server.max_decoders(), DEFAULT_MAX_DECODERS);
+        assert_eq!(DEFAULT_MAX_DECODERS.get(), 256);
+        assert_eq!(server.decoder_count(), 0);
+    }
+
+    #[test]
+    fn decoders_never_exceed_the_cap() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(4).unwrap());
+        for sender in 1..=10 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+            assert!(server.decoder_count() <= 4);
+        }
+        assert_eq!(server.decoder_count(), 4);
+    }
+
+    #[test]
+    fn the_least_recently_heard_sender_is_evicted() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(4).unwrap());
+        for sender in 1..=4 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+        }
+        hear(&mut client, &mut server, 1, 5); // 1 is now the most recent, 2 the least
+        hear(&mut client, &mut server, 5, 6);
+        assert!(!server.decoders.contains(2), "the least recently heard sender is gone");
+        for kept in [1, 3, 4, 5] {
+            assert!(server.decoders.contains(kept), "sender {kept} is kept");
+        }
+    }
+
+    #[test]
+    fn an_evicted_sender_decodes_again() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(2).unwrap());
+        for sender in 1..=3 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+        }
+        assert!(!server.decoders.contains(1));
+        hear(&mut client, &mut server, 1, 4);
+        assert!(server.decoders.contains(1));
+        assert_eq!(server.decoder_count(), 2);
+    }
+
+    #[test]
+    fn lowering_the_cap_evicts_at_once() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        for sender in 1..=6 {
+            hear(&mut client, &mut server, sender, u64::from(sender));
+        }
+        assert_eq!(server.decoder_count(), 6);
+        server.set_max_decoders(NonZeroUsize::new(2).unwrap());
+        assert_eq!(server.decoder_count(), 2);
+        assert!(server.decoders.contains(5) && server.decoders.contains(6), "the two most recent remain");
+        assert_eq!(server.max_decoders().get(), 2);
+        // Raising it again drops nothing.
+        server.set_max_decoders(NonZeroUsize::new(10).unwrap());
+        assert_eq!(server.decoder_count(), 2);
+    }
+
+    #[test]
+    fn the_tunnel_path_is_capped_too() {
+        let (_, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(3).unwrap());
+        let mut pcm = Vec::new();
+        for sender in 1..=9u32 {
+            let audio = mumble_proto::udp::Audio {
+                sender_session: sender,
+                frame_number: u64::from(sender),
+                opus_data: opus_packet(1),
+                ..Default::default()
+            };
+            let plaintext = udp::encode(&udp::UdpMessage::Audio(audio));
+            server.decode_tunnel_packet_into(&plaintext, &mut pcm).unwrap();
+            assert!(server.decoder_count() <= 3);
+        }
+        assert_eq!(server.decoder_count(), 3);
+    }
+
+    #[test]
+    fn forgetting_a_sender_frees_a_slot() {
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_max_decoders(NonZeroUsize::new(2).unwrap());
+        hear(&mut client, &mut server, 1, 1);
+        hear(&mut client, &mut server, 2, 2);
+        assert!(server.forget_sender(1));
+        hear(&mut client, &mut server, 3, 3);
+        assert!(server.decoders.contains(2), "a free slot meant no eviction");
+        assert!(server.decoders.contains(3));
+    }
+
     #[test]
     fn forget_sender_drops_only_that_decoder() {
         let (mut client, mut server) = session_pair(Some(&modern_server_version()));
@@ -2225,8 +2702,8 @@ mod tests {
         assert_eq!(server.decoders.len(), 2);
 
         assert!(server.forget_sender(10));
-        assert!(!server.decoders.contains_key(&10));
-        assert!(server.decoders.contains_key(&20));
+        assert!(!server.decoders.contains(10));
+        assert!(server.decoders.contains(20));
         assert!(!server.forget_sender(10), "a second call finds nothing to drop");
         assert!(!server.forget_sender(99), "an unknown sender is not an error");
 
@@ -2301,7 +2778,7 @@ mod tests {
         assert!(server.decoders.is_empty());
         let packet = relayed_audio_packet(&mut client, 5, 2, &opus);
         server.decode_packet(&packet).unwrap();
-        assert_eq!(server.decoders[&5].channels(), 2);
+        assert_eq!(server.decoders.get(5).unwrap().channels(), 2);
 
         server.set_decode_channels(DecodeChannels::Mono);
         let packet = relayed_audio_packet(&mut client, 5, 3, &opus);

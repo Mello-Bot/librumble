@@ -35,6 +35,17 @@ Suitable as the base of a long-running client or bot:
   on UDP, fall back to the TCP tunnel when the good-packet counters of either direction stop rising (20 s and
   4 UDP pings), keep probing UDP and return when 4 datagrams got through each way, Force TCP, and a hint of
   what to remember per server (the caller persists it). Upstream's crypt-resync rule is `voice::ResyncRule`.
+- The server certificate can be verified by the application's policy, which the library does not hold:
+  `tls::CertificatePin` (`sha256:<hex>` of the leaf certificate), `tls::pin_server_certificate` (a pinned
+  handshake that fails before any Mumble message), `tls::pin_or_pkix_server_certificate` (the official client's
+  "valid, or pinned", with roots the application supplies), and `tls::peer_pin` and the typed
+  `CertificatePinMismatch` to record the first certificate of a server without interaction (trust on first use,
+  for a client with no user) or to show it. `tls::client_config` still accepts any certificate.
+- `connect::connect_host_with` takes the caller's connection budget: it awaits a reservation per resolved
+  address, and the reservation's hook dates the TCP connect. A `VoiceSession` keeps at most
+  `max_decoders()` Opus decoders (256 by default, least recently heard dropped first); the legacy varint is
+  decoded without recursion and a tunnelled voice payload above `MAX_UDP_PACKET_SIZE` is refused.
+  `CryptSetupUpdate` wipes its key on drop and `mumble_proto::tcp::CryptSetup` implements `Zeroize`.
 - Secrets (passwords, tokens, voice keys) are redacted in `Debug` output.
 
 Opus is bound through the `opus` 0.4 crate over `opusic-sys`, which vendors and statically links libopus

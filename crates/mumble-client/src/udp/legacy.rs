@@ -19,7 +19,8 @@ use bytes::Bytes;
 // PacketDataStream-equivalent varint codec (§5.2)
 // ---------------------------------------------------------------------------------------------
 
-/// The buffer ran out of bytes before a read could complete.
+/// The buffer ran out of bytes before a read could complete, or [`VarintReader::read_u64`] met a varint that
+/// nests the `0xF8` negation marker more than 8 times (upstream reports both through one validity flag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnexpectedEof;
 
@@ -75,6 +76,10 @@ fn write_varint(value: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// How many `0xF8` negation markers a varint may nest: upstream refuses a ninth (`PacketDataStream.h:247`,
+/// `recursionLevel >= 8`).
+const MAX_NEGATION_MARKERS: u32 = 8;
+
 /// A cursor over a byte slice, reading `PacketDataStream`-encoded fields (§5.2). The counterpart to
 /// `VarintWriter` below.
 #[derive(Debug, Clone)]
@@ -117,9 +122,36 @@ impl<'a> VarintReader<'a> {
     /// Reads one `PacketDataStream`-encoded varint (`operator>>(uint64_t&)`,
     /// `PacketDataStream.hpp:100-136`), including the negative-number markers `0xF8`/`0xFC..=0xFF` —
     /// see `write_varint`'s doc comment for why those exist even for logically-unsigned fields.
+    ///
+    /// A `0xF8` marker negates the varint that follows it, and that varint may start with another
+    /// marker. Upstream refuses a ninth nested marker (`PacketDataStream.h:247`, `recursionLevel >=
+    /// 8`); so does this reader, which decodes the markers in a loop, so the stack use does not depend on
+    /// the input.
+    ///
+    /// # Errors
+    ///
+    /// [`UnexpectedEof`] when the buffer ends inside the value, **or** when the value nests the
+    /// negation marker more than 8 times: upstream reports both through the one validity flag of its
+    /// stream, and a distinct error would change this public signature.
     pub fn read_u64(&mut self) -> Result<u64, UnexpectedEof> {
-        let tmp = self.next_byte()?;
+        let mut markers = 0u32;
+        loop {
+            let first = self.next_byte()?;
+            if first & 0xFC != 0xF8 {
+                let value = self.read_plain(first)?;
+                // Each marker negates once, which is upstream's `~decode_next_int(level + 1)` unrolled.
+                return Ok(if markers % 2 == 1 { !value } else { value });
+            }
+            if markers == MAX_NEGATION_MARKERS {
+                return Err(UnexpectedEof);
+            }
+            markers += 1;
+        }
+    }
 
+    /// Decodes the varint whose first byte is `first` and that is not a `0xF8` negation marker.
+    fn read_plain(&mut self, first: u64) -> Result<u64, UnexpectedEof> {
+        let tmp = first;
         Ok(if (tmp & 0x80) == 0x00 {
             tmp & 0x7F
         } else if (tmp & 0xC0) == 0x80 {
@@ -139,8 +171,8 @@ impl<'a> VarintReader<'a> {
                         | self.next_byte()? << 8
                         | self.next_byte()?
                 }
-                0xF8 => !self.read_u64()?,
-                _ => !(tmp & 0x03), // 0xFC: the -1..=-4 shortcase.
+                // 0xF8 is consumed by `read_u64`; only the 0xFC -1..=-4 shortcase is left.
+                _ => !(tmp & 0x03),
             }
         } else if (tmp & 0xF0) == 0xE0 {
             (tmp & 0x0F) << 24 | self.next_byte()? << 16 | self.next_byte()? << 8 | self.next_byte()?
@@ -192,8 +224,14 @@ impl<'a> VarintReader<'a> {
     /// actual wire-compatible behavior — this resolves PORTING.md §5.2's "⚠️ TO VERIFY" on this exact
     /// point (see STEP_5.md's notes).
     pub fn read_f32(&mut self) -> Result<f32, UnexpectedEof> {
-        let bytes = self.read_raw_bytes(4)?;
-        Ok(f32::from_le_bytes(bytes.try_into().expect("read_raw_bytes(4) returns exactly 4 bytes")))
+        Ok(f32::from_le_bytes(self.read_raw_array::<4>()?))
+    }
+
+    /// Reads `N` raw bytes as an array, or fails without moving when fewer remain.
+    fn read_raw_array<const N: usize>(&mut self) -> Result<[u8; N], UnexpectedEof> {
+        let (bytes, _) = self.buf.get(self.pos..).and_then(<[u8]>::split_first_chunk::<N>).ok_or(UnexpectedEof)?;
+        self.pos += N;
+        Ok(*bytes)
     }
 
     /// Varint-compressed via the same `u64` path as any other integer (`operator<<(double)`/
@@ -364,20 +402,30 @@ pub fn parse_legacy_ping(data: &[u8]) -> Option<LegacyPing> {
         return None;
     }
 
-    let version_blob = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    // The size check above guarantees every chunk is there; `split_first_chunk` makes that a fact of the types
+    // instead of a promise about indexes.
+    let (version_blob, rest) = data.split_first_chunk::<4>()?;
+    let version_blob = u32::from_le_bytes(*version_blob);
     if version_blob != 0 {
         return None;
     }
-    let timestamp = u64::from_le_bytes(data[4..12].try_into().unwrap());
+    let (timestamp, rest) = rest.split_first_chunk::<8>()?;
+    let timestamp = u64::from_le_bytes(*timestamp);
 
-    if data.len() == 12 {
+    if rest.is_empty() {
         return Some(LegacyPing::Short { version_blob, timestamp });
     }
 
-    let sessions = u32::from_le_bytes(data[12..16].try_into().unwrap());
-    let max_sessions = u32::from_le_bytes(data[16..20].try_into().unwrap());
-    let max_bandwidth = u32::from_le_bytes(data[20..24].try_into().unwrap());
-    Some(LegacyPing::Full { version_blob, timestamp, sessions, max_sessions, max_bandwidth })
+    let (sessions, rest) = rest.split_first_chunk::<4>()?;
+    let (max_sessions, rest) = rest.split_first_chunk::<4>()?;
+    let (max_bandwidth, _) = rest.split_first_chunk::<4>()?;
+    Some(LegacyPing::Full {
+        version_blob,
+        timestamp,
+        sessions: u32::from_le_bytes(*sessions),
+        max_sessions: u32::from_le_bytes(*max_sessions),
+        max_bandwidth: u32::from_le_bytes(*max_bandwidth),
+    })
 }
 
 /// Encodes a legacy ping packet back to its wire bytes (little-endian, matching `parse_legacy_ping`).
@@ -534,6 +582,101 @@ mod tests {
         let mut reader = VarintReader::new(&bytes);
         assert_eq!(reader.read_i64().unwrap(), value, "round-trip failed for {value}");
         assert_eq!(reader.remaining(), 0, "leftover bytes after reading {value}");
+    }
+
+    #[test]
+    fn a_long_chain_of_negation_markers_is_an_error_not_a_stack_overflow() {
+        // A recursive decoder needs a frame per marker; on a 64 KiB stack a million of them abort the process.
+        let mut bytes = vec![0xF8u8; 1_000_000];
+        bytes.push(0x00);
+        let outcome = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || VarintReader::new(&bytes).read_u64())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(outcome, Err(UnexpectedEof));
+    }
+
+    #[test]
+    fn negation_markers_follow_upstream() {
+        let read = |bytes: &[u8]| VarintReader::new(bytes).read_u64();
+        assert_eq!(read(&[0xF8, 0x05]), Ok(!5u64));
+        assert_eq!(read(&[0xF8, 0xF8, 0x05]), Ok(5));
+        assert_eq!(read(&[0xF8, 0xF8, 0xF8, 0x05]), Ok(!5u64));
+        let nested = |markers: usize, tail: &[u8]| {
+            let mut bytes = vec![0xF8u8; markers];
+            bytes.extend_from_slice(tail);
+            VarintReader::new(&bytes).read_u64()
+        };
+        // Up to 8 nested markers (`recursionLevel < 8`), a ninth is refused.
+        assert_eq!(nested(8, &[0x05]), Ok(5));
+        assert_eq!(nested(7, &[0x05]), Ok(!5u64));
+        assert_eq!(nested(9, &[0x05]), Err(UnexpectedEof));
+        assert_eq!(nested(9, &[]), Err(UnexpectedEof));
+        // The marker negates every kind of value that follows, the `0xFC` short case included.
+        assert_eq!(read(&[0xFC]), Ok(u64::MAX));
+        assert_eq!(read(&[0xF8, 0xFC]), Ok(0));
+        assert_eq!(read(&[0xFD]), Ok(!1u64));
+        assert_eq!(read(&[0xF8, 0xFD]), Ok(1));
+        assert_eq!(read(&[0xF8, 0x80, 0x10]), Ok(!0x10u64));
+        // A marker with nothing behind it is the end of the buffer.
+        assert_eq!(read(&[0xF8]), Err(UnexpectedEof));
+        assert_eq!(read(&[]), Err(UnexpectedEof));
+    }
+
+    /// The parser as it was written with indexing and `unwrap`, as the oracle of the total version.
+    fn reference_parse_legacy_ping(data: &[u8]) -> Option<LegacyPing> {
+        if data.len() != 12 && data.len() != 24 {
+            return None;
+        }
+        let version_blob = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        if version_blob != 0 {
+            return None;
+        }
+        let timestamp = u64::from_le_bytes(data[4..12].try_into().unwrap());
+        if data.len() == 12 {
+            return Some(LegacyPing::Short { version_blob, timestamp });
+        }
+        let sessions = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        let max_sessions = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        let max_bandwidth = u32::from_le_bytes(data[20..24].try_into().unwrap());
+        Some(LegacyPing::Full { version_blob, timestamp, sessions, max_sessions, max_bandwidth })
+    }
+
+    #[test]
+    fn legacy_ping_parse_is_total() {
+        // Every length from 0 to 40, with an all-zero buffer, a buffer of a recognisable pattern whose first
+        // four bytes are zeroed (a ping), and the same unzeroed (not a ping).
+        for len in 0..=40usize {
+            let zeros = vec![0u8; len];
+            let mut ping_like: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(1)).collect();
+            let unzeroed = ping_like.clone();
+            ping_like.iter_mut().take(4).for_each(|b| *b = 0);
+            for data in [&zeros, &ping_like, &unzeroed] {
+                assert_eq!(parse_legacy_ping(data), reference_parse_legacy_ping(data), "length {len}");
+            }
+            let expected_ping = len == 12 || len == 24;
+            assert_eq!(parse_legacy_ping(&zeros).is_some(), expected_ping, "length {len}");
+            assert_eq!(parse_legacy_ping(&ping_like).is_some(), expected_ping, "length {len}");
+        }
+        match parse_legacy_ping(&[0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]) {
+            Some(LegacyPing::Full { timestamp: 9, sessions: 1, max_sessions: 2, max_bandwidth: 3, .. }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f32_reads_are_total() {
+        let bytes = 1.5f32.to_le_bytes();
+        let mut reader = VarintReader::new(&bytes);
+        assert_eq!(reader.read_f32(), Ok(1.5));
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(reader.read_f32(), Err(UnexpectedEof));
+        // A short read fails and consumes nothing.
+        let mut reader = VarintReader::new(&bytes[..3]);
+        assert_eq!(reader.read_f32(), Err(UnexpectedEof));
+        assert_eq!(reader.remaining(), 3);
     }
 
     #[test]

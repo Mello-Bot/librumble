@@ -140,6 +140,19 @@ pub struct VoiceCryptState {
     resync: u32,
 }
 
+/// Prints the four counters of the TCP `Ping` and nothing else: never the key schedule, the nonces or the
+/// replay history.
+impl std::fmt::Debug for VoiceCryptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceCryptState")
+            .field("good", &self.good)
+            .field("late", &self.late)
+            .field("lost", &self.lost)
+            .field("resync", &self.resync)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VoiceCryptState {
     /// `key` is shared by both directions (`CryptSetup.key`, §6.1 point 4); `encrypt_nonce`/
     /// `decrypt_nonce` are the initial per-direction nonces (`CryptSetup.client_nonce`/
@@ -188,7 +201,9 @@ impl VoiceCryptState {
     /// alone; upstream's implementation is a plain `memcpy`, nothing else).
     pub fn apply_decrypt_iv_resync(&mut self, server_nonce: &[u8; NONCE_SIZE]) {
         self.decrypt_nonce = *server_nonce;
-        self.resync += 1;
+        // Upstream's counter is unsigned and wraps; a connection does not live long enough to get there, but
+        // it must not panic in a debug build if it did.
+        self.resync = self.resync.wrapping_add(1);
     }
 
     /// Encrypts `plaintext` and returns the full on-wire packet (nonce byte + truncated tag +
@@ -230,6 +245,9 @@ impl VoiceCryptState {
     /// `WIRE_HEADER_LEN + plaintext.len()` bytes long. Size checks run before the nonce moves.
     pub(crate) fn encrypt_to_slice(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<(), EncryptError> {
         check_plaintext(plaintext)?;
+        // Invariant of this crate, not of the input: every caller sizes `out` from the plaintext it passes
+        // (`encrypt` allocates the packet, `encrypt_into` and the session's encoders reserve it), so a
+        // violation is a bug here, not something a caller or a peer can cause.
         assert_eq!(out.len(), WIRE_HEADER_LEN + plaintext.len(), "encrypt_to_slice: wrong output length");
 
         ripple_increment(&mut self.encrypt_nonce);
@@ -363,6 +381,8 @@ impl VoiceCryptState {
         }
 
         let plaintext = out(ciphertext.len());
+        // Invariant of this crate, not of the input: the callers (`decrypt`, `decrypt_into` and the session's
+        // plaintext buffer) size the slice from the `n` they are given, which is `ciphertext.len()`.
         assert_eq!(plaintext.len(), ciphertext.len(), "decrypt_with: wrong output length");
         if self.decrypt.decrypt(&self.decrypt_nonce, ciphertext, plaintext, tag).is_err() {
             // `CryptOcb2::decrypt` already zeroes `plaintext` on an error; kept so this layer does
@@ -378,11 +398,30 @@ impl VoiceCryptState {
             self.decrypt_nonce = prev_nonce;
         }
 
-        self.good += 1;
-        self.late = self.late.wrapping_add(late_delta as u32);
-        self.lost = self.lost.wrapping_add(lost_delta as u32);
+        // `good` wraps like upstream's unsigned `good++` (`CryptStateOCB2.cpp:209`), it does not saturate:
+        // `transport::TransportPolicy` reads it as a counter that only rises and takes a smaller value for a
+        // restart, so a saturated counter would look frozen.
+        self.good = self.good.wrapping_add(1);
+        self.late = apply_delta(self.late, late_delta);
+        self.lost = apply_delta(self.lost, lost_delta);
 
         Ok(ciphertext.len())
+    }
+}
+
+/// Upstream's update of `late` and `lost` (`CryptStateOCB2.cpp:210-221`): a positive delta is added (wrapping at
+/// `u32::MAX`, as upstream's unsigned `+=`); a negative one, which undoes the loss counted for a packet that
+/// arrived late after all, is subtracted only when the counter is strictly greater than its magnitude, and
+/// otherwise the counter is left as it is. The counter never goes below zero, and, as upstream's code (not its
+/// comment) does, it keeps a value that equals the delta's magnitude.
+fn apply_delta(counter: u32, delta: i32) -> u32 {
+    let magnitude = delta.unsigned_abs();
+    if delta >= 0 {
+        counter.wrapping_add(magnitude)
+    } else if counter > magnitude {
+        counter - magnitude
+    } else {
+        counter
     }
 }
 
@@ -516,9 +555,16 @@ pub(crate) mod tests {
             state.decrypt_nonce = prev_nonce;
         }
 
-        state.good += 1;
-        state.late = state.late.wrapping_add(late_delta as u32);
-        state.lost = state.lost.wrapping_add(lost_delta as u32);
+        // The one edit of the base body: upstream's update rule for the counters (`CryptStateOCB2.cpp:209-221`),
+        // written out here and not shared with the code under test.
+        state.good = state.good.wrapping_add(1);
+        for (counter, delta) in [(&mut state.late, late_delta), (&mut state.lost, lost_delta)] {
+            if delta >= 0 {
+                *counter = counter.wrapping_add(delta as u32);
+            } else if *counter > delta.unsigned_abs() {
+                *counter -= delta.unsigned_abs();
+            }
+        }
 
         Ok(plaintext)
     }
@@ -739,9 +785,89 @@ pub(crate) mod tests {
         assert_eq!(decrypted_first, vec![1u8; 10]);
         assert_eq!(receiver.good(), 2);
         assert_eq!(receiver.late(), 1);
-        // lost was optimistically counted as 1 when `second` arrived out of turn, then walked back
-        // by 1 when `first` turned out to just be late -- net 0.
-        assert_eq!(receiver.lost(), 0);
+        // `lost` was optimistically counted as 1 when `second` arrived out of turn. Upstream walks it back
+        // for `first` only when the counter is strictly greater than 1 (`CryptStateOCB2.cpp:210-221`), so
+        // it stays 1: the same value the official client reports.
+        assert_eq!(receiver.lost(), 1);
+    }
+
+    #[test]
+    fn a_late_packet_never_takes_lost_below_zero() {
+        let (mut sender, mut receiver) = pair();
+        let p1 = sender.encrypt(&[1u8; 10]).unwrap();
+        let p2 = sender.encrypt(&[2u8; 10]).unwrap();
+        let _p3 = sender.encrypt(&[3u8; 10]).unwrap();
+
+        receiver.decrypt(&p1).unwrap();
+        // The server tells the receiver the sender is at p3 (nothing was counted as lost for p2), then the
+        // delayed p2 arrives: a late packet whose "lost" count to undo is not there.
+        receiver.apply_decrypt_iv_resync(&sender.encrypt_iv());
+        receiver.decrypt(&p2).unwrap();
+        assert_eq!(receiver.late(), 1);
+        assert_eq!(receiver.lost(), 0, "a counter is never taken below zero (it was u32::MAX)");
+    }
+
+    #[test]
+    fn lost_follows_upstream_for_late_packets() {
+        // Upstream subtracts only from a counter strictly greater than the delta (`CryptStateOCB2.cpp:210-221`):
+        // p3 first counts p1 and p2 as lost (2); p1 undoes one (1); p2 finds `1 > 1` false and leaves it.
+        let (mut sender, mut receiver) = pair();
+        let p1 = sender.encrypt(&[1u8; 10]).unwrap();
+        let p2 = sender.encrypt(&[2u8; 10]).unwrap();
+        let p3 = sender.encrypt(&[3u8; 10]).unwrap();
+
+        receiver.decrypt(&p3).unwrap();
+        assert_eq!((receiver.lost(), receiver.late()), (2, 0));
+        receiver.decrypt(&p1).unwrap();
+        assert_eq!((receiver.lost(), receiver.late()), (1, 1));
+        receiver.decrypt(&p2).unwrap();
+        assert_eq!((receiver.lost(), receiver.late()), (1, 2));
+        assert_eq!(receiver.good(), 3);
+    }
+
+    #[test]
+    fn the_counter_update_follows_upstream_for_every_delta() {
+        assert_eq!(apply_delta(5, 3), 8);
+        assert_eq!(apply_delta(5, 0), 5);
+        assert_eq!(apply_delta(u32::MAX, 1), 0, "a positive delta wraps like upstream's unsigned +=");
+        assert_eq!(apply_delta(5, -1), 4);
+        assert_eq!(apply_delta(2, -1), 1);
+        assert_eq!(apply_delta(1, -1), 1, "not strictly greater: unchanged");
+        assert_eq!(apply_delta(0, -1), 0);
+        assert_eq!(apply_delta(3, -3), 3);
+        assert_eq!(apply_delta(2, -3), 2);
+        assert_eq!(apply_delta(0, i32::MIN), 0, "the magnitude of i32::MIN does not overflow");
+    }
+
+    #[test]
+    fn good_and_resync_wrap_like_upstream() {
+        let (mut sender, mut receiver) = pair();
+        receiver.good = u32::MAX;
+        receiver.resync = u32::MAX;
+        let packet = sender.encrypt(&[1u8; 10]).unwrap();
+        receiver.decrypt(&packet).unwrap();
+        assert_eq!(receiver.good(), 0);
+        receiver.apply_decrypt_iv_resync(&sender.encrypt_iv());
+        assert_eq!(receiver.resync(), 0);
+    }
+
+    /// What a `Debug` output of a secret-holding type must not contain: the bytes of the test key and nonces in
+    /// decimal or hex, any array, or the name of a secret field.
+    pub(crate) fn assert_no_secret(shown: &str) {
+        for needle in ["171", "205", "ab", "cd", "AB", "CD", "[", "key", "nonce", "history", "Nonce", "Key"] {
+            assert!(!shown.contains(needle), "{needle:?} in {shown}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_key_material() {
+        let mut state = VoiceCryptState::new(&[0xAB; KEY_SIZE], [0xCD; NONCE_SIZE], [0xCD; NONCE_SIZE]);
+        let shown = format!("{state:?}");
+        assert_eq!(shown, "VoiceCryptState { good: 0, late: 0, lost: 0, resync: 0, .. }");
+        assert_no_secret(&shown);
+        state.apply_decrypt_iv_resync(&[0xCD; NONCE_SIZE]);
+        assert_eq!(format!("{state:?}"), "VoiceCryptState { good: 0, late: 0, lost: 0, resync: 1, .. }");
+        assert_no_secret(&format!("{state:#?}"));
     }
 
     #[test]

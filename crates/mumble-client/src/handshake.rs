@@ -172,6 +172,15 @@ fn build_authenticate_message(credentials: &Credentials, client_type: ClientType
 /// handling them for the connection's lifetime, which is out of this step's scope (STEP 8).
 ///
 /// `Debug` redacts `crypt_setup` (it carries the voice encryption key and nonces).
+///
+/// # Key material
+///
+/// `crypt_setup` holds the voice key in ordinary heap buffers, and the struct does not wipe them on drop
+/// (a `Drop` impl would stop callers moving the other fields out). Once the `VoiceSession` is built from it
+/// ([`VoiceSession::new`](crate::voice::VoiceSession::new)), call
+/// `outcome.crypt_setup.zeroize()` (`mumble_proto::tcp::CryptSetup` implements [`zeroize::Zeroize`]), or
+/// move it into a `Zeroizing<CryptSetup>`. The copies in rustls's and this crate's read buffers are not
+/// reachable from here.
 #[derive(Clone, Default)]
 pub struct HandshakeOutcome {
     pub session: u32,

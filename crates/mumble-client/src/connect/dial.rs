@@ -8,6 +8,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
@@ -81,13 +82,109 @@ pub async fn connect_host(
     config: Arc<ClientConfig>,
     timeouts: &Timeouts,
 ) -> Result<(TlsStream<TcpStream>, SocketAddr), ConnectError> {
+    connect_host_with(host, port, config, timeouts, |_| std::future::ready(|| {})).await
+}
+
+/// Like [`connect_host`], with the caller's connection budget: before each address is tried,
+/// `acquire(address)` is awaited; it resolves to that attempt's `on_tcp_connected` hook (see
+/// [`connect_address`]), which runs once when the TCP connect completes and is dropped without running when
+/// it does not (timeout, cancellation). The reservation the caller makes in `acquire` thus travels into the
+/// attempt by ownership, and can be dated at the moment the server has seen the connection.
+///
+/// The wait for `acquire` is not part of the per-address connect window: it ends only at
+/// `timeouts.deadline`, when one is set, with [`ConnectError::TimedOut`] of [`ConnectStage::Budget`] and
+/// `overall: true`; without a deadline it waits as long as the budget does. `acquire` is called for an
+/// address only when that address is about to be tried: never for a further address after a TLS error or
+/// once the overall deadline has passed. The rules of [`connect_host`] for moving to the next address are unchanged.
+///
+/// Dropping the returned future drops a pending `acquire` future, an unrun hook and the half-built
+/// connection, so the caller's reservation must be cancel-safe. `acquire` and the futures it returns need
+/// no `Send` bound beyond the hook's: the returned future is `Send` exactly when they are, and a caller on a
+/// current-thread runtime may keep `Rc` state in them.
+///
+/// ```no_run
+/// # use std::sync::Arc;
+/// # async fn run() -> Result<(), mumble_client::connect::ConnectError> {
+/// use mumble_client::connect::{connect_host_with, Timeouts};
+/// use mumble_client::tls;
+///
+/// let (_stream, _address) = connect_host_with(
+///     "mumble.example.org",
+///     64738,
+///     Arc::new(tls::client_config()),
+///     &Timeouts::default(),
+///     |address| async move {
+///         // Wait here for a slot of the connection budget for `address`, then hand the attempt a hook that
+///         // dates the slot when the TCP connect completes.
+///         let _ = address;
+///         || {}
+///     },
+/// )
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// As [`connect_host`], and [`ConnectError::TimedOut`] with [`ConnectStage::Budget`] when the overall
+/// deadline passes while `acquire` is pending.
+pub async fn connect_host_with<Acquire, Reserved, Hook>(
+    host: &str,
+    port: u16,
+    config: Arc<ClientConfig>,
+    timeouts: &Timeouts,
+    acquire: Acquire,
+) -> Result<(TlsStream<TcpStream>, SocketAddr), ConnectError>
+where
+    Acquire: FnMut(SocketAddr) -> Reserved,
+    Reserved: Future<Output = Hook>,
+    Hook: FnOnce() + Send,
+{
     let server_name =
         ServerName::try_from(host.to_owned()).map_err(|_| ConnectError::InvalidServerName(host.to_owned()))?;
     let addresses = resolve_with(timeouts, tokio::net::lookup_host((host, port))).await?;
-    try_addresses(addresses, timeouts, |address| {
-        connect_address(address, server_name.clone(), Arc::clone(&config), timeouts, || {})
+    connect_addresses(addresses, timeouts, acquire, |address, hook| {
+        connect_address(address, server_name.clone(), Arc::clone(&config), timeouts, hook)
     })
     .await
+}
+
+/// The address loop of [`connect_host_with`]: for each address, the caller's `acquire`, then `dial` with the
+/// hook it yields.
+async fn connect_addresses<S, Acquire, Reserved, Hook, Dial, Dialled>(
+    addresses: Vec<SocketAddr>,
+    timeouts: &Timeouts,
+    mut acquire: Acquire,
+    dial: Dial,
+) -> Result<(S, SocketAddr), ConnectError>
+where
+    Acquire: FnMut(SocketAddr) -> Reserved,
+    Reserved: Future<Output = Hook>,
+    Dial: Fn(SocketAddr, Hook) -> Dialled,
+    Dialled: Future<Output = Result<S, ConnectError>>,
+{
+    let dial = &dial;
+    try_addresses(addresses, timeouts, |address| {
+        // Called here, synchronously: an `FnMut` closure cannot return a future that borrows `acquire`, and
+        // the `Reserved` future it returns is owned by the attempt from now on.
+        let reserved = acquire(address);
+        async move {
+            let hook = wait_for_budget(timeouts, reserved).await?;
+            dial(address, hook).await
+        }
+    })
+    .await
+}
+
+/// Awaits the caller's reservation, ending at the overall deadline when there is one.
+async fn wait_for_budget<Hook>(
+    timeouts: &Timeouts,
+    reserved: impl Future<Output = Hook>,
+) -> Result<Hook, ConnectError> {
+    // No stage timeout of its own: the longest window, cut short by the deadline.
+    let end = timeouts.stage_end(Duration::MAX);
+    tokio::time::timeout_at(end.at, reserved).await.map_err(|_| end.timed_out(ConnectStage::Budget))
 }
 
 /// The core of [`connect_address`]: `tcp_connect`, the hook, then `tls_handshake`, under one window.
@@ -453,6 +550,243 @@ mod tests {
         let config = Arc::new(tls::client_config());
         let name = ServerName::try_from("librumble-test.invalid").unwrap();
         assert_send(connect_address(address(1), name, Arc::clone(&config), &timeouts, || {}));
-        assert_send(connect_host("librumble-test.invalid", 64738, config, &timeouts));
+        assert_send(connect_host("librumble-test.invalid", 64738, Arc::clone(&config), &timeouts));
+        assert_send(connect_host_with("librumble-test.invalid", 64738, config, &timeouts, |_| async { || {} }));
+    }
+
+    // ---- connect_host_with: the budget hook, on fake attempts -------------------------------------
+
+    /// What a fake budgeted run did, in order.
+    type Log = Mutex<Vec<String>>;
+
+    /// Runs the budgeted address loop over fake attempts. `acquire` is the caller's budget; the fake dial
+    /// is the one of `run_fakes` with `hook` as the `on_tcp_connected` hook.
+    async fn run_budgeted<Reserved, Hook>(
+        fakes: &[Fake],
+        timeouts: &Timeouts,
+        log: &Log,
+        acquire: impl FnMut(SocketAddr) -> Reserved,
+    ) -> Result<(u8, SocketAddr), ConnectError>
+    where
+        Reserved: Future<Output = Hook>,
+        Hook: FnOnce(),
+    {
+        let addresses: Vec<SocketAddr> = (1..=fakes.len()).map(|i| address(i as u8)).collect();
+        connect_addresses(addresses, timeouts, acquire, |address, hook| {
+            log.lock().unwrap().push(format!("dial {}", number(address)));
+            let fake = fakes[usize::from(number(address)) - 1];
+            dial_with(
+                timeouts,
+                async move {
+                    match fake {
+                        Fake::Refused => Err(refused()),
+                        Fake::Blackholed => pending().await,
+                        Fake::TlsFails | Fake::Succeeds => Ok(fake),
+                    }
+                },
+                hook,
+                move |fake| async move {
+                    match fake {
+                        Fake::TlsFails => Err(io::Error::from(io::ErrorKind::InvalidData)),
+                        _ => Ok(number(address)),
+                    }
+                },
+            )
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn budget_is_acquired_before_each_address_in_order() {
+        let log = Log::default();
+        let result = run_budgeted(&[Fake::Refused, Fake::Refused, Fake::Succeeds], &Timeouts::default(), &log, |a| {
+            log.lock().unwrap().push(format!("acquire {}", number(a)));
+            std::future::ready(|| {})
+        })
+        .await;
+        assert_eq!(result.unwrap(), (3, address(3)));
+        assert_eq!(
+            log.into_inner().unwrap(),
+            ["acquire 1", "dial 1", "acquire 2", "dial 2", "acquire 3", "dial 3"],
+            "each address is acquired once, before its connect starts"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hook_runs_at_tcp_completion() {
+        // The TCP connect takes 7 s; the hook must run at that instant, whether the connect worked or not.
+        for outcome in [Ok(()), Err(refused())] {
+            let start = Instant::now();
+            let ran_at = Mutex::new(Vec::new());
+            let succeeds = outcome.is_ok();
+            let result = dial_with(
+                &Timeouts::default(),
+                sleep_then(Duration::from_secs(7), outcome),
+                || ran_at.lock().unwrap().push(Instant::now()),
+                |()| async { Ok(()) },
+            )
+            .await;
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(ran_at.into_inner().unwrap(), [start + Duration::from_secs(7)]);
+        }
+    }
+
+    /// A hook that records whether it ran and when it was dropped.
+    struct HookProbe {
+        ran: Arc<AtomicUsize>,
+        dropped_at: Arc<Mutex<Option<Instant>>>,
+    }
+
+    impl HookProbe {
+        fn run(self) {
+            self.ran.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for HookProbe {
+        fn drop(&mut self) {
+            *self.dropped_at.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hook_is_dropped_unrun_on_a_tcp_timeout() {
+        let start = Instant::now();
+        let (ran, dropped_at) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+        let log = Log::default();
+        let probe = Mutex::new(Some(HookProbe { ran: Arc::clone(&ran), dropped_at: Arc::clone(&dropped_at) }));
+        let result = run_budgeted(&[Fake::Blackholed], &Timeouts::default(), &log, |_| {
+            let probe = probe.lock().unwrap().take().unwrap();
+            std::future::ready(move || probe.run())
+        })
+        .await;
+        assert!(matches!(result, Err(ConnectError::TimedOut { stage: ConnectStage::TcpConnect, .. })));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(*dropped_at.lock().unwrap(), Some(start + THIRTY), "dropped when the window ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_budget_ends_at_the_deadline() {
+        let start = Instant::now();
+        let timeouts = Timeouts::default().with_deadline(start + Duration::from_secs(5));
+        let log = Log::default();
+        let result = run_budgeted(&[Fake::Succeeds], &timeouts, &log, |_| async {
+            pending::<()>().await;
+            || {}
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(ConnectError::TimedOut { stage: ConnectStage::Budget, overall: true, after })
+                if after == Duration::from_secs(5)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(log.into_inner().unwrap().is_empty(), "nothing was dialled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_budget_is_not_in_the_connect_window() {
+        let start = Instant::now();
+        let log = Log::default();
+        let result = run_budgeted(&[Fake::Blackholed], &Timeouts::default(), &log, |_| async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            || {}
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(ConnectError::TimedOut { stage: ConnectStage::TcpConnect, after: THIRTY, overall: false })
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(70), "40 s of waiting, then the full 30 s window");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_address_is_acquired_after_the_deadline() {
+        // The first connect fails at the very instant of the deadline: a second address must not be acquired.
+        let start = Instant::now();
+        let timeouts = Timeouts::default().with_deadline(start + Duration::from_secs(10));
+        let acquired = AtomicUsize::new(0);
+        let addresses = vec![address(1), address(2)];
+        let result = connect_addresses(
+            addresses,
+            &timeouts,
+            |_| {
+                acquired.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(|| {})
+            },
+            |_, hook| {
+                dial_with(&timeouts, sleep_then(Duration::from_secs(10), Err::<(), _>(refused())), hook, |()| async {
+                    Ok(())
+                })
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ConnectError::Tcp(_))));
+        assert_eq!(acquired.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tls_error_stops_before_the_next_acquire() {
+        let log = Log::default();
+        let result = run_budgeted(&[Fake::TlsFails, Fake::Succeeds], &Timeouts::default(), &log, |a| {
+            log.lock().unwrap().push(format!("acquire {}", number(a)));
+            std::future::ready(|| {})
+        })
+        .await;
+        assert!(matches!(result, Err(ConnectError::Tls(_))));
+        assert_eq!(log.into_inner().unwrap(), ["acquire 1", "dial 1"]);
+    }
+
+    /// A TLS server that accepts one connection and keeps it open until the task result is dropped.
+    async fn accept_one_tls(listener: TcpListener) -> tokio_rustls::server::TlsStream<TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        TlsAcceptor::from(Arc::new(test_server_config())).accept(stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_host_with_reaches_a_tls_server() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(accept_one_tls(listener));
+        let (acquired, hooked) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (acquired_in, hooked_in) = (Arc::clone(&acquired), Arc::clone(&hooked));
+        let (stream, reached) =
+            connect_host_with("127.0.0.1", port, Arc::new(tls::client_config()), &Timeouts::default(), move |a| {
+                acquired_in.lock().unwrap().push(a);
+                let hooked = Arc::clone(&hooked_in);
+                async move {
+                    move || {
+                        hooked.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(reached, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        assert_eq!(*acquired.lock().unwrap(), [reached]);
+        assert_eq!(hooked.load(Ordering::SeqCst), 1);
+        drop(stream);
+        drop(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_local_acquire_compiles() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // State that is not `Send`: no bound of `connect_host_with` asks for it.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(accept_one_tls(listener));
+        let acquired = Rc::new(Cell::new(0));
+        let acquired_in = Rc::clone(&acquired);
+        connect_host_with("127.0.0.1", port, Arc::new(tls::client_config()), &Timeouts::default(), move |_| {
+            acquired_in.set(acquired_in.get() + 1);
+            std::future::ready(|| {})
+        })
+        .await
+        .unwrap();
+        assert_eq!(acquired.get(), 1);
+        drop(server.await.unwrap());
     }
 }
