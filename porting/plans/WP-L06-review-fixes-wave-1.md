@@ -1,5 +1,7 @@
 # WP-L06 — librumble: review fixes, wave 1 (additive only)
 
+> Amended 2026-12-12: the text form of a pin (D-4) is withdrawn; see the amendment in ADR-0058.
+
 **Status:** Accepted, rev. 3 (2026-12-11). Rev. 2 answered the adversarial review `WP-L06-review-fixes-wave-1.review.md`
 (0 blocking, 4 major, 9 minor; every finding answered in §12); rev. 3 records the owner's decisions of 2026-12-11 in §13
 and in ADR-0058 (`porting/decisions/ADR-0058-review-fixes-wave-1.md`). Tasks T8-T10 wait for the merge of
