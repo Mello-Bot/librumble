@@ -42,6 +42,8 @@ consumers' pins moved together.
 | F-R1-W4 | Return the frame length with `Event::Message` (or `ConnectionReader::last_frame_len()`), so the bot stops recomputing it | librumble-bot review W4 | open |
 | F-R1-W5 | An `establish` option that waits for the first `ServerConfig` after `ServerSync` | librumble-bot review W5 | open |
 | F-R1-UDP | The UDP socket loop around `VoiceSession`, duplicated in both consumers; the library owns no socket by choice. Low priority, behind a feature if the owner wants it | review "b" 6 | owner |
+| F-R1-10g | A verifier that refuses every server certificate and reports the presented one in a `CertificatePinMismatch`, so that a client with no roots and no pin needs no sentinel pin (rumble's `client_cert_tls::no_roots_sentinel`, 32 zero bytes) | rumble WP-R03 §1.7.3 step 2, R3-06; STEP 9.10 | open |
+| F-R1-4c | A second `CryptSetup` during the handshake overwrites the first in `HandshakeOutcome` without wiping it (`handshake.rs:329`) | rumble WP-R03 §1.6, R3-08; STEP 9.9 | open (with F-R1-4) |
 
 ## Closed
 
