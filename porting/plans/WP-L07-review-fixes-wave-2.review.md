@@ -12,7 +12,8 @@ Nothing was compiled.
 Verdict: the scope and most decisions are right, but rev. 1 is not ready for the owner. Nine major findings: the plan
 leaves no way to encode a `SecretCryptSetup`, so the bot fake breaks; the handshake memory bound is wrong by about ten
 times; it says D-7 breaks no fake, and that is false; the wiping tests do not catch the mutants they name; the
-frame-reader wiping does less than the plan says; the base and the "same tree" argument are stale since PR #13; the
+frame-reader wiping does less than the plan says; counting `ChannelState` messages rejects conforming servers with linked channels (R7-17); the base and the "same
+tree" argument are stale since PR #13; the
 `set_preset` fix is incomplete; and the rule of D-2 contradicts itself.
 
 ## Findings
