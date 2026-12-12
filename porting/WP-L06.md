@@ -124,3 +124,12 @@ closed; F-R1-4 is amended (wave 1 did `CryptSetupUpdate` and `Zeroize`; `Drop` o
 `Message`, `Event` is wave 2); new rows: F-R1-1b (distinct error for over-nested markers), F-R1-1c
 (`DecryptError::TooLong`), F-R1-10b (SPKI pins), -10c (Grumble tunnel limit), -10d (the bot's certificate policy),
 -10e (near), F-R1-5b (decoder state size), F-R1-4b (read-path copies of `CryptSetup`).
+
+## Review (2026-12-11) and its corrections
+
+The independent review (`porting/reviews/2026-12-11-WP-L06-review.md`) approved the package with fixes: one minor
+finding and four nits, all addressed on the branch. The pin parser now accepts after the prefix only plain hex or
+bytes of two digits joined by single `:`, and rejects any other placement of `:` as `InvalidHex`
+(`pin_parse_rejects_misplaced_colons`; fails on the previous parser). The register wording, the rustdoc of
+`ConnectError::pin_mismatch` and the doc of `deliver_from` are corrected. In `DecoderTable::decoder_for` a comment
+explains why the eviction may precede the construction of the decoder, which cannot fail with the fixed arguments.
