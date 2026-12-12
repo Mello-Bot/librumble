@@ -1286,6 +1286,72 @@ mod tests {
         assert!(pin_mismatch(&refused).unwrap().pkix_error().is_none());
     }
 
+    // A self-signed leaf for `librumble-test.invalid` whose validity ended on 2020-01-02, non-secret. Made with the
+    // `openssl` CLI (`openssl ca -selfsign` with `-startdate`/`-enddate`, as the leaf of the PKIX fixtures):
+    //   openssl ecparam -name prime256v1 -genkey -noout -out k.pem
+    //   openssl pkcs8 -topk8 -nocrypt -in k.pem -outform DER -out expired_leaf_key.der
+    //   openssl req -new -key k.pem -subj "/CN=librumble-test.invalid" -out l.csr
+    //   openssl ca -batch -config ca.cnf -selfsign -keyfile k.pem -in l.csr -startdate 20200101000000Z \
+    //     -enddate 20200102000000Z -extfile ext.cnf -notext -out l.pem   # ext.cnf as for pkix_leaf_cert.der
+    //   openssl x509 -in l.pem -outform DER -out expired_leaf_cert.der
+    const EXPIRED_LEAF_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/expired_leaf_cert.der");
+    const EXPIRED_LEAF_KEY_DER: &[u8] = include_bytes!("../tests/fixtures/expired_leaf_key.der");
+
+    fn expired_server_config() -> ServerConfig {
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(EXPIRED_LEAF_KEY_DER.to_vec()));
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(EXPIRED_LEAF_CERT_DER.to_vec())], key)
+            .expect("test fixture cert/key must be valid")
+    }
+
+    fn expired_pin() -> CertificatePin {
+        CertificatePin::of(&CertificateDer::from(EXPIRED_LEAF_CERT_DER.to_vec()), PinAlgorithm::Sha256)
+    }
+
+    #[tokio::test]
+    async fn a_matching_pin_is_accepted_without_pkix_checks_of_expiry() {
+        // The certificate expired in 2020 and names this server: only the pin lets it in.
+        let name = "librumble-test.invalid";
+        let refused = connect_named(name, pkix_or_pinned(vec![]), expired_server_config()).await.unwrap_err();
+        assert!(pin_mismatch(&refused).unwrap().pkix_error().is_some(), "validation rejects the expired leaf");
+        // Pin-only and PKIX-or-pin configs both accept it once it is pinned.
+        connect_named(name, pinned(vec![expired_pin()]), expired_server_config()).await.unwrap();
+        connect_named(name, pkix_or_pinned(vec![expired_pin()]), expired_server_config()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_matching_pin_is_accepted_without_pkix_checks_of_the_name() {
+        // The chain is valid for `librumble-test.invalid` only; under another name the pin alone admits it, in
+        // both kinds of config.
+        let pin = CertificatePin::of(&CertificateDer::from(PKIX_LEAF_CERT_DER.to_vec()), PinAlgorithm::Sha256);
+        connect_named("other.invalid", pinned(vec![pin.clone()]), pkix_server_config()).await.unwrap();
+        connect_named("other.invalid", pkix_or_pinned(vec![pin]), pkix_server_config()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_matching_pin_is_still_refused_when_the_key_is_not_proven() {
+        // The expired certificate is pinned in both kinds of config, but the server presents it with another
+        // key: refused by the handshake signature, not as a pin mismatch. Same check as
+        // `a_pin_does_not_replace_the_proof_of_the_key`, on the PKIX-or-pin verifier too.
+        let other_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(PKIX_LEAF_KEY_DER.to_vec()));
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&other_key).unwrap();
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(EXPIRED_LEAF_CERT_DER.to_vec())],
+            signing_key,
+        ));
+        for config in [pinned(vec![expired_pin()]), pkix_or_pinned(vec![expired_pin()])] {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let server_config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(ImpostorResolver(Arc::clone(&certified))));
+            let refused = connect_named("librumble-test.invalid", config, server_config).await.unwrap_err();
+            assert!(pin_mismatch(&refused).is_none(), "{refused}");
+        }
+    }
+
     #[tokio::test]
     async fn connect_address_reports_the_mismatch() {
         use crate::connect::{connect_address, ConnectError, ConnectStage, Timeouts};
