@@ -91,7 +91,8 @@ pub type Error = MessageError;
 /// One item from the ongoing per-connection event stream (§10's `Event` sketch, minus the
 /// `Opened`/`Failed` variants — see the module docs).
 ///
-/// Exhaustive on purpose: a new kind of connection event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new kind of connection event needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A decoded control-channel message (`message::Message` — reused directly rather than

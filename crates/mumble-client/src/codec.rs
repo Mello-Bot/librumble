@@ -28,7 +28,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// Application::from_raw` already models "the underlying CTL returned something unrecognized" as an
 /// `Err`, which is a cleaner fit for `preset()`'s getter than storing a fake enum variant for it.
 ///
-/// Exhaustive on purpose: a new preset needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new preset needs the consumer to act, so the compiler shows every `match` that needs
+/// a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     Voip,
@@ -58,7 +59,8 @@ impl Preset {
 /// → max, else a literal value) as a proper enum instead of two overloaded sentinel values — an
 /// idiomatic-Rust improvement §10 explicitly invites ("this is a redesign, not a translation").
 ///
-/// Exhaustive on purpose: a new way to set the bitrate needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new way to set the bitrate needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bitrate {
     Bits(i32),

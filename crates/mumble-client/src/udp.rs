@@ -18,9 +18,11 @@ pub mod legacy;
 /// The 1-byte type tag prefixing every protobuf-format UDP payload (§5.1): `0 = Audio`, `1 = Ping`,
 /// matching `MumbleUDP.proto`'s declaration order.
 ///
-/// Exhaustive on purpose: a new UDP message kind needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new UDP message kind needs the consumer to act, so the compiler shows every `match`
+/// that needs a new arm.
 ///
-/// Exhaustive on purpose: a new UDP message type needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new UDP message type needs the consumer to act, so the compiler shows every `match`
+/// that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UdpMessageType {
