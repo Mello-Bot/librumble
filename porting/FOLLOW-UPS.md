@@ -55,4 +55,3 @@ consumers' pins moved together.
 | F-R1-12 | `Debug` missing on `VoiceSession`, `VoiceCryptState`, `CryptOcb2`, `Encoder`, `Decoder` (redacted where secret) | feat(voice) and feat(mumble-crypto) of WP-L06 |
 | F-R1-14 | `unwrap`/`assert` without a justification in library code | refactor(legacy-udp) and docs(voice-crypto) of WP-L06 |
 | F-R1-P | `impl From<&VoiceCryptState> for PingStats`: both consumers build `PingStats` by hand | feat(ping) of WP-L06 |
-| F-R1-10f | Text form of `CertificatePin` removed: the client owns pin storage (owner, 2026-12-12; ADR-0058 amendment). `PinParseError` becomes `PinLengthError` | refactor(tls)! after WP-L06; breaking, but done outside wave 2 because no consumer used it and no consumer pin had moved to `27e057e` yet |

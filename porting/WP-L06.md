@@ -133,11 +133,3 @@ bytes of two digits joined by single `:`, and rejects any other placement of `:`
 (`pin_parse_rejects_misplaced_colons`; fails on the previous parser). The register wording, the rustdoc of
 `ConnectError::pin_mismatch` and the doc of `deliver_from` are corrected. In `DecoderTable::decoder_for` a comment
 explains why the eviction may precede the construction of the decoder, which cannot fail with the fixed arguments.
-
-## Amendment 2026-12-12
-
-The owner withdrew the text form of `CertificatePin` (ADR-0058 D-4): `Display`, `FromStr` and the parse errors are
-removed, `PinParseError` becomes `PinLengthError`, and the application stores `algorithm()` and `digest()` in its own
-format. See "Amendment (owner, 2026-12-12): no text form for pins" in
-`porting/decisions/ADR-0058-review-fixes-wave-1.md` and register row F-R1-10f. The T6 row and the review notes above
-on the pin parser describe the package as merged and are kept as history.

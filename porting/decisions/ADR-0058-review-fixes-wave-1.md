@@ -31,7 +31,7 @@ on 2026-12-11, all as recommended; the one addition concerns unattended bots (D-
 - **D-3 (A) Where SHA-256 comes from:** `aws-lc-rs` as a direct, optional dependency of `mumble-client` under feature
   `rustls`. Rejected: (B) the provider's hash through a cipher suite (indirect, fallible); (C) `sha2` (a new package).
 - **D-4 (A) Text form of a pin:** `sha256:` and the lower-case hex digest. Rejected: (B) `sha256-<base64>`;
-  (C) `SHA256:<base64>`. *Withdrawn by the amendment of 2026-12-12 below: librumble defines no text form.*
+  (C) `SHA256:<base64>`.
 - **D-5 (A) Budget hook:** `connect::connect_host_with(.., acquire)`; `acquire(address)` is awaited before each
   address and yields that attempt's `on_tcp_connected` hook; the wait is bounded by the overall deadline and reported
   as `ConnectStage::Budget`. Rejected: (B) a trait with a permit; (C) a synchronous notification (cannot wait).
@@ -70,11 +70,10 @@ No root-certificate dependency is added: the roots for the PKIX path belong to t
   codec and crypto types. Existing behaviour changes only for input that was wrong: more than eight nested varint
   markers, tunnelled payloads above 1024 bytes, `late`/`lost` below zero.
 - Crypto-agility (RFC 7696): the pin hash is named in one place (`PinAlgorithm`, a closed `#[non_exhaustive]` set
-  chosen by the application), carried by the data (the `algorithm()` stored next to the digest; see the amendment of 2026-12-12) and replaceable by adding a variant; SHA-1 is
+  chosen by the application), carried by the data (the `sha256:` prefix) and replaceable by adding a variant; SHA-1 is
   deliberately absent.
 - The consumers align afterwards: the bot adds pins, roots and a default policy, near stores a pin per client or
-  records the first certificate; rumble keeps its own trust-store format and may use
-  `CertificatePin::from_digest` for the comparison.
+  records the first certificate; rumble may move its trust store onto `CertificatePin`.
 
 ## Residuals
 
@@ -83,22 +82,3 @@ No root-certificate dependency is added: the roots for the PKIX path belong to t
 - **R-2** A pin covers the whole certificate, so a renewed certificate with no PKIX path needs a new pin (several
   pins allow a planned change).
 - **R-3** A UDP datagram limit before decryption and a distinct error for over-nested varints are wave 2.
-
-## Amendment (owner, 2026-12-12): no text form for pins
-
-The owner does not want librumble to define a storage or serialization format for certificate pins. Storing pins is
-the client's job: rumble keeps its own file format, near stores fingerprints in its database; a format in the library
-would impose one on every client. D-4 is withdrawn.
-
-- `CertificatePin` no longer implements `Display` or `FromStr`; the private `PinAlgorithm::from_name` is gone.
-  The structured API stays: `of`, `from_digest`, `algorithm`, `digest`, `matches`, and `PinAlgorithm` with `name`,
-  `digest_len` and a `Display` that is a plain label for logs, not a storage format.
-- The application stores `algorithm()` and `digest()` in its own format and rebuilds the pin with
-  `CertificatePin::from_digest`. Keeping the algorithm next to the digest is still what makes a stored pin
-  crypto-agile; the library only no longer prescribes how the two are written.
-- `PinParseError` had one reachable case left, the wrong length from `from_digest`; it is replaced by the struct
-  `PinLengthError { algorithm, expected, found }` (`#[non_exhaustive]`, public fields, read-only outside the crate):
-  one error with one meaning needs no enum, and the name no longer speaks of parsing, which the library no longer does.
-- `Debug` for `CertificatePin` prints `CertificatePin { algorithm: Sha256, digest: "<hex>" }`, a debug-only shape.
-- The removal is breaking, done outside wave 2 because no consumer used the text form (rumble, librumble-bot and near
-  were checked) and no consumer pin had moved to the WP-L06 merge (`27e057e`) yet. Register row F-R1-10f.
