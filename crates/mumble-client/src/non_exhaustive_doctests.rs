@@ -322,3 +322,21 @@ pub fn legacy_voice_error_matched_without_a_wildcard() {}
 /// }
 /// ```
 pub fn legacy_voice_error_matched_with_a_wildcard() {}
+
+/// A struct literal of `HandshakeOutcome` does not build from outside the crate (the struct is `#[non_exhaustive]`);
+/// `default()` and assignments do.
+///
+/// ```compile_fail,E0639
+/// use mumble_client::handshake::HandshakeOutcome;
+///
+/// let outcome = HandshakeOutcome { session: 1, ..Default::default() };
+/// ```
+///
+/// ```
+/// use mumble_client::handshake::HandshakeOutcome;
+///
+/// let mut outcome = HandshakeOutcome::default();
+/// outcome.session = 1;
+/// assert_eq!(outcome.session, 1);
+/// ```
+pub fn handshake_outcome_is_built_by_assignment() {}

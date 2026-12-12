@@ -247,7 +247,11 @@ fn build_authenticate_message(credentials: &Credentials, client_type: ClientType
 /// before `ServerSync`, and so does every clone. The struct has no `Drop` of its own, so the other fields can still
 /// be moved out. The copies in rustls's buffers are not reachable from here; see [`SecretCryptSetup`] for the
 /// complete list of what stays unwiped.
+///
+/// The struct is `#[non_exhaustive]`, so a field can be added without a breaking release; the fields stay public and
+/// readable. Outside this crate (a test fake, say) it is built with `HandshakeOutcome::default()` and assignments.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct HandshakeOutcome {
     pub session: u32,
     pub max_bandwidth: Option<u32>,
