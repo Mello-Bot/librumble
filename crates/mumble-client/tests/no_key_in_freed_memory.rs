@@ -258,7 +258,7 @@ async fn no_key_bytes_are_left_in_freed_memory_on_the_read_path() {
     let credentials = Credentials::new("alice");
     let stream = Trickle { data: server, bursts, position: 0, reads: 0 };
     // Opus allocates in C where the scan cannot see; build it before the window opens.
-    let encoder = Encoder::new(1, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap();
+    let encoder = Encoder::new(codec::Channels::Mono, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap();
     reset_found();
 
     ARMED.store(true, Ordering::SeqCst);

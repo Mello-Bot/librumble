@@ -234,7 +234,6 @@ pub fn udp_decode_error_matched_with_a_wildcard() {}
 ///
 /// fn classify(error: &OpusError) -> u8 {
 ///     match error {
-///         OpusError::InvalidChannelCount(..) => 0,
 ///         OpusError::Codec { .. } => 0,
 ///     }
 /// }
@@ -247,7 +246,6 @@ pub fn opus_error_matched_without_a_wildcard() {}
 ///
 /// fn classify(error: &OpusError) -> u8 {
 ///     match error {
-///         OpusError::InvalidChannelCount(..) => 0,
 ///         OpusError::Codec { .. } => 0,
 ///         _ => 1,
 ///     }

@@ -150,7 +150,9 @@ async fn connect(
 }
 
 fn voice_session(outcome: &HandshakeOutcome, channels: u8, bitrate: Bitrate) -> Res<VoiceSession> {
-    let mut encoder = Encoder::new(channels, SAMPLE_RATE, Preset::Audio)?;
+    let layout =
+        if channels == 2 { mumble_client::codec::Channels::Stereo } else { mumble_client::codec::Channels::Mono };
+    let mut encoder = Encoder::new(layout, SAMPLE_RATE, Preset::Audio)?;
     encoder.set_bitrate(bitrate)?;
     let crypt = outcome.crypt_setup.as_ref().ok_or("handshake produced no CryptSetup")?;
     Ok(VoiceSession::new(crypt, outcome.server_version.as_ref(), encoder)?)

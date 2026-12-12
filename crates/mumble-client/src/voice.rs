@@ -118,7 +118,7 @@ use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
 use tokio::time::Instant;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
+use crate::codec::{self, Bitrate, Channels, Decoder, Encoder, OpusError, Preset};
 use crate::handshake;
 pub use crate::message::SecretCryptSetup;
 use crate::udp;
@@ -453,29 +453,6 @@ impl From<CryptSetupFieldLengthError> for VoiceSessionError {
     }
 }
 
-/// How many channels the per-sender Opus decoders produce.
-///
-/// Mumble voice is transmitted as mono by almost every speaker; the upstream client nevertheless
-/// decodes everything through a stereo decoder, which upmixes mono packets and keeps the stereo image of
-/// the rare stereo sender. A mono decoder fed a stereo packet yields the downmix.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DecodeChannels {
-    /// One channel (the default).
-    #[default]
-    Mono,
-    /// Two interleaved channels, left first.
-    Stereo,
-}
-
-impl DecodeChannels {
-    fn count(self) -> usize {
-        match self {
-            DecodeChannels::Mono => 1,
-            DecodeChannels::Stereo => 2,
-        }
-    }
-}
-
 /// One received voice-channel event after OCB2 decryption and wire-format dispatch, **without** the Opus
 /// decode: the payload of [`VoiceSession::decode_packet_raw`].
 ///
@@ -531,7 +508,7 @@ pub enum VoiceEvent {
         context: u32,
         /// Decoded PCM, `i16`, interleaved per [`VoiceSession::decode_channels`]: mono by default
         /// (so "interleaved" is vacuous), left/right pairs after
-        /// [`VoiceSession::set_decode_channels`]`(`[`DecodeChannels::Stereo`]`)`.
+        /// [`VoiceSession::set_decode_channels`]`(`[`Channels::Stereo`]`)`.
         pcm: Vec<i16>,
         is_terminator: bool,
     },
@@ -745,12 +722,11 @@ impl DecoderTable {
 
     /// The decoder of `sender`, stamped as just heard. A sender without one gets a new decoder with
     /// `channels` channels, after the least recently heard sender is dropped if the table is full.
-    fn decoder_for(&mut self, sender: u32, channels: usize) -> Result<&mut Decoder, OpusError> {
+    fn decoder_for(&mut self, sender: u32, channels: Channels) -> Result<&mut Decoder, OpusError> {
         self.heard = self.heard.wrapping_add(1);
         let stamp = self.heard;
         // Eviction precedes the construction of the new decoder, which does not fail for its fixed arguments:
-        // `Decoder::new` rejects a channel count other than 1 or 2 and an unsupported sample rate, and both are
-        // constants here. A failure would still only drop one sender's decoder. Building it first would need a second lookup on the hot path to re-borrow the entry.
+        // `Decoder::new` rejects an unsupported sample rate, which is a constant here. A failure would still only drop one sender's decoder. Building it first would need a second lookup on the hot path to re-borrow the entry.
         if !self.map.contains_key(&sender) && self.map.len() >= self.max.get() {
             self.evict_least_recently_heard();
         }
@@ -760,11 +736,9 @@ impl DecoderTable {
                 entry.last_heard = stamp;
                 entry
             }
-            // `channels` is 1 or 2, so the narrowing is lossless.
-            Entry::Vacant(entry) => entry.insert(SenderDecoder {
-                decoder: Decoder::new(channels as u8, codec::SAMPLE_RATE)?,
-                last_heard: stamp,
-            }),
+            Entry::Vacant(entry) => {
+                entry.insert(SenderDecoder { decoder: Decoder::new(channels, codec::SAMPLE_RATE)?, last_heard: stamp })
+            }
         };
         Ok(&mut entry.decoder)
     }
@@ -787,7 +761,7 @@ pub struct VoiceSession {
     crypt: VoiceCryptState,
     encoder: Encoder,
     decoders: DecoderTable,
-    decode_channels: DecodeChannels,
+    decode_channels: Channels,
     format: WireFormat,
     /// Reused decode target for [`Self::decode_opus_payload`], sized once to
     /// [`MAX_OPUS_FRAME_SAMPLES`] per channel for two channels — avoids re-zeroing that (worst-case,
@@ -856,7 +830,7 @@ impl VoiceSession {
                 crypt: VoiceCryptState::new(key, *client_nonce, *server_nonce),
                 encoder,
                 decoders: DecoderTable::new(),
-                decode_channels: DecodeChannels::default(),
+                decode_channels: Channels::default(),
                 format: wire_format_for(server_version),
                 opus_decode_scratch: Zeroizing::new(vec![0i16; MAX_OPUS_FRAME_SAMPLES * 2]),
                 opus_encode_scratch: Zeroizing::new(vec![0u8; MAX_OPUS_PAYLOAD]),
@@ -1297,14 +1271,14 @@ impl VoiceSession {
         self.decoders.clear();
     }
 
-    /// The channel layout of the decoded PCM, [`DecodeChannels::Mono`] unless changed.
-    pub fn decode_channels(&self) -> DecodeChannels {
+    /// The channel layout of the decoded PCM, [`Channels::Mono`] unless changed.
+    pub fn decode_channels(&self) -> Channels {
         self.decode_channels
     }
 
     /// Chooses the channel layout of the decoded PCM. When the layout changes, every existing decoder is
     /// dropped (a decoder cannot change its channel count); setting the current layout again is a no-op.
-    pub fn set_decode_channels(&mut self, channels: DecodeChannels) {
+    pub fn set_decode_channels(&mut self, channels: Channels) {
         if channels != self.decode_channels {
             self.decode_channels = channels;
             self.decoders.clear();
@@ -1383,15 +1357,15 @@ fn parse_plaintext_ref(format: WireFormat, plaintext: &[u8]) -> Result<RawVoiceE
 /// fields so that the event may borrow the session's plaintext buffer meanwhile.
 fn decode_event(
     decoders: &mut DecoderTable,
-    channels: DecodeChannels,
+    channels: Channels,
     scratch: &mut Zeroizing<Vec<i16>>,
     event: RawVoiceEventRef<'_>,
     pcm: &mut Vec<i16>,
 ) -> Result<DecodedVoice, VoiceSessionError> {
     match event {
         RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
-            let channels = channels.count();
             let decoder = decoders.decoder_for(sender_session, channels)?;
+            let channels = channels.count();
             // The scratch is created for two channels, so this replacement never happens in practice;
             // `decode_i16` is given the room of the session's channel count.
             let room = MAX_OPUS_FRAME_SAMPLES * channels;
@@ -1494,8 +1468,17 @@ mod tests {
         })
     }
 
+    /// The layout of `channels` interleaved channels (1 or 2).
+    fn layout(channels: u8) -> Channels {
+        if channels == 2 {
+            Channels::Stereo
+        } else {
+            Channels::Mono
+        }
+    }
+
     fn mono_encoder() -> Encoder {
-        Encoder::new(1, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap()
+        Encoder::new(Channels::Mono, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap()
     }
 
     /// A connected client+server pair of `VoiceSession`s sharing one `CryptSetup`'s key material, with
@@ -1650,10 +1633,11 @@ mod tests {
         sender_session: u32,
         opus_data: &[u8],
     ) -> Result<Vec<i16>, VoiceSessionError> {
-        let channels = session.decode_channels.count();
+        let layout = session.decode_channels;
+        let channels = layout.count();
         // The one edit of the base body: the table of the session replaces the plain map (the cap is far
         // above the senders of these scenarios, so the decode is the same).
-        let decoder = session.decoders.decoder_for(sender_session, channels)?;
+        let decoder = session.decoders.decoder_for(sender_session, layout)?;
 
         let mut opus_decode_scratch = vec![0i16; MAX_OPUS_FRAME_SAMPLES * channels];
         let samples = decoder.decode_i16(opus_data, &mut opus_decode_scratch, false)?;
@@ -1783,8 +1767,8 @@ mod tests {
             let (mut server, mut a) = session_pair(Some(&modern_server_version()));
             let (_, mut b) = session_pair(Some(&modern_server_version()));
             if stereo {
-                a.set_decode_channels(DecodeChannels::Stereo);
-                b.set_decode_channels(DecodeChannels::Stereo);
+                a.set_decode_channels(Channels::Stereo);
+                b.set_decode_channels(Channels::Stereo);
             }
             let plaintexts = receive_scenario();
             let packets: Vec<Vec<u8>> = plaintexts.iter().map(|p| server.crypt.encrypt(p).unwrap()).collect();
@@ -1880,7 +1864,7 @@ mod tests {
         let make = || {
             let (mut client, _server) = session_pair(Some(&modern_server_version()));
             let preset = if channels == 2 { codec::Preset::Audio } else { codec::Preset::Voip };
-            client.encoder = Encoder::new(channels, codec::SAMPLE_RATE, preset).unwrap();
+            client.encoder = Encoder::new(layout(channels), codec::SAMPLE_RATE, preset).unwrap();
             client.set_encoder_bitrate(codec::Bitrate::Bits(bitrate)).unwrap();
             client
         };
@@ -1992,8 +1976,8 @@ mod tests {
             let (mut server, mut a) = session_pair(Some(&modern_server_version()));
             let (_, mut b) = session_pair(Some(&modern_server_version()));
             if stereo {
-                a.set_decode_channels(DecodeChannels::Stereo);
-                b.set_decode_channels(DecodeChannels::Stereo);
+                a.set_decode_channels(Channels::Stereo);
+                b.set_decode_channels(Channels::Stereo);
             }
             let plaintexts = receive_scenario();
             let packets: Vec<Vec<u8>> = plaintexts.iter().map(|p| server.crypt.encrypt(p).unwrap()).collect();
@@ -2513,7 +2497,7 @@ mod tests {
 
     /// One Opus packet of a 20 ms sine wave, `channels`-interleaved; with two channels the right one is silent.
     fn opus_packet(channels: u8) -> Vec<u8> {
-        let mut encoder = Encoder::new(channels, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap();
+        let mut encoder = Encoder::new(layout(channels), codec::SAMPLE_RATE, codec::Preset::Voip).unwrap();
         let mono = sine_wave_i16(FRAME_SAMPLES);
         let pcm: Vec<i16> = if channels == 1 { mono } else { mono.iter().flat_map(|&s| [s, 0]).collect() };
         let mut out = vec![0u8; MAX_OPUS_PAYLOAD];
@@ -2819,7 +2803,7 @@ mod tests {
     #[test]
     fn stereo_decode_of_a_stereo_packet_is_interleaved_stereo() {
         let (mut client, mut server) = session_pair(Some(&modern_server_version()));
-        server.set_decode_channels(DecodeChannels::Stereo);
+        server.set_decode_channels(Channels::Stereo);
         let packet = relayed_audio_packet(&mut client, 5, 1, &opus_packet(2));
         match server.decode_packet(&packet).unwrap() {
             VoiceEvent::Audio { pcm, .. } => {
@@ -2837,7 +2821,7 @@ mod tests {
     #[test]
     fn stereo_decode_of_a_mono_packet_is_interleaved_stereo() {
         let (mut client, mut server) = session_pair(Some(&modern_server_version()));
-        server.set_decode_channels(DecodeChannels::Stereo);
+        server.set_decode_channels(Channels::Stereo);
         let packet = relayed_audio_packet(&mut client, 5, 1, &opus_packet(1));
         match server.decode_packet(&packet).unwrap() {
             VoiceEvent::Audio { pcm, .. } => {
@@ -2853,7 +2837,7 @@ mod tests {
     #[test]
     fn mono_decode_stays_the_default() {
         let (mut client, mut server) = session_pair(Some(&modern_server_version()));
-        assert_eq!(server.decode_channels(), DecodeChannels::Mono);
+        assert_eq!(server.decode_channels(), Channels::Mono);
         let packet = relayed_audio_packet(&mut client, 5, 1, &opus_packet(1));
         match server.decode_packet(&packet).unwrap() {
             VoiceEvent::Audio { pcm, .. } => assert_eq!(pcm.len(), FRAME_SAMPLES),
@@ -2870,17 +2854,17 @@ mod tests {
         assert_eq!(server.decoders.len(), 1);
 
         // Same layout again: decoder state is kept.
-        server.set_decode_channels(DecodeChannels::Mono);
+        server.set_decode_channels(Channels::Mono);
         assert_eq!(server.decoders.len(), 1);
 
-        server.set_decode_channels(DecodeChannels::Stereo);
-        assert_eq!(server.decode_channels(), DecodeChannels::Stereo);
+        server.set_decode_channels(Channels::Stereo);
+        assert_eq!(server.decode_channels(), Channels::Stereo);
         assert!(server.decoders.is_empty());
         let packet = relayed_audio_packet(&mut client, 5, 2, &opus);
         server.decode_packet(&packet).unwrap();
-        assert_eq!(server.decoders.get(5).unwrap().channels(), 2);
+        assert_eq!(server.decoders.get(5).unwrap().channels(), Channels::Stereo);
 
-        server.set_decode_channels(DecodeChannels::Mono);
+        server.set_decode_channels(Channels::Mono);
         let packet = relayed_audio_packet(&mut client, 5, 3, &opus);
         match server.decode_packet(&packet).unwrap() {
             VoiceEvent::Audio { pcm, .. } => assert_eq!(pcm.len(), FRAME_SAMPLES),
@@ -3021,9 +3005,9 @@ mod tests {
     /// A session pair whose encoders are stereo, at the highest bitrate Opus accepts, constant bitrate.
     fn stereo_max_bitrate_pair() -> (VoiceSession, VoiceSession) {
         let (mut client, server) = session_pair(Some(&modern_server_version()));
-        client.encoder = Encoder::new(2, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
+        client.encoder = Encoder::new(Channels::Stereo, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
         client.set_encoder_bitrate(codec::Bitrate::Bits(510_000)).unwrap();
-        client.encoder.toggle_vbr(false).unwrap();
+        client.encoder.set_vbr(codec::Vbr::Off).unwrap();
         (client, server)
     }
 
@@ -3044,7 +3028,7 @@ mod tests {
                 assert_eq!(audio.header, Some(mumble_proto::udp::audio::Header::Target(5)));
                 assert_eq!(audio.frame_number, 11);
                 assert!(audio.is_terminator);
-                assert_eq!(codec::packet_channels(&audio.opus_data).unwrap(), 1);
+                assert_eq!(codec::packet_channels(&audio.opus_data).unwrap(), Channels::Mono);
                 assert_eq!(
                     codec::packet_samples(&audio.opus_data, codec::SAMPLE_RATE).unwrap(),
                     FRAME_SAMPLES_20MS as u32

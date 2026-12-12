@@ -119,7 +119,7 @@ fn rig(version: Option<&mumble_proto::tcp::Version>, encoder: Encoder) -> Rig {
 }
 
 fn mono_encoder() -> Encoder {
-    Encoder::new(1, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap()
+    Encoder::new(codec::Channels::Mono, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap()
 }
 
 fn sine(samples: usize, step: f32) -> Vec<i16> {
@@ -407,9 +407,14 @@ fn crypto_into_allocates_nothing() {
 /// noise (the largest packets).
 fn sender(channels: u8, bitrate: i32) -> (Rig, Vec<i16>) {
     let preset = if channels == 2 { codec::Preset::Audio } else { codec::Preset::Voip };
-    let mut encoder = Encoder::new(channels, codec::SAMPLE_RATE, preset).unwrap();
+    let mut encoder = Encoder::new(
+        if channels == 2 { codec::Channels::Stereo } else { codec::Channels::Mono },
+        codec::SAMPLE_RATE,
+        preset,
+    )
+    .unwrap();
     encoder.set_bitrate(codec::Bitrate::Bits(bitrate)).unwrap();
-    encoder.toggle_vbr(false).unwrap();
+    encoder.set_vbr(codec::Vbr::Off).unwrap();
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let pcm = (0..FRAME_20MS * channels as usize)
         .map(|_| {
@@ -467,7 +472,7 @@ fn udp_ping_send_allocates_nothing() {
 fn receive_stream(server: &mut VoiceCryptState, packets: usize) -> Vec<Vec<u8>> {
     let mono = opus_packet(0.07);
     let stereo = {
-        let mut encoder = Encoder::new(2, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
+        let mut encoder = Encoder::new(codec::Channels::Stereo, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
         let pcm: Vec<i16> = sine(FRAME_20MS, 0.03).iter().flat_map(|&s| [s, s / 3]).collect();
         let mut out = vec![0u8; 960];
         let len = encoder.encode_i16(&pcm, &mut out).unwrap();
@@ -509,7 +514,7 @@ fn udp_receive_allocates_nothing() {
         let mut rig = rig(Some(&modern()), mono_encoder());
         let channels = if stereo { 2 } else { 1 };
         if stereo {
-            rig.session.set_decode_channels(mumble_client::voice::DecodeChannels::Stereo);
+            rig.session.set_decode_channels(mumble_client::codec::Channels::Stereo);
         }
         let stream = receive_stream(&mut rig.server, WARM_UP + MEASURED);
         let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL * channels);

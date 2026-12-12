@@ -32,7 +32,7 @@ fn nonce(epoch: u8) -> [u8; 16] {
 }
 
 fn encoder() -> Encoder {
-    let mut encoder = Encoder::new(1, codec::SAMPLE_RATE, Preset::Voip).unwrap();
+    let mut encoder = Encoder::new(codec::Channels::Mono, codec::SAMPLE_RATE, Preset::Voip).unwrap();
     encoder.set_bitrate(Bitrate::Bits(40_000)).unwrap();
     encoder
 }
@@ -117,7 +117,7 @@ fn main() {
     row(
         "opus decode alone",
         measure(
-            || (Decoder::new(1, codec::SAMPLE_RATE).unwrap(), vec![0i16; 5760]),
+            || (Decoder::new(codec::Channels::Mono, codec::SAMPLE_RATE).unwrap(), vec![0i16; 5760]),
             |(d, out), _| {
                 black_box(d.decode_i16(black_box(&opus), out, false).unwrap());
             },
