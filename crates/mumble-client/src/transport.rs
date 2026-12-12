@@ -113,7 +113,7 @@
 //!                         out.clear();
 //!                         if session.encode_ping_into(timestamp, &mut out).is_ok() {
 //!                             let _ = udp.send(&out).await; // a refused send still counts as attempted
-//!                             policy.on_udp_ping_sent(Instant::now());
+//!                             policy.on_udp_ping_sent();
 //!                         }
 //!                     }
 //!                     let crypt = session.crypt_state();
@@ -386,7 +386,7 @@ impl TransportPolicy {
     /// encoding failed or no ping was sent: a direction only fails after [`UDP_LOSS_PINGS`] attempted pings, so
     /// a session that cannot send pings never falls back. On a legacy (pre-1.5) session send no UDP ping and do
     /// not call this: `encode_ping_into` encodes a protobuf ping there too, which such a server does not echo.
-    pub fn on_udp_ping_sent(&mut self, _now: Instant) {
+    pub fn on_udp_ping_sent(&mut self) {
         self.remote.pings_since_rise = self.remote.pings_since_rise.saturating_add(1);
         self.local.pings_since_rise = self.local.pings_since_rise.saturating_add(1);
     }
@@ -541,9 +541,8 @@ mod tests {
 
         fn step(&mut self, up: bool, down: bool) -> Option<TransportChange> {
             self.tick += 1;
-            let tick_at = self.start + TICK * self.tick;
             if self.policy.ping_plan().udp {
-                self.policy.on_udp_ping_sent(tick_at);
+                self.policy.on_udp_ping_sent();
                 self.udp_pings += 1;
                 self.remote += u32::from(up);
                 self.local += u32::from(down);
@@ -589,8 +588,8 @@ mod tests {
     fn exactly_twenty_seconds_is_not_a_loss() {
         let start = start();
         let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
-        for n in 1..=4 {
-            policy.on_udp_ping_sent(start + TICK * n);
+        for _ in 1..=4 {
+            policy.on_udp_ping_sent();
         }
         assert_eq!(policy.on_tcp_pong(0, 0, start + UDP_LOSS_AFTER), None);
         assert_eq!(
@@ -603,11 +602,11 @@ mod tests {
     fn three_pings_are_not_a_loss() {
         let start = start();
         let mut policy = TransportPolicy::new(TransportMode::Auto, false, start);
-        for n in 1..=3 {
-            policy.on_udp_ping_sent(start + TICK * n);
+        for _ in 1..=3 {
+            policy.on_udp_ping_sent();
         }
         assert_eq!(policy.on_tcp_pong(0, 0, start + Duration::from_secs(30)), None);
-        policy.on_udp_ping_sent(start + Duration::from_secs(31));
+        policy.on_udp_ping_sent();
         assert_eq!(
             policy.on_tcp_pong(0, 0, start + Duration::from_secs(32)),
             Some(fell_back(FallbackCause::CannotSendOrReceive, true))
@@ -630,10 +629,10 @@ mod tests {
         assert!(sim.run(6, true, true).is_empty());
         // The runtime stalls for 60 s: one late tick, whose ping the reply does not count yet.
         let late = sim.pong_at() + Duration::from_secs(60);
-        sim.policy.on_udp_ping_sent(late);
+        sim.policy.on_udp_ping_sent();
         assert_eq!(sim.policy.on_tcp_pong(sim.remote, sim.local, late + PONG_DELAY), None);
         // The next reply counts it.
-        sim.policy.on_udp_ping_sent(late + TICK);
+        sim.policy.on_udp_ping_sent();
         assert_eq!(sim.policy.on_tcp_pong(sim.remote + 2, sim.local + 2, late + TICK + PONG_DELAY), None);
         assert_eq!(sim.policy.state(), TransportState::Udp);
     }
@@ -731,7 +730,7 @@ mod tests {
         let mut t = start;
         let mut pong = |policy: &mut TransportPolicy, remote: u32, local: u32| {
             t += TICK;
-            policy.on_udp_ping_sent(t);
+            policy.on_udp_ping_sent();
             policy.on_tcp_pong(remote, local, t + PONG_DELAY)
         };
         for n in 1..=10 {
@@ -752,7 +751,7 @@ mod tests {
         let mut t = start;
         let mut pong = |policy: &mut TransportPolicy, remote: u32, local: u32| {
             t += TICK;
-            policy.on_udp_ping_sent(t);
+            policy.on_udp_ping_sent();
             policy.on_tcp_pong(remote, local, t + PONG_DELAY)
         };
         assert_eq!(pong(&mut policy, 50, 50), None);
@@ -800,7 +799,7 @@ mod tests {
             }
             let packet = server.encrypt(&[1, 2, 3]).unwrap();
             client.decrypt(&packet).unwrap();
-            policy.on_udp_ping_sent(t);
+            policy.on_udp_ping_sent();
             assert_eq!(policy.observe(&ping_message(Some(n)), &client, t + PONG_DELAY), None, "tick {n}");
         }
         assert_eq!(policy.state(), TransportState::Udp);
@@ -829,7 +828,7 @@ mod tests {
         let mut t = start;
         for _ in 0..5 {
             t += TICK;
-            policy.on_udp_ping_sent(t);
+            policy.on_udp_ping_sent();
             change = change.or(policy.observe(&ping_message(None), &client, t + PONG_DELAY));
         }
         assert_eq!(change, Some(fell_back(FallbackCause::CannotSend, true)));
@@ -870,7 +869,7 @@ mod tests {
         let start = start();
         let mut policy = TransportPolicy::new(TransportMode::ForceTcp, false, start);
         for n in 1..=12 {
-            policy.on_udp_ping_sent(start + TICK * n);
+            policy.on_udp_ping_sent();
             assert_eq!(policy.on_tcp_pong(0, 0, start + TICK * n + PONG_DELAY), None);
         }
         assert_eq!(policy.state(), TransportState::Forced);

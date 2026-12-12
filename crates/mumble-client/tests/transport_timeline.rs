@@ -92,7 +92,7 @@ async fn drive(
                 }
                 if plan.udp {
                     record.udp_pings.push(start.elapsed());
-                    policy.on_udp_ping_sent(Instant::now());
+                    policy.on_udp_ping_sent();
                     match path(tick) {
                         Path::Works => {
                             remote += 1;
