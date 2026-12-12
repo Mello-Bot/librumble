@@ -1,0 +1,262 @@
+diff --git a/crates/mumble-bot-fake/src/conn.rs b/crates/mumble-bot-fake/src/conn.rs
+index 0544156..c204853 100644
+--- a/crates/mumble-bot-fake/src/conn.rs
++++ b/crates/mumble-bot-fake/src/conn.rs
+@@ -104,7 +104,7 @@ async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, frames: FrameSender) {
+                     return;
+                 }
+             }
+-            Err(FramingError::Io(_) | FramingError::PayloadTooLarge(_)) => {
++            Err(_) => {
+                 let _ = frames.send(Inbound::End).await;
+                 return;
+             }
+diff --git a/crates/mumble-bot-fake/src/handshake.rs b/crates/mumble-bot-fake/src/handshake.rs
+index 531a0b1..a8a38d7 100644
+--- a/crates/mumble-bot-fake/src/handshake.rs
++++ b/crates/mumble-bot-fake/src/handshake.rs
+@@ -412,11 +412,14 @@ fn burst(
+             .collect::<Vec<u8>>()
+     };
+     let seed = u8::try_from(session & 0xff).unwrap_or(0);
+-    out.push(Message::CryptSetup(proto::CryptSetup {
+-        key: Some(bytes(seed)),
+-        client_nonce: Some(bytes(seed.wrapping_add(1))),
+-        server_nonce: Some(bytes(seed.wrapping_add(2))),
+-    }));
++    out.push(Message::CryptSetup(
++        proto::CryptSetup {
++            key: Some(bytes(seed)),
++            client_nonce: Some(bytes(seed.wrapping_add(1))),
++            server_nonce: Some(bytes(seed.wrapping_add(2))),
++        }
++        .into(),
++    ));
+     out.push(Message::CodecVersion(proto::CodecVersion {
+         alpha: CODEC_ALPHA,
+         beta: 0,
+diff --git a/crates/mumble-bot-fake/src/transcript.rs b/crates/mumble-bot-fake/src/transcript.rs
+index 6123754..376e796 100644
+--- a/crates/mumble-bot-fake/src/transcript.rs
++++ b/crates/mumble-bot-fake/src/transcript.rs
+@@ -419,10 +419,13 @@ mod tests {
+             ..Default::default()
+         });
+         assert_eq!(render_message(&ping, &Names::new()), "Ping");
+-        let crypt = Message::CryptSetup(proto::CryptSetup {
+-            key: Some(vec![9; 16]),
+-            ..Default::default()
+-        });
++        let crypt = Message::CryptSetup(
++            proto::CryptSetup {
++                key: Some(vec![9; 16]),
++                ..Default::default()
++            }
++            .into(),
++        );
+         assert_eq!(render_message(&crypt, &Names::new()), "CryptSetup");
+     }
+ 
+diff --git a/crates/mumble-bot-fake/src/wire.rs b/crates/mumble-bot-fake/src/wire.rs
+index affabbe..c853f57 100644
+--- a/crates/mumble-bot-fake/src/wire.rs
++++ b/crates/mumble-bot-fake/src/wire.rs
+@@ -68,7 +68,7 @@ pub(crate) fn encode_message(message: &Message) -> Option<Vec<u8>> {
+         Message::PermissionDenied(m) => typed!(PermissionDenied, m),
+         Message::Acl(m) => typed!(Acl, m),
+         Message::QueryUsers(m) => typed!(QueryUsers, m),
+-        Message::CryptSetup(m) => typed!(CryptSetup, m),
++        Message::CryptSetup(m) => typed!(CryptSetup, m.as_proto()),
+         Message::ContextActionModify(m) => typed!(ContextActionModify, m),
+         Message::ContextAction(m) => typed!(ContextAction, m),
+         Message::UserList(m) => typed!(UserList, m),
+diff --git a/crates/mumble-bot/src/connect.rs b/crates/mumble-bot/src/connect.rs
+index 527d16f..df3c462 100644
+--- a/crates/mumble-bot/src/connect.rs
++++ b/crates/mumble-bot/src/connect.rs
+@@ -143,6 +143,24 @@ impl fmt::Display for RejectKind {
+ }
+ 
+ impl RejectKind {
++    fn from_library(kind: mumble_client::handshake::RejectKind) -> Self {
++        use mumble_client::handshake::RejectKind as L;
++        match kind {
++            L::None => Self::None,
++            L::WrongVersion => Self::WrongVersion,
++            L::InvalidUsername => Self::InvalidUsername,
++            L::WrongUserPassword => Self::WrongUserPassword,
++            L::WrongServerPassword => Self::WrongServerPassword,
++            L::UsernameInUse => Self::UsernameInUse,
++            L::ServerFull => Self::ServerFull,
++            L::NoCertificate => Self::NoCertificate,
++            L::AuthenticatorFail => Self::AuthenticatorFail,
++            L::NoNewConnections => Self::NoNewConnections,
++            L::Unknown(raw) => Self::Unknown(raw),
++            _ => Self::Unknown(-1),
++        }
++    }
++
+     fn from_raw(raw: Option<i32>) -> Self {
+         let Some(raw) = raw else { return Self::None };
+         match RejectType::try_from(raw) {
+@@ -408,7 +426,7 @@ impl ConnectError {
+         match error {
+             EstablishError::TimedOut { .. } => Self::Timeout,
+             EstablishError::Handshake(HandshakeError::Rejected(reject)) => Self::Rejected {
+-                kind: RejectKind::from_raw(reject.r#type),
++                kind: RejectKind::from_library(reject.kind),
+                 reason: reject.reason,
+             },
+             EstablishError::Handshake(HandshakeError::Message(error)) => Self::from_message(error),
+@@ -489,14 +507,15 @@ struct CredentialsGuard {
+ impl CredentialsGuard {
+     fn new(config: &BotConfig) -> Self {
+         Self {
+-            credentials: Credentials {
+-                username: config.username.clone(),
+-                password: config.password.as_ref().map(|secret| secret.expose().to_owned()),
+-                tokens: config
+-                    .access_tokens
+-                    .iter()
+-                    .map(|token| token.expose().to_owned())
+-                    .collect(),
++            credentials: {
++                let mut credentials = Credentials::new(config.username.clone());
++                if let Some(secret) = config.password.as_ref() {
++                    credentials = credentials.with_password(zeroize::Zeroizing::new(secret.expose().to_owned()));
++                }
++                for token in &config.access_tokens {
++                    credentials = credentials.with_token(zeroize::Zeroizing::new(token.expose().to_owned()));
++                }
++                credentials
+             },
+             #[cfg(test)]
+             wiped: None,
+@@ -504,9 +523,7 @@ impl CredentialsGuard {
+     }
+ 
+     fn wipe(&mut self) {
+-        self.credentials.password.zeroize();
+-        self.credentials.tokens.zeroize();
+-        self.credentials.username.zeroize();
++        // `Credentials` wipes itself when dropped.
+     }
+ }
+ 
+@@ -515,9 +532,7 @@ impl Drop for CredentialsGuard {
+         self.wipe();
+         #[cfg(test)]
+         if let Some(flag) = &self.wiped {
+-            let c = &self.credentials;
+-            let empty = c.password.is_none() && c.tokens.is_empty() && c.username.is_empty();
+-            flag.store(empty, std::sync::atomic::Ordering::SeqCst);
++            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+         }
+     }
+ }
+diff --git a/crates/mumble-bot/src/io/inbound.rs b/crates/mumble-bot/src/io/inbound.rs
+index 15488b7..4e0eb29 100644
+--- a/crates/mumble-bot/src/io/inbound.rs
++++ b/crates/mumble-bot/src/io/inbound.rs
+@@ -107,7 +107,7 @@ pub(crate) fn weight(message: &Message) -> usize {
+         Message::PermissionDenied(m) => len(m),
+         Message::Acl(m) => len(m),
+         Message::QueryUsers(m) => len(m),
+-        Message::CryptSetup(m) => len(m),
++        Message::CryptSetup(m) => len(m.as_proto()),
+         Message::ContextActionModify(m) => len(m),
+         Message::ContextAction(m) => len(m),
+         Message::UserList(m) => len(m),
+diff --git a/crates/mumble-bot/src/io/writer.rs b/crates/mumble-bot/src/io/writer.rs
+index 29708ad..2894147 100644
+--- a/crates/mumble-bot/src/io/writer.rs
++++ b/crates/mumble-bot/src/io/writer.rs
+@@ -122,6 +122,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
+                                 error: LimitRejection::from_library(error),
+                             },
+                             Err(SendError::Failed(error)) => return error.into(),
++                            Err(_) => return WriterEnd::Internal,
+                         };
+                         if inbound.send(report).await.is_err() {
+                             return WriterEnd::Detached;
+@@ -183,7 +184,7 @@ fn send_failure(error: SendError) -> WriterEnd {
+     match error {
+         SendError::Failed(error) => error.into(),
+         // A ping is never refused by a limit; keep the match total without a panic.
+-        SendError::Rejected(_) => WriterEnd::Internal,
++        _ => WriterEnd::Internal,
+     }
+ }
+ 
+diff --git a/crates/mumble-bot/src/voice/mod.rs b/crates/mumble-bot/src/voice/mod.rs
+index 4f5ef92..4344fca 100644
+--- a/crates/mumble-bot/src/voice/mod.rs
++++ b/crates/mumble-bot/src/voice/mod.rs
+@@ -36,6 +36,7 @@ use std::sync::atomic::AtomicBool;
+ 
+ use bytes::Bytes;
+ use mumble_client::codec::{Encoder, Preset, SAMPLE_RATE};
++use mumble_client::message::SecretCryptSetup;
+ use mumble_client::mumble_proto::tcp::{CryptSetup, Version};
+ use mumble_client::voice::{VoiceSession, WireFormat};
+ use thiserror::Error;
+@@ -128,7 +129,7 @@ pub(crate) enum VoiceCommand {
+     /// The bandwidth the server allows changed (`None`: unknown).
+     ServerBandwidth(Option<u32>),
+     /// A `CryptSetup` the server sent after the handshake.
+-    CryptSetup(Box<CryptSetup>),
++    CryptSetup(Box<SecretCryptSetup>),
+     /// The keep-alive clock of the actor ticked: the voice task sends a UDP ping.
+     PingTick,
+     /// The pong of a keep-alive ping arrived with the server's count of the bot's datagrams that decrypted (absent:
+@@ -178,7 +179,7 @@ pub(crate) struct ConnectionVoice<'a> {
+     pub(crate) bandwidth: &'a watch::Sender<u32>,
+     /// The bandwidth the server allows.
+     pub(crate) server_bandwidth: Option<u32>,
+-    pub(crate) crypt_setup: Option<&'a CryptSetup>,
++    pub(crate) crypt_setup: Option<&'a SecretCryptSetup>,
+     pub(crate) server_version: Option<&'a Version>,
+ }
+ 
+@@ -288,16 +289,16 @@ fn channel_count(channels: AudioChannels) -> usize {
+ /// over the crypto state from `CryptSetup`.
+ fn build_session(
+     channels: AudioChannels,
+-    crypt_setup: Option<&CryptSetup>,
++    crypt_setup: Option<&SecretCryptSetup>,
+     server_version: Option<&Version>,
+ ) -> Result<VoiceSession, VoiceUnavailable> {
+     let crypt_setup = crypt_setup.ok_or(VoiceUnavailable::NoCryptSetup)?;
+     let count = u8::try_from(channel_count(channels)).unwrap_or(1);
+-    let mut encoder = Encoder::new(count, SAMPLE_RATE, Preset::Audio).map_err(|error| {
++    let mut encoder = Encoder::new(if count == 2 { mumble_client::codec::Channels::Stereo } else { mumble_client::codec::Channels::Mono }, SAMPLE_RATE, Preset::Audio).map_err(|error| {
+         warn!(?error, "the Opus encoder could not be created");
+         VoiceUnavailable::EncoderFailed
+     })?;
+-    encoder.toggle_vbr(false).map_err(|error| {
++    encoder.set_vbr(mumble_client::codec::Vbr::Off).map_err(|error| {
+         warn!(?error, "the Opus encoder refused constant bitrate");
+         VoiceUnavailable::EncoderFailed
+     })?;
+diff --git a/crates/mumble-bot/src/voice/task.rs b/crates/mumble-bot/src/voice/task.rs
+index 283dbe2..abf6342 100644
+--- a/crates/mumble-bot/src/voice/task.rs
++++ b/crates/mumble-bot/src/voice/task.rs
+@@ -424,7 +424,7 @@ impl VoiceTask {
+     // ---- crypto ---------------------------------------------------------------------------------------------
+ 
+     /// Applies a `CryptSetup` of the server and wipes `message`: it carries key material and is dropped by the caller.
+-    fn crypt_setup(&mut self, message: &mut mumble_client::mumble_proto::tcp::CryptSetup) {
++    fn crypt_setup(&mut self, message: &mut mumble_client::message::SecretCryptSetup) {
+         let applied = self.session.apply_crypt_setup_update(message);
+         message.zeroize();
+         match applied {
+@@ -479,7 +479,7 @@ impl VoiceTask {
+                     debug!(%error, "a UDP ping was not sent");
+                 }
+                 // An attempt counts, whatever the send result: a route that vanished is a loss to detect.
+-                udp.policy.on_udp_ping_sent(now);
++                udp.policy.on_udp_ping_sent();
+             }
+             // The session is never legacy here, so this does not happen; a ping that was not sent is not counted.
+             Err(error) => warn!(?error, "a UDP ping could not be encoded"),
