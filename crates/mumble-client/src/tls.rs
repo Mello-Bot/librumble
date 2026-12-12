@@ -513,6 +513,16 @@ pub fn pin_mismatch(error: &std::io::Error) -> Option<&CertificatePinMismatch> {
 
 /// Accepts a server whose leaf certificate matches one of its pins or, when `pkix` is set, whose chain
 /// validates; the handshake signature is still verified with the provider, as without pins.
+///
+/// # Security
+///
+/// A matching pin is accepted before, and without, PKIX validation: no expiry, no server name and no chain
+/// check apply to it. Only the handshake signature is still verified, so the server must hold the key of the
+/// pinned certificate. A pin is therefore a person's decision about one certificate: pass as accepting pins only
+/// certificates a person accepted without a valid chain, or a first-use decision. Do not pass the pin of a
+/// certificate that was accepted because its chain validated: it would keep the certificate accepted after it
+/// expires, is revoked or is issued for another name. A consumer that remembers such a pin classifies the
+/// certificate with it (compares it with the presented one) instead.
 #[derive(Debug)]
 struct PinnedServerCert {
     provider: Arc<CryptoProvider>,
@@ -599,6 +609,16 @@ impl ServerCertVerifier for PinnedServerCert {
 /// replaces the first. A session ticket stored by a connection made with another verifier is not resumed
 /// (rustls ties resumption to the verifier), so a pinned config never skips the pin check.
 ///
+/// # Security
+///
+/// A pin that matches is accepted before, and without, PKIX validation: no expiry, no server name and no chain
+/// check apply to it. Only the handshake signature is still verified, so the server must hold the key of the
+/// pinned certificate. A pin is therefore a person's decision about one certificate: pass as accepting pins only
+/// certificates a person accepted without a valid chain, or a first-use decision. Do not pass the pin of a
+/// certificate that was accepted because its chain validated: it would keep the certificate accepted after it
+/// expires, is revoked or is issued for another name. A consumer that remembers such a pin classifies the
+/// certificate with it (compares it with the presented one) instead.
+///
 /// # Errors
 ///
 /// [`NoPins`] when `pins` is empty; `config` is left as it was.
@@ -623,6 +643,16 @@ pub fn pin_server_certificate(config: &mut ClientConfig, pins: Vec<CertificatePi
 /// adds no root store. Like [`pin_server_certificate`], it replaces the config's server verifier, verifies the
 /// handshake signature with the config's provider, and fails the handshake with a
 /// [`CertificatePinMismatch`] (carrying [`pkix_error`](CertificatePinMismatch::pkix_error)) when neither holds.
+///
+/// # Security
+///
+/// The pins keep their meaning in this config: a pin that matches is accepted before, and without, PKIX validation: no expiry, no server name and no chain
+/// check apply to it. Only the handshake signature is still verified, so the server must hold the key of the
+/// pinned certificate. A pin is therefore a person's decision about one certificate: pass as accepting pins only
+/// certificates a person accepted without a valid chain, or a first-use decision. Do not pass the pin of a
+/// certificate that was accepted because its chain validated: it would keep the certificate accepted after it
+/// expires, is revoked or is issued for another name. A consumer that remembers such a pin classifies the
+/// certificate with it (compares it with the presented one) instead.
 ///
 /// # Errors
 ///
