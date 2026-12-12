@@ -91,6 +91,7 @@ pub fn framing_error_matched_with_a_wildcard() {}
 ///         HandshakeError::Message(..) => 0,
 ///         HandshakeError::Rejected(..) => 0,
 ///         HandshakeError::LimitExceeded(..) => 0,
+///         HandshakeError::MissingSession => 0,
 ///     }
 /// }
 /// ```
@@ -105,11 +106,56 @@ pub fn handshake_error_matched_without_a_wildcard() {}
 ///         HandshakeError::Message(..) => 0,
 ///         HandshakeError::Rejected(..) => 0,
 ///         HandshakeError::LimitExceeded(..) => 0,
+///         HandshakeError::MissingSession => 0,
 ///         _ => 1,
 ///     }
 /// }
 /// ```
 pub fn handshake_error_matched_with_a_wildcard() {}
+
+/// ```compile_fail,E0004
+/// use mumble_client::handshake::RejectKind;
+///
+/// fn classify(kind: RejectKind) -> u8 {
+///     match kind {
+///         RejectKind::None => 0,
+///         RejectKind::WrongVersion => 0,
+///         RejectKind::InvalidUsername => 0,
+///         RejectKind::WrongUserPassword => 0,
+///         RejectKind::WrongServerPassword => 0,
+///         RejectKind::UsernameInUse => 0,
+///         RejectKind::ServerFull => 0,
+///         RejectKind::NoCertificate => 0,
+///         RejectKind::AuthenticatorFail => 0,
+///         RejectKind::NoNewConnections => 0,
+///         RejectKind::Unknown(..) => 0,
+///     }
+/// }
+/// ```
+pub fn reject_kind_matched_without_a_wildcard() {}
+
+/// ```
+/// #![deny(unreachable_patterns)]
+/// use mumble_client::handshake::RejectKind;
+///
+/// fn classify(kind: RejectKind) -> u8 {
+///     match kind {
+///         RejectKind::None => 0,
+///         RejectKind::WrongVersion => 0,
+///         RejectKind::InvalidUsername => 0,
+///         RejectKind::WrongUserPassword => 0,
+///         RejectKind::WrongServerPassword => 0,
+///         RejectKind::UsernameInUse => 0,
+///         RejectKind::ServerFull => 0,
+///         RejectKind::NoCertificate => 0,
+///         RejectKind::AuthenticatorFail => 0,
+///         RejectKind::NoNewConnections => 0,
+///         RejectKind::Unknown(..) => 0,
+///         _ => 1,
+///     }
+/// }
+/// ```
+pub fn reject_kind_matched_with_a_wildcard() {}
 
 /// ```compile_fail,E0004
 /// use mumble_client::voice::VoiceSessionError;

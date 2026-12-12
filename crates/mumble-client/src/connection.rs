@@ -1021,9 +1021,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let _version = tcp::read_frame(&mut server_io).await.unwrap();
             let auth = tcp::read_frame(&mut server_io).await.unwrap();
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             prost::Message::decode(auth.payload).unwrap()
         });
         Connection::from_stream_with_options(client_io, &client_info(), &credentials(), options).await.unwrap();
@@ -1062,9 +1066,13 @@ mod tests {
             let _auth = tcp::read_frame(&mut server_io).await.unwrap();
             // One repaired message in the handshake, then ServerSync.
             tcp::write_frame(&mut server_io, MessageType::ChannelState.into(), &BAD_CHANNEL_NAME).await.unwrap();
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             server_io
         });
         let (mut connection, outcome) =
@@ -1227,9 +1235,13 @@ mod tests {
         let server = tokio::spawn(async move {
             tcp::read_frame(&mut server_io).await.unwrap(); // Version
             tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             server_io
         });
 
@@ -1253,9 +1265,13 @@ mod tests {
         let server = tokio::spawn(async move {
             tcp::read_frame(&mut server_io).await.unwrap(); // Version
             tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             server_io
         });
 

@@ -285,22 +285,132 @@ impl std::fmt::Debug for HandshakeOutcome {
     }
 }
 
+/// The `Reject` of the server: why it refused the login.
+///
+/// Typed from the wire message; the library keeps no retry policy (whether a retry can succeed is the caller's
+/// decision). `Display` is plain words for people and may change; callers that need the cause match on `kind`.
+///
+/// The kinds and their texts are lifted from `librumble-bot` (`crates/mumble-bot/src/connect.rs`, `RejectKind`),
+/// under the licence both repositories share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Reject {
+    /// The type of the rejection; an absent `type` is [`RejectKind::None`] (the proto2 default).
+    pub kind: RejectKind,
+    /// The free text of the server, when it sent one.
+    pub reason: Option<String>,
+}
+
+impl Reject {
+    /// Builds a `Reject` from its parts (the struct is `#[non_exhaustive]`).
+    pub fn new(kind: RejectKind, reason: Option<String>) -> Self {
+        Self { kind, reason }
+    }
+}
+
+impl From<mumble_proto::tcp::Reject> for Reject {
+    fn from(reject: mumble_proto::tcp::Reject) -> Self {
+        Self { kind: RejectKind::from_raw(reject.r#type), reason: reject.reason }
+    }
+}
+
+/// A text for people; it may change.
+impl std::fmt::Display for Reject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.reason {
+            Some(reason) if !reason.is_empty() => write!(f, "{}: {reason}", self.kind),
+            _ => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+/// The type of a `Reject` message (`RejectType` of `MumbleTCP.proto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RejectKind {
+    /// No reason given; see the text.
+    None,
+    /// The client version is incompatible.
+    WrongVersion,
+    /// The user name is invalid.
+    InvalidUsername,
+    /// The password or certificate of a registered user is wrong.
+    WrongUserPassword,
+    /// The server password is wrong.
+    WrongServerPassword,
+    /// The user name is in use.
+    UsernameInUse,
+    /// The server is full.
+    ServerFull,
+    /// The server requires a certificate.
+    NoCertificate,
+    /// An authenticator refused the user.
+    AuthenticatorFail,
+    /// The server accepts no new connections.
+    NoNewConnections,
+    /// A value this crate does not know.
+    Unknown(i32),
+}
+
+/// A text for people; it may change.
+impl std::fmt::Display for RejectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("no reason given"),
+            Self::WrongVersion => f.write_str("incompatible client version"),
+            Self::InvalidUsername => f.write_str("invalid user name"),
+            Self::WrongUserPassword => f.write_str("wrong certificate or password"),
+            Self::WrongServerPassword => f.write_str("wrong server password"),
+            Self::UsernameInUse => f.write_str("user name in use"),
+            Self::ServerFull => f.write_str("server full"),
+            Self::NoCertificate => f.write_str("a certificate is required"),
+            Self::AuthenticatorFail => f.write_str("the authenticator refused the user"),
+            Self::NoNewConnections => f.write_str("the server accepts no new connections"),
+            Self::Unknown(raw) => write!(f, "unknown reject type {raw}"),
+        }
+    }
+}
+
+impl RejectKind {
+    fn from_raw(raw: Option<i32>) -> Self {
+        use mumble_proto::tcp::reject::RejectType;
+        let Some(raw) = raw else { return Self::None };
+        match RejectType::try_from(raw) {
+            Ok(RejectType::None) => Self::None,
+            Ok(RejectType::WrongVersion) => Self::WrongVersion,
+            Ok(RejectType::InvalidUsername) => Self::InvalidUsername,
+            Ok(RejectType::WrongUserPw) => Self::WrongUserPassword,
+            Ok(RejectType::WrongServerPw) => Self::WrongServerPassword,
+            Ok(RejectType::UsernameInUse) => Self::UsernameInUse,
+            Ok(RejectType::ServerFull) => Self::ServerFull,
+            Ok(RejectType::NoCertificate) => Self::NoCertificate,
+            Ok(RejectType::AuthenticatorFail) => Self::AuthenticatorFail,
+            Ok(RejectType::NoNewConnections) => Self::NoNewConnections,
+            Err(_) => Self::Unknown(raw),
+        }
+    }
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum HandshakeError {
     Message(MessageError),
     /// The server sent `Reject` instead of completing the handshake (§6.2). Purely presentational
-    /// upstream — no reject type triggers an automatic retry.
-    Rejected(mumble_proto::tcp::Reject),
+    /// upstream: no reject type triggers an automatic retry, and neither does this library.
+    Rejected(Reject),
     /// The state the server sent before `ServerSync` passed one of the bounds of [`HandshakeLimits`].
     LimitExceeded(HandshakeLimit),
+    /// `ServerSync` carried no session ID. Upstream's client disconnects with a protocol violation when no user
+    /// matches the session; an absent field can match none. A session of `0` is a value, not a missing one.
+    MissingSession,
 }
 
 impl std::fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HandshakeError::Message(e) => write!(f, "{e}"),
-            HandshakeError::Rejected(reject) => write!(f, "server rejected connection: {reject:?}"),
+            HandshakeError::Rejected(reject) => write!(f, "the server rejected the connection: {reject}"),
+            HandshakeError::MissingSession => f.write_str("the server's ServerSync carried no session ID"),
             HandshakeError::LimitExceeded(limit) => {
                 write!(f, "the server sent more state before ServerSync than allowed: {limit}")
             }
@@ -312,7 +422,7 @@ impl std::error::Error for HandshakeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             HandshakeError::Message(e) => Some(e),
-            HandshakeError::Rejected(_) | HandshakeError::LimitExceeded(_) => None,
+            HandshakeError::Rejected(_) | HandshakeError::LimitExceeded(_) | HandshakeError::MissingSession => None,
         }
     }
 }
@@ -665,7 +775,7 @@ async fn collect_outcome<M: MessageSource>(
 
     loop {
         match source.next_message().await? {
-            Message::Reject(reject) => return Err(HandshakeError::Rejected(reject)),
+            Message::Reject(reject) => return Err(HandshakeError::Rejected(Reject::from(reject))),
             Message::Version(version) => outcome.server_version = Some(version),
             Message::CryptSetup(crypt_setup) => outcome.crypt_setup = Some(crypt_setup),
             Message::ChannelState(channel_state) => {
@@ -682,7 +792,7 @@ async fn collect_outcome<M: MessageSource>(
             }
             Message::ServerConfig(config) => limits.apply_server_config(&config),
             Message::ServerSync(server_sync) => {
-                outcome.session = server_sync.session.unwrap_or_default();
+                outcome.session = server_sync.session.ok_or(HandshakeError::MissingSession)?;
                 outcome.max_bandwidth = server_sync.max_bandwidth;
                 outcome.welcome_text = server_sync.welcome_text;
                 outcome.permissions = server_sync.permissions;
@@ -907,6 +1017,74 @@ mod tests {
         let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
 
         assert!(matches!(err, HandshakeError::Rejected(reject) if reject.reason.as_deref() == Some("server full")));
+    }
+
+    #[tokio::test]
+    async fn server_sync_without_session_is_missing_session() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        message::write_message(&mut server, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
+            .await
+            .unwrap();
+
+        let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
+
+        assert!(matches!(err, HandshakeError::MissingSession), "{err:?}");
+        assert!(!err.to_string().contains('{'));
+    }
+
+    #[tokio::test]
+    async fn server_sync_with_session_zero_is_a_session() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        message::write_message(
+            &mut server,
+            MessageType::ServerSync,
+            &mumble_proto::tcp::ServerSync { session: Some(0), ..Default::default() },
+        )
+        .await
+        .unwrap();
+
+        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+
+        assert_eq!(outcome.session, 0);
+    }
+
+    #[test]
+    fn reject_is_typed_and_displayed_in_words() {
+        use mumble_proto::tcp::reject::RejectType;
+        let cases = [
+            (RejectType::None, RejectKind::None, "no reason given"),
+            (RejectType::WrongVersion, RejectKind::WrongVersion, "incompatible client version"),
+            (RejectType::InvalidUsername, RejectKind::InvalidUsername, "invalid user name"),
+            (RejectType::WrongUserPw, RejectKind::WrongUserPassword, "wrong certificate or password"),
+            (RejectType::WrongServerPw, RejectKind::WrongServerPassword, "wrong server password"),
+            (RejectType::UsernameInUse, RejectKind::UsernameInUse, "user name in use"),
+            (RejectType::ServerFull, RejectKind::ServerFull, "server full"),
+            (RejectType::NoCertificate, RejectKind::NoCertificate, "a certificate is required"),
+            (RejectType::AuthenticatorFail, RejectKind::AuthenticatorFail, "the authenticator refused the user"),
+            (RejectType::NoNewConnections, RejectKind::NoNewConnections, "the server accepts no new connections"),
+        ];
+        for (raw, kind, words) in cases {
+            let wire = mumble_proto::tcp::Reject { r#type: Some(raw as i32), reason: Some("try later".into()) };
+            let reject = Reject::from(wire);
+            assert_eq!(reject.kind, kind);
+            assert_eq!(reject.reason.as_deref(), Some("try later"));
+            assert_eq!(kind.to_string(), words);
+            let shown = HandshakeError::Rejected(reject).to_string();
+            assert_eq!(shown, format!("the server rejected the connection: {words}: try later"));
+            assert!(!shown.contains('{') && !shown.contains('}'), "{shown}");
+        }
+
+        let unknown = Reject::from(mumble_proto::tcp::Reject { r#type: Some(99), reason: None });
+        assert_eq!(unknown.kind, RejectKind::Unknown(99));
+        assert_eq!(unknown.to_string(), "unknown reject type 99");
+
+        let absent = Reject::from(mumble_proto::tcp::Reject { r#type: None, reason: Some(String::new()) });
+        assert_eq!(absent.kind, RejectKind::None);
+        assert_eq!(absent.to_string(), "no reason given", "an empty reason is not shown");
+        assert_eq!(
+            Reject::new(RejectKind::ServerFull, None),
+            Reject::from(mumble_proto::tcp::Reject { r#type: Some(RejectType::ServerFull as i32), reason: None })
+        );
     }
 
     #[test]
