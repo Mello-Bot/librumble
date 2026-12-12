@@ -153,6 +153,8 @@ pub const UDP_LOSS_PINGS: u32 = 4;
 pub const UDP_RECOVERY_PACKETS: u32 = 4;
 
 /// The user's choice (upstream's "Force TCP mode", `bTCPCompat`).
+///
+/// Exhaustive on purpose: a new mode needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportMode {
     /// Start on UDP, fall back to the tunnel when UDP stops working, return when it works again.
@@ -163,6 +165,8 @@ pub enum TransportMode {
 }
 
 /// Where the next outgoing voice packet goes.
+///
+/// Exhaustive on purpose: a new route needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceRoute {
     /// Encrypted, over the UDP socket
@@ -204,7 +208,9 @@ pub struct PingPlan {
     pub tunnel: bool,
 }
 
-/// The state a UI shows. Exhaustive: a new state must be handled.
+/// The state a UI shows.
+///
+/// Exhaustive on purpose: a new state needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportState {
     /// Voice goes over UDP.
@@ -234,6 +240,8 @@ pub enum FallbackCause {
 }
 
 /// A transition the consumer acts on. Exhaustive: a new transition must be handled.
+///
+/// Exhaustive on purpose: a new kind of transport change needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportChange {
     /// Voice moved to the tunnel. A client that plays incoming voice sends one tunnelled ping now

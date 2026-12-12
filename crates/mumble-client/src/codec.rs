@@ -27,6 +27,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// Mirrors `Opus::Encoder::Preset` (`Opus.hpp:74`), minus the fork's `Unknown` sentinel: `opus::
 /// Application::from_raw` already models "the underlying CTL returned something unrecognized" as an
 /// `Err`, which is a cleaner fit for `preset()`'s getter than storing a fake enum variant for it.
+///
+/// Exhaustive on purpose: a new preset needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     Voip,
@@ -55,6 +57,8 @@ impl Preset {
 /// Mirrors `Encoder::setBitrate(uint32_t)`'s three cases (`Opus.cpp:241-252`: `0` → auto, `UINT32_MAX`
 /// → max, else a literal value) as a proper enum instead of two overloaded sentinel values — an
 /// idiomatic-Rust improvement §10 explicitly invites ("this is a redesign, not a translation").
+///
+/// Exhaustive on purpose: a new way to set the bitrate needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bitrate {
     Bits(i32),
@@ -83,6 +87,7 @@ impl Bitrate {
 /// Failure category of a libopus call, mirroring libopus's error codes without exposing the
 /// binding crate's own types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OpusErrorKind {
     /// One or more invalid or out-of-range arguments.
     BadArg,
@@ -118,6 +123,7 @@ impl OpusErrorKind {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OpusError {
     /// `channels` was neither 1 (mono) nor 2 (stereo).
     InvalidChannelCount(u8),

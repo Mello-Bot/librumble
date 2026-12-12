@@ -90,6 +90,8 @@ pub type Error = MessageError;
 
 /// One item from the ongoing per-connection event stream (§10's `Event` sketch, minus the
 /// `Opened`/`Failed` variants — see the module docs).
+///
+/// Exhaustive on purpose: a new kind of connection event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A decoded control-channel message (`message::Message` — reused directly rather than
@@ -215,6 +217,7 @@ fn frame_too_large(e: PayloadTooLarge) -> SendError {
 /// message was refused before anything was encoded or written, so the connection carries on exactly as
 /// before and the caller may report the rejection and continue.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SendError {
     /// Refused before anything was written: the message is over a limit the server announced, or its
     /// encoded payload is above the protocol maximum. The connection is intact and fully usable. Not

@@ -180,6 +180,7 @@ pub struct Frame {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FramingError {
     Io(std::io::Error),
     /// The payload length announced in an incoming header exceeds the frame limit, or an outgoing

@@ -37,6 +37,7 @@ pub const MAX_PLAINTEXT_LEN: usize = 1020;
 pub const MAX_PACKET_LEN: usize = MAX_PLAINTEXT_LEN + WIRE_HEADER_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EncryptError {
     /// `plaintext.len() > MAX_PLAINTEXT_LEN` (`User.cpp:179`).
     PlaintextTooLarge,
@@ -57,6 +58,7 @@ impl std::fmt::Display for EncryptError {
 impl std::error::Error for EncryptError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DecryptError {
     /// Fewer than [`WIRE_HEADER_LEN`] bytes (`User.cpp:78-80`).
     TooShort,

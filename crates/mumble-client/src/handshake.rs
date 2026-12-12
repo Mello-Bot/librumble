@@ -216,6 +216,7 @@ impl std::fmt::Debug for HandshakeOutcome {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HandshakeError {
     Message(MessageError),
     /// The server sent `Reject` instead of completing the handshake (§6.2). Purely presentational

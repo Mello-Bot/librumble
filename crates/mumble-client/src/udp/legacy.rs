@@ -326,6 +326,8 @@ impl VarintWriter {
 // ---------------------------------------------------------------------------------------------
 
 /// The legacy voice/ping codec tag occupying the top 3 bits of a legacy UDP payload's first byte.
+///
+/// Exhaustive on purpose: the legacy type tag is a closed set of the protocol; a new one needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LegacyType {
@@ -383,6 +385,8 @@ pub fn legacy_target_or_context(first_byte: u8) -> u8 {
 /// byte-swap at all — like `VarintReader::read_f32`'s float field, this is raw host-memory order,
 /// unconverted. Hardcoded little-endian here for the same reason (every realistic Mumble deployment
 /// runs little-endian hardware) — resolves PORTING.md §5.2's other "⚠️ TO VERIFY" point.
+///
+/// Exhaustive on purpose: a new kind of legacy ping needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyPing {
     /// The 12-byte short form accepted by `isPlainPing` (`versionBlob` + `timestamp` only; `sessions`/
@@ -454,6 +458,8 @@ pub fn encode_legacy_ping(ping: &LegacyPing) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------
 
 /// The four legacy voice codecs (`LegacyType` minus `Ping`).
+///
+/// Exhaustive on purpose: a new codec needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyVoiceCodec {
     CeltAlpha,
@@ -490,6 +496,7 @@ pub struct LegacyVoiceHeader {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LegacyVoiceError {
     Empty,
     UnknownType(UnknownLegacyType),

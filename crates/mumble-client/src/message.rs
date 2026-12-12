@@ -24,6 +24,8 @@ use crate::tcp::{self, Frame, FramingError, MessageType, PayloadTooLarge};
 ///
 /// `Debug` redacts the secrets carried by `Authenticate` (password, tokens) and `CryptSetup` (voice
 /// key and nonces); every other variant prints its payload.
+///
+/// Exhaustive on purpose: the protocol catalog: a message type that the protocol adds is a new variant that every consumer must handle (unknown ids already arrive as `Other(Frame)`), so the compiler shows each `match` that needs an arm.
 #[derive(Clone, PartialEq)]
 pub enum Message {
     Version(mumble_proto::tcp::Version),
@@ -114,6 +116,7 @@ impl std::fmt::Debug for Message {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MessageError {
     Framing(FramingError),
     Decode(prost::DecodeError),

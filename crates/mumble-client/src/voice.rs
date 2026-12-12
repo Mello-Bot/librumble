@@ -143,6 +143,8 @@ pub const MAX_UDP_PACKET_SIZE: usize = 1024;
 pub const MAX_OPUS_PAYLOAD: usize = 960;
 
 /// §5.1's two UDP wire formats, resolved once per session (see module docs for why not per-packet).
+///
+/// Exhaustive on purpose: a new wire format needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireFormat {
     /// ≥ Mumble 1.5: `MumbleUDP.proto`'s `Audio`/`Ping`, §5.1's `udp::NetHeader`-tagged format.
@@ -187,6 +189,8 @@ pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> W
 /// possible. This type is the library's own copy; the `CryptSetup` message it was classified from, and its
 /// frame in the transport buffers, are the caller's and the transport's to wipe (see
 /// [`HandshakeOutcome::crypt_setup`](crate::handshake::HandshakeOutcome::crypt_setup)).
+///
+/// Exhaustive on purpose: the three shapes are those of upstream's handler; a new shape needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CryptSetupUpdate {
     /// `key` + `client_nonce` + `server_nonce` all present: the *only* point the OCB2 key is ever set
@@ -347,6 +351,7 @@ pub fn build_decrypt_iv_reply(crypt: &VoiceCryptState) -> mumble_proto::tcp::Cry
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum VoiceSessionError {
     Decrypt(DecryptError),
     Encrypt(EncryptError),
@@ -447,6 +452,8 @@ impl DecodeChannels {
 
 /// One received voice-channel event after OCB2 decryption and wire-format dispatch, **without** the Opus
 /// decode: the payload of [`VoiceSession::decode_packet_raw`].
+///
+/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawVoiceEvent {
     /// An audio frame with its still-encoded Opus payload.
@@ -481,6 +488,8 @@ pub enum RawVoiceEvent {
 }
 
 /// One received voice-channel event, after OCB2 decryption and full wire-format dispatch.
+///
+/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceEvent {
     Audio {
@@ -522,6 +531,8 @@ pub const MAX_FRAME_SAMPLES_PER_CHANNEL: usize = MAX_OPUS_FRAME_SAMPLES;
 /// One received voice-channel event whose PCM went into the caller's buffer: the result of
 /// [`VoiceSession::decode_packet_into`] and [`VoiceSession::decode_tunnel_packet_into`], with the
 /// same variants as [`VoiceEvent`].
+///
+/// Exhaustive on purpose: a new kind of decoded voice needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedVoice {
     /// An audio frame; its PCM was appended to the caller's buffer.
@@ -559,6 +570,8 @@ pub enum DecodedVoice {
 /// [`RawVoiceEvent`] with the Opus payload borrowed instead of owned: the result of
 /// [`VoiceSession::decode_packet_raw_ref`] (borrowing the session's plaintext buffer) and
 /// [`VoiceSession::decode_tunnel_packet_raw_ref`] (borrowing the caller's payload).
+///
+/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawVoiceEventRef<'a> {
     /// An audio frame with its still-encoded Opus payload.
