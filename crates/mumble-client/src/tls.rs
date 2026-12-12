@@ -24,6 +24,8 @@
 //! - [`pin_or_pkix_server_certificate`]: the official client's rule, "valid, or pinned": a certificate whose
 //!   chain validates against roots the application supplies is accepted without a pin, so a public server that
 //!   renews its certificate needs no new pin; a self-signed one falls back to the pins;
+//! - [`refuse_server_certificate`]: a config that refuses every certificate, so that a client with no pin and no
+//!   roots can show the presented one to a person before anything is sent;
 //! - [`peer_pin`] and [`CertificatePinMismatch`]: the pin of the certificate the server presented, read after a
 //!   handshake of an accept-any config or taken from a refusal ([`pin_mismatch`],
 //!   [`ConnectError::pin_mismatch`](crate::connect::ConnectError::pin_mismatch)).
@@ -449,7 +451,8 @@ impl fmt::Display for NoPins {
 impl std::error::Error for NoPins {}
 
 /// The refusal of a pinned config: the leaf certificate the server presented matched no pin (and, for a config
-/// made by [`pin_or_pkix_server_certificate`], did not validate either). It travels
+/// made by [`pin_or_pkix_server_certificate`], did not validate either), or the config was made by
+/// [`refuse_server_certificate`], which trusts nothing. It travels
 /// inside the TLS error ([`pin_mismatch`], [`ConnectError::pin_mismatch`](crate::connect::ConnectError::pin_mismatch)),
 /// so an application can show the presented certificate and its pin (a prompt of a client with a user) or
 /// record them (a bot) with no second connection.
@@ -475,7 +478,7 @@ impl CertificatePinMismatch {
         CertificatePin::of(&self.presented, algorithm)
     }
 
-    /// The pins the config was given.
+    /// The pins the config was given; empty for a config made by [`refuse_server_certificate`].
     pub fn expected(&self) -> &[CertificatePin] {
         &self.expected
     }
@@ -489,6 +492,9 @@ impl CertificatePinMismatch {
 
 impl fmt::Display for CertificatePinMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.expected.is_empty() && self.pkix.is_none() {
+            return f.write_str("the server certificate was refused because no certificate is trusted yet");
+        }
         write!(f, "the server certificate matches none of the {} pinned certificates", self.expected.len())?;
         match &self.pkix {
             Some(reason) => write!(f, " and does not validate: {reason}"),
@@ -629,6 +635,25 @@ pub fn pin_server_certificate(config: &mut ClientConfig, pins: Vec<CertificatePi
     let provider = Arc::clone(config.crypto_provider());
     config.dangerous().set_certificate_verifier(Arc::new(PinnedServerCert { provider, pins: pins.into(), pkix: None }));
     Ok(())
+}
+
+/// Makes `config` refuse every server certificate, and report the presented one in the refusal: the TLS handshake
+/// fails with a [`CertificatePinMismatch`] whose [`expected`](CertificatePinMismatch::expected) is empty and whose
+/// [`pkix_error`](CertificatePinMismatch::pkix_error) is `None`. A client that knows no pin for a server and has no
+/// roots uses it to show the certificate to a person before anything is sent: no Mumble message, no password and
+/// no client certificate leave the client, unlike a first use with [`client_config`]'s accept-any verifier, which
+/// completes the handshake. After the person accepts, the next attempt passes the presented pin to
+/// [`pin_server_certificate`].
+///
+/// Replaces whatever server verifier `config` had, as [`pin_server_certificate`] does; the handshake signature
+/// check of the other configs is never reached, since every certificate is refused first.
+pub fn refuse_server_certificate(config: &mut ClientConfig) {
+    let provider = Arc::clone(config.crypto_provider());
+    config.dangerous().set_certificate_verifier(Arc::new(PinnedServerCert {
+        provider,
+        pins: Arc::from(Vec::<CertificatePin>::new()),
+        pkix: None,
+    }));
 }
 
 /// "PKIX valid, or pinned", the official client's rule: makes `config` accept a server whose leaf certificate
@@ -1062,6 +1087,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusing_config_refuses_the_server_and_reports_its_certificate() {
+        let mut config = client_config();
+        refuse_server_certificate(&mut config);
+        let (client, server_done) = connect_to(config, test_server_config()).await;
+        let error = client.expect_err("every certificate is refused");
+        assert!(!server_done, "the server's handshake does not complete, so no Mumble frame can follow");
+        let mismatch = pin_mismatch(&error).expect("the refusal carries the presented certificate");
+        assert_eq!(mismatch.presented_certificate().as_ref(), TEST_CERT_DER);
+        assert_eq!(mismatch.presented_pin(PinAlgorithm::Sha256), right_pin());
+        assert!(mismatch.expected().is_empty());
+        assert!(mismatch.pkix_error().is_none());
+        assert_eq!(mismatch.to_string(), "the server certificate was refused because no certificate is trusted yet");
+        // The presented pin is what the next attempt pins.
+        let (client, _) =
+            connect_to(pinned(vec![mismatch.presented_pin(PinAlgorithm::Sha256)]), test_server_config()).await;
+        client.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusing_config_replaces_a_pinned_verifier() {
+        let mut config = pinned(vec![right_pin()]);
+        refuse_server_certificate(&mut config);
+        let (client, _) = connect_to(config, test_server_config()).await;
+        assert!(pin_mismatch(&client.unwrap_err()).is_some_and(|mismatch| mismatch.expected().is_empty()));
+    }
+
+    #[tokio::test]
     async fn pins_work_with_a_client_certificate() {
         let key = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER.to_vec()));
         let with_pins = |pins| {
@@ -1179,7 +1231,7 @@ mod tests {
 
     #[test]
     fn a_verifier_without_pins_accepts_nothing() {
-        // Unreachable through `pin_server_certificate`, which refuses an empty list; the verifier is safe on its own.
+        // `pin_server_certificate` refuses an empty list; `refuse_server_certificate` builds this verifier on purpose.
         let verifier = PinnedServerCert {
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             pins: Arc::from(Vec::<CertificatePin>::new()),
