@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use bytes::BytesMut;
 use mumble_client::codec::{self, Bitrate, Decoder, Encoder, Preset};
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto;
 use mumble_client::udp;
 use mumble_client::voice::{VoiceSession, MAX_FRAME_SAMPLES_PER_CHANNEL};
@@ -31,18 +32,18 @@ fn nonce(epoch: u8) -> [u8; 16] {
 }
 
 fn encoder() -> Encoder {
-    let mut encoder = Encoder::new(1, codec::SAMPLE_RATE, Preset::Voip).unwrap();
+    let mut encoder = Encoder::new(codec::Channels::Mono, codec::SAMPLE_RATE, Preset::Voip).unwrap();
     encoder.set_bitrate(Bitrate::Bits(40_000)).unwrap();
     encoder
 }
 
 /// A client session and the server's side of its crypto.
 fn rig() -> (VoiceSession, VoiceCryptState) {
-    let setup = mumble_proto::tcp::CryptSetup {
+    let setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
         key: Some(KEY.to_vec()),
         client_nonce: Some(nonce(1).to_vec()),
         server_nonce: Some(nonce(2).to_vec()),
-    };
+    });
     let version = mumble_proto::tcp::Version {
         version_v2: Some((1u64 << 48) | (5u64 << 32) | (735u64 << 16)),
         ..Default::default()
@@ -116,7 +117,7 @@ fn main() {
     row(
         "opus decode alone",
         measure(
-            || (Decoder::new(1, codec::SAMPLE_RATE).unwrap(), vec![0i16; 5760]),
+            || (Decoder::new(codec::Channels::Mono, codec::SAMPLE_RATE).unwrap(), vec![0i16; 5760]),
             |(d, out), _| {
                 black_box(d.decode_i16(black_box(&opus), out, false).unwrap());
             },

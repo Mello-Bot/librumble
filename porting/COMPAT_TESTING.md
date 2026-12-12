@@ -1,5 +1,8 @@
 # Compatibility testing against a real Mumble server
 
+> Names used below that WP-L07 removed: `handshake::perform_handshake` (use `Connection::from_stream`) and
+> `udp::UdpFallbackPolicy` (use `transport::TransportPolicy`). The phase records keep the names of their time.
+
 ## Status
 **Phase 1 done and verified live (2026-07-25).** `crates/mumble-client/examples/live_compat.rs`
 exists and has been run successfully against a real Mumble 1.5 test server: TLS handshake completed

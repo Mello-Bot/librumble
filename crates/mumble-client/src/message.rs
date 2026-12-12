@@ -13,9 +13,10 @@
 //! `UdpTunnel` is the one entry that deliberately does **not** follow the same
 //! decode-via-`prost::Message` pattern as everything else — see its variant doc for why.
 
-use bytes::{BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::lenient;
 use crate::tcp::{self, Frame, FramingError, MessageType, PayloadTooLarge};
@@ -24,6 +25,18 @@ use crate::tcp::{self, Frame, FramingError, MessageType, PayloadTooLarge};
 ///
 /// `Debug` redacts the secrets carried by `Authenticate` (password, tokens) and `CryptSetup` (voice
 /// key and nonces); every other variant prints its payload.
+///
+/// Exhaustive on purpose: this is the protocol catalog, and a message type that the protocol adds is a new
+/// variant that
+/// every consumer must handle (unknown ids already arrive as `Other(Frame)`), so the compiler shows each `match`
+/// that needs an arm.
+///
+/// # Generated types
+///
+/// The payloads are the generated `mumble_proto` types (the protocol, locked to this crate's version), except where
+/// the library adds meaning or where a value that a client receives carries a secret: [`SecretCryptSetup`] here.
+/// One written exception is `Authenticate`: a decoded one keeps the password and the tokens in plain strings, because
+/// only a server receives it and this is a client library.
 #[derive(Clone, PartialEq)]
 pub enum Message {
     Version(mumble_proto::tcp::Version),
@@ -50,10 +63,9 @@ pub enum Message {
     PermissionDenied(mumble_proto::tcp::PermissionDenied),
     Acl(mumble_proto::tcp::Acl),
     QueryUsers(mumble_proto::tcp::QueryUsers),
-    /// Carries the voice key when it has one: wipe it once applied (`crypt_setup.zeroize()`;
-    /// [`zeroize::Zeroize`] is implemented for `CryptSetup`). The enum has no `Drop`, which would stop a
-    /// `match` moving a payload out.
-    CryptSetup(mumble_proto::tcp::CryptSetup),
+    /// Carries the voice key when it has one. The payload wipes itself when dropped (see [`SecretCryptSetup`]);
+    /// the enum has no `Drop`, which would stop a `match` moving a payload out.
+    CryptSetup(SecretCryptSetup),
     ContextActionModify(mumble_proto::tcp::ContextActionModify),
     ContextAction(mumble_proto::tcp::ContextAction),
     UserList(mumble_proto::tcp::UserList),
@@ -113,7 +125,88 @@ impl std::fmt::Debug for Message {
     }
 }
 
+/// A `CryptSetup` message received from the server: the OCB2 key and nonces, or a nonce resync.
+///
+/// The generated message lives inside a [`Zeroizing`] wrapper, so it is wiped when dropped (and each clone on its
+/// own drop) without a hand-written `Drop`: a later edit cannot delete the wiping, and the field's type is asserted
+/// to be [`ZeroizeOnDrop`] at compile time. `Debug` prints which fields are present, never their bytes; there is no
+/// `Display`. Equality compares the key material **without** a constant-time guarantee: it exists so that
+/// [`Message`] stays comparable in tests, and no code path of this crate compares keys.
+///
+/// Read the fields through [`key`](Self::key), [`client_nonce`](Self::client_nonce) and
+/// [`server_nonce`](Self::server_nonce), or let [`VoiceSession`](crate::voice::VoiceSession) consume the value. A
+/// server, or a test fake, that sends a `CryptSetup` builds one with `SecretCryptSetup::from(message)` and encodes
+/// [`as_proto`](Self::as_proto).
+///
+/// # What stays unwiped
+///
+/// The copies that this type cannot reach: the plaintext buffers of rustls; the exact-read functions
+/// ([`tcp::read_frame`], [`read_message`]), which are not the client's path and do not wipe; a `bytes` field that
+/// appears twice in one payload (prost frees the first allocation when the second value is longer); stack copies
+/// made by moves of values and by `Copy` arrays; copies a consumer makes itself (`key().to_vec()`,
+/// `as_proto().clone()`); and pages swapped out before a wipe.
+#[derive(Clone, Default, PartialEq)]
+pub struct SecretCryptSetup(Zeroizing<mumble_proto::tcp::CryptSetup>);
+
+// Compile-time proof that the field wipes itself on drop: the assertion stops building if the field's type changes
+// to one that does not.
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<Zeroizing<mumble_proto::tcp::CryptSetup>>();
+};
+
+impl SecretCryptSetup {
+    /// The OCB2 key, when the message carries one.
+    pub fn key(&self) -> Option<&[u8]> {
+        self.0.key.as_deref()
+    }
+
+    /// The client nonce (the server's view of the client's encrypt IV), when present.
+    pub fn client_nonce(&self) -> Option<&[u8]> {
+        self.0.client_nonce.as_deref()
+    }
+
+    /// The server nonce (the client's decrypt IV), when present.
+    pub fn server_nonce(&self) -> Option<&[u8]> {
+        self.0.server_nonce.as_deref()
+    }
+
+    /// The generated message, borrowed: for a peer that sends one (a server, a test fake) through [`write_message`]
+    /// or an encoder. A clone of it is a plain prost value that does not wipe itself.
+    pub fn as_proto(&self) -> &mumble_proto::tcp::CryptSetup {
+        &self.0
+    }
+}
+
+impl From<mumble_proto::tcp::CryptSetup> for SecretCryptSetup {
+    /// Moves the message into the wiping wrapper; nothing is copied.
+    fn from(message: mumble_proto::tcp::CryptSetup) -> Self {
+        Self(Zeroizing::new(message))
+    }
+}
+
+impl Zeroize for SecretCryptSetup {
+    /// Overwrites the key and nonces in place and leaves the fields absent.
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretCryptSetup {}
+
+impl std::fmt::Debug for SecretCryptSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let presence = |field: Option<&[u8]>| if field.is_some() { "present" } else { "absent" };
+        f.debug_struct("SecretCryptSetup")
+            .field("key", &format_args!("{}", presence(self.key())))
+            .field("client_nonce", &format_args!("{}", presence(self.client_nonce())))
+            .field("server_nonce", &format_args!("{}", presence(self.server_nonce())))
+            .finish()
+    }
+}
+
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MessageError {
     Framing(FramingError),
     Decode(prost::DecodeError),
@@ -151,7 +244,9 @@ impl From<prost::DecodeError> for MessageError {
 
 /// Reads and decodes exactly one message.
 ///
-/// Reads through [`tcp::read_frame`], so it carries the same limit and is not cancel-safe.
+/// Reads through [`tcp::read_frame`], so it carries the same limit, is not cancel-safe and does not wipe what it
+/// reads. It is for a peer that hands the stream on, a server, or a test fake; a client reads through
+/// [`Connection`](crate::connection::Connection).
 pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Message, MessageError> {
     decode_frame(tcp::read_frame(reader).await?)
 }
@@ -211,7 +306,12 @@ fn decode_typed(message_type: MessageType, payload: &[u8]) -> Result<Message, pr
         MessageType::PermissionDenied => Message::PermissionDenied(t::PermissionDenied::decode(payload)?),
         MessageType::Acl => Message::Acl(t::Acl::decode(payload)?),
         MessageType::QueryUsers => Message::QueryUsers(t::QueryUsers::decode(payload)?),
-        MessageType::CryptSetup => Message::CryptSetup(t::CryptSetup::decode(payload)?),
+        MessageType::CryptSetup => {
+            // Decoded straight into the wiping wrapper: a payload that fails half-way is wiped as well.
+            let mut target = Zeroizing::new(t::CryptSetup::default());
+            target.merge(WipingSlice(payload))?;
+            Message::CryptSetup(SecretCryptSetup(target))
+        }
         MessageType::ContextActionModify => Message::ContextActionModify(t::ContextActionModify::decode(payload)?),
         MessageType::ContextAction => Message::ContextAction(t::ContextAction::decode(payload)?),
         MessageType::UserList => Message::UserList(t::UserList::decode(payload)?),
@@ -226,6 +326,36 @@ fn decode_typed(message_type: MessageType, payload: &[u8]) -> Result<Message, pr
             Message::PluginDataTransmission(t::PluginDataTransmission::decode(payload)?)
         }
     })
+}
+
+/// A slice read for a message that carries secrets: it behaves as the slice does, except that `copy_to_bytes` copies
+/// into a buffer that wipes itself when its last handle drops.
+///
+/// prost reads a `bytes` field with `copy_to_bytes` and copies the result into the field's `Vec`. For a slice that
+/// intermediate is an ordinary `Bytes` that frees its copy of the field unwiped.
+struct WipingSlice<'a>(&'a [u8]);
+
+impl Buf for WipingSlice<'_> {
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.0
+    }
+
+    fn advance(&mut self, count: usize) {
+        // The `Buf` contract panics past the end; prost never asks for more than `remaining`, so saturate.
+        self.0 = self.0.get(count..).unwrap_or_default();
+    }
+
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        let len = len.min(self.0.len());
+        let mut copy = Zeroizing::new(Vec::with_capacity(len));
+        copy.extend_from_slice(&self.0[..len]);
+        self.advance(len);
+        Bytes::from_owner(copy)
+    }
 }
 
 /// Appends one frame (header, then `message` encoded in place) to `out`.
@@ -266,6 +396,9 @@ pub(crate) fn encode_raw_frame_into<B: BufMut>(
 }
 
 /// Encodes `message` and writes it as one frame tagged `message_type`.
+///
+/// For a peer that hands the stream on, a server, or a test fake; a client sends through
+/// [`Connection`](crate::connection::Connection). It encodes into an ordinary buffer that is not wiped.
 pub async fn write_message<W: AsyncWrite + Unpin, M: prost::Message>(
     writer: &mut W,
     message_type: MessageType,
@@ -404,6 +537,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crypt_setup_round_trips_into_the_secret_type() {
+        let sent = mumble_proto::tcp::CryptSetup {
+            key: Some(vec![1; 16]),
+            client_nonce: Some(vec![2; 16]),
+            server_nonce: Some(vec![3; 16]),
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        write_message(&mut buf, MessageType::CryptSetup, &sent).await.unwrap();
+
+        let mut cursor: &[u8] = &buf;
+        let received = read_message(&mut cursor).await.unwrap();
+
+        assert_eq!(received, Message::CryptSetup(SecretCryptSetup::from(sent)));
+    }
+
+    #[test]
+    fn a_malformed_crypt_setup_is_not_repaired() {
+        // Field 1 (`key`) is a `bytes` field: a varint where the length-delimited value belongs is the wrong wire
+        // type. The C++ runtime keeps such a field as unknown and the repair would drop it; for a `CryptSetup` there
+        // is no repair at all, because it would rebuild key material in buffers that are never wiped.
+        let wrong_wire_type = [0x08, 0x05];
+        let frame = |type_id: u16, payload: &[u8]| Frame { type_id, payload: Bytes::copy_from_slice(payload) };
+
+        assert!(matches!(
+            decode_frame(frame(MessageType::CryptSetup.into(), &wrong_wire_type)),
+            Err(MessageError::Decode(_))
+        ));
+        // The same defect in a message that can carry another user's text is still repaired: `TextMessage.message`
+        // (field 5, a string) sent as a varint.
+        let text_with_wrong_wire_type = [0x28, 0x05];
+        let (message, repaired) =
+            decode_frame_reporting(frame(MessageType::TextMessage.into(), &text_with_wrong_wire_type)).unwrap();
+        assert!(repaired);
+        assert!(matches!(message, Message::TextMessage(_)));
+    }
+
+    #[tokio::test]
     async fn read_message_surfaces_decode_errors_for_known_types() {
         let mut buf: Vec<u8> = Vec::new();
         // Field-1 varint tag followed by a truncated (continuation-bit-set) varint: not a valid
@@ -418,11 +588,11 @@ mod tests {
 
     #[test]
     fn message_debug_redacts_crypt_setup_and_authenticate() {
-        let crypt = Message::CryptSetup(mumble_proto::tcp::CryptSetup {
+        let crypt = Message::CryptSetup(SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
             key: Some(vec![0xAB; 16]),
             client_nonce: Some(vec![0xCD; 16]),
             server_nonce: Some(vec![0xEF; 16]),
-        });
+        }));
         let shown = format!("{crypt:?}");
         for byte in ["171", "205", "239"] {
             assert!(!shown.contains(byte), "{byte} leaked: {shown}");

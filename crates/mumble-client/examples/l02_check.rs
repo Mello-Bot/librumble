@@ -138,7 +138,10 @@ async fn connect(
         os_version: std::env::consts::ARCH.to_string(),
         ..Default::default()
     };
-    let credentials = Credentials { username: username.to_string(), password, tokens: vec![] };
+    let credentials = match password {
+        Some(password) => Credentials::new(username).with_password(password),
+        None => Credentials::new(username),
+    };
     let options = ConnectionOptions::default().with_client_type(client_type);
     let connected =
         tokio::time::timeout(STEP, Connection::from_stream_with_options(stream, &info, &credentials, options))
@@ -147,7 +150,9 @@ async fn connect(
 }
 
 fn voice_session(outcome: &HandshakeOutcome, channels: u8, bitrate: Bitrate) -> Res<VoiceSession> {
-    let mut encoder = Encoder::new(channels, SAMPLE_RATE, Preset::Audio)?;
+    let layout =
+        if channels == 2 { mumble_client::codec::Channels::Stereo } else { mumble_client::codec::Channels::Mono };
+    let mut encoder = Encoder::new(layout, SAMPLE_RATE, Preset::Audio)?;
     encoder.set_bitrate(bitrate)?;
     let crypt = outcome.crypt_setup.as_ref().ok_or("handshake produced no CryptSetup")?;
     Ok(VoiceSession::new(crypt, outcome.server_version.as_ref(), encoder)?)

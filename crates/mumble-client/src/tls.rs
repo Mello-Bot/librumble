@@ -201,7 +201,7 @@ pub fn client_config_with_client_auth(
 }
 
 /// Performs the TLS handshake over an already-TCP-connected stream. Generic over the transport for
-/// the same reason as `tcp::read_frame`/`handshake::perform_handshake` (DEV-6/DEV-8): testable without
+/// the same reason as `tcp::read_frame`/`Connection::from_stream` (DEV-6/DEV-8): testable without
 /// real sockets, and exactly what a `tokio::net::TcpStream` satisfies unchanged.
 pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
     stream: IO,
@@ -705,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn handshake_runs_over_a_tls_stream() {
         // Re-runs STEP_3's handshake state machine (§6.1) over a TLS-wrapped connection, proving
-        // `handshake::perform_handshake`'s `AsyncRead + AsyncWrite` bound is satisfied by
+        // `Connection::from_stream`'s `AsyncRead + AsyncWrite` bound is satisfied by
         // `tokio_rustls::client::TlsStream` unchanged, per PORTING.md §12 step 4's acceptance note.
         let (client_io, server_io) = tokio::io::duplex(8192);
 
@@ -728,12 +728,12 @@ mod tests {
         });
 
         let server_name = ServerName::try_from("librumble-test.invalid").unwrap();
-        let mut client_tls = connect(client_io, server_name).await.unwrap();
+        let client_tls = connect(client_io, server_name).await.unwrap();
 
-        let outcome = handshake::perform_handshake(
-            &mut client_tls,
+        let (_connection, outcome) = crate::connection::Connection::from_stream(
+            client_tls,
             &handshake::ClientInfo::default(),
-            &handshake::Credentials { username: "librumble-test".into(), password: None, tokens: vec![] },
+            &handshake::Credentials::new("librumble-test"),
         )
         .await
         .unwrap();
@@ -1446,7 +1446,7 @@ mod tests {
         let (connection, outcome) = crate::connection::Connection::from_stream(
             client_tls,
             &handshake::ClientInfo::default(),
-            &handshake::Credentials { username: "librumble-test".into(), password: None, tokens: vec![] },
+            &handshake::Credentials::new("librumble-test"),
         )
         .await
         .unwrap();

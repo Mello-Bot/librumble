@@ -70,7 +70,7 @@ async fn keepalive_loop(until_dead: bool) -> Res<bool> {
     let timeouts = Timeouts::default();
     let (stream, reached) = connect_host(&host, port, Arc::new(tls::client_config()), &timeouts).await?;
     println!("connected to {reached}");
-    let credentials = Credentials { username: "l03-check".to_string(), password: None, tokens: vec![] };
+    let credentials = Credentials::new("l03-check");
     let (mut connection, outcome) =
         Connection::establish(stream, &client_info(), &credentials, ConnectionOptions::default(), &timeouts).await?;
     println!("session {}", outcome.session);

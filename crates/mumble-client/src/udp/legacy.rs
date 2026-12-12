@@ -19,18 +19,32 @@ use bytes::Bytes;
 // PacketDataStream-equivalent varint codec (§5.2)
 // ---------------------------------------------------------------------------------------------
 
-/// The buffer ran out of bytes before a read could complete, or [`VarintReader::read_u64`] met a varint that
-/// nests the `0xF8` negation marker more than 8 times (upstream reports both through one validity flag).
+/// Why a [`VarintReader`] read failed.
+///
+/// Upstream reports both reasons through the one validity flag of its stream; they are told apart here because a
+/// caller can act on the difference (a short buffer may be a truncated datagram, a ninth marker never is).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnexpectedEof;
+#[non_exhaustive]
+pub enum VarintError {
+    /// The buffer ended inside the field.
+    UnexpectedEof,
+    /// The value nests the `0xF8` negation marker more than 8 times (upstream refuses a ninth,
+    /// `PacketDataStream.h:247`).
+    TooManyNegationMarkers,
+}
 
-impl std::fmt::Display for UnexpectedEof {
+impl std::fmt::Display for VarintError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unexpected end of buffer while decoding a PacketDataStream field")
+        match self {
+            VarintError::UnexpectedEof => write!(f, "unexpected end of buffer while decoding a PacketDataStream field"),
+            VarintError::TooManyNegationMarkers => {
+                write!(f, "a PacketDataStream varint nests more than {MAX_NEGATION_MARKERS} negation markers")
+            }
+        }
     }
 }
 
-impl std::error::Error for UnexpectedEof {}
+impl std::error::Error for VarintError {}
 
 /// Appends `value`'s `PacketDataStream` varint encoding to `out` (`libmumble/include/mumble/
 /// PacketDataStream.hpp:44-98`).
@@ -97,22 +111,22 @@ impl<'a> VarintReader<'a> {
         self.buf.len() - self.pos
     }
 
-    fn next_byte(&mut self) -> Result<u64, UnexpectedEof> {
-        let b = *self.buf.get(self.pos).ok_or(UnexpectedEof)?;
+    fn next_byte(&mut self) -> Result<u64, VarintError> {
+        let b = *self.buf.get(self.pos).ok_or(VarintError::UnexpectedEof)?;
         self.pos += 1;
         Ok(b as u64)
     }
 
     /// Reads one raw (non-varint) byte. Used for fixed-width fields embedded alongside varint-encoded
     /// ones, e.g. legacy voice frame TOC bytes (§5.2).
-    pub fn read_raw_u8(&mut self) -> Result<u8, UnexpectedEof> {
+    pub fn read_raw_u8(&mut self) -> Result<u8, VarintError> {
         self.next_byte().map(|b| b as u8)
     }
 
     /// Reads `len` raw bytes verbatim (no varint decoding).
-    pub fn read_raw_bytes(&mut self, len: usize) -> Result<&'a [u8], UnexpectedEof> {
+    pub fn read_raw_bytes(&mut self, len: usize) -> Result<&'a [u8], VarintError> {
         if len > self.remaining() {
-            return Err(UnexpectedEof);
+            return Err(VarintError::UnexpectedEof);
         }
         let start = self.pos;
         self.pos += len;
@@ -130,10 +144,9 @@ impl<'a> VarintReader<'a> {
     ///
     /// # Errors
     ///
-    /// [`UnexpectedEof`] when the buffer ends inside the value, **or** when the value nests the
-    /// negation marker more than 8 times: upstream reports both through the one validity flag of its
-    /// stream, and a distinct error would change this public signature.
-    pub fn read_u64(&mut self) -> Result<u64, UnexpectedEof> {
+    /// [`VarintError::UnexpectedEof`] when the buffer ends inside the value,
+    /// [`VarintError::TooManyNegationMarkers`] when the value nests the negation marker more than 8 times.
+    pub fn read_u64(&mut self) -> Result<u64, VarintError> {
         let mut markers = 0u32;
         loop {
             let first = self.next_byte()?;
@@ -143,14 +156,14 @@ impl<'a> VarintReader<'a> {
                 return Ok(if markers % 2 == 1 { !value } else { value });
             }
             if markers == MAX_NEGATION_MARKERS {
-                return Err(UnexpectedEof);
+                return Err(VarintError::TooManyNegationMarkers);
             }
             markers += 1;
         }
     }
 
     /// Decodes the varint whose first byte is `first` and that is not a `0xF8` negation marker.
-    fn read_plain(&mut self, first: u64) -> Result<u64, UnexpectedEof> {
+    fn read_plain(&mut self, first: u64) -> Result<u64, VarintError> {
         let tmp = first;
         Ok(if (tmp & 0x80) == 0x00 {
             tmp & 0x7F
@@ -183,37 +196,37 @@ impl<'a> VarintReader<'a> {
         })
     }
 
-    pub fn read_i64(&mut self) -> Result<i64, UnexpectedEof> {
+    pub fn read_i64(&mut self) -> Result<i64, VarintError> {
         Ok(self.read_u64()? as i64)
     }
 
     /// Matches `operator>>(bool&)`: reads via the `u32`-mapped path (truncating), not a raw `u64 != 0`
     /// check.
-    pub fn read_bool(&mut self) -> Result<bool, UnexpectedEof> {
+    pub fn read_bool(&mut self) -> Result<bool, VarintError> {
         Ok(self.read_u32()? != 0)
     }
 
-    pub fn read_u32(&mut self) -> Result<u32, UnexpectedEof> {
+    pub fn read_u32(&mut self) -> Result<u32, VarintError> {
         Ok(self.read_u64()? as u32)
     }
 
-    pub fn read_u16(&mut self) -> Result<u16, UnexpectedEof> {
+    pub fn read_u16(&mut self) -> Result<u16, VarintError> {
         Ok(self.read_u64()? as u16)
     }
 
-    pub fn read_u8(&mut self) -> Result<u8, UnexpectedEof> {
+    pub fn read_u8(&mut self) -> Result<u8, VarintError> {
         Ok(self.read_u64()? as u8)
     }
 
-    pub fn read_i32(&mut self) -> Result<i32, UnexpectedEof> {
+    pub fn read_i32(&mut self) -> Result<i32, VarintError> {
         Ok(self.read_u64()? as u32 as i32)
     }
 
-    pub fn read_i16(&mut self) -> Result<i16, UnexpectedEof> {
+    pub fn read_i16(&mut self) -> Result<i16, VarintError> {
         Ok(self.read_u64()? as u16 as i16)
     }
 
-    pub fn read_i8(&mut self) -> Result<i8, UnexpectedEof> {
+    pub fn read_i8(&mut self) -> Result<i8, VarintError> {
         Ok(self.read_u64()? as u8 as i8)
     }
 
@@ -223,13 +236,14 @@ impl<'a> VarintReader<'a> {
     /// realistic Mumble deployment runs little-endian hardware, this hardcodes little-endian as the
     /// actual wire-compatible behavior — this resolves PORTING.md §5.2's "⚠️ TO VERIFY" on this exact
     /// point (see STEP_5.md's notes).
-    pub fn read_f32(&mut self) -> Result<f32, UnexpectedEof> {
+    pub fn read_f32(&mut self) -> Result<f32, VarintError> {
         Ok(f32::from_le_bytes(self.read_raw_array::<4>()?))
     }
 
     /// Reads `N` raw bytes as an array, or fails without moving when fewer remain.
-    fn read_raw_array<const N: usize>(&mut self) -> Result<[u8; N], UnexpectedEof> {
-        let (bytes, _) = self.buf.get(self.pos..).and_then(<[u8]>::split_first_chunk::<N>).ok_or(UnexpectedEof)?;
+    fn read_raw_array<const N: usize>(&mut self) -> Result<[u8; N], VarintError> {
+        let (bytes, _) =
+            self.buf.get(self.pos..).and_then(<[u8]>::split_first_chunk::<N>).ok_or(VarintError::UnexpectedEof)?;
         self.pos += N;
         Ok(*bytes)
     }
@@ -237,7 +251,7 @@ impl<'a> VarintReader<'a> {
     /// Varint-compressed via the same `u64` path as any other integer (`operator<<(double)`/
     /// `operator>>(double&)`, `:166-182`, reusing the `u64` path through a union) — unlike `f32`
     /// above, this *is* endian-normalized by `read_u64`/`write_varint`.
-    pub fn read_f64(&mut self) -> Result<f64, UnexpectedEof> {
+    pub fn read_f64(&mut self) -> Result<f64, VarintError> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
@@ -246,7 +260,7 @@ impl<'a> VarintReader<'a> {
     /// size;`), even though `VarintWriter::write_buf` encodes the length as a full-width `u64` on the
     /// write side (`operator<<(BufViewConst)`, `:213-217`) — a real, if practically unreachable except
     /// for multi-gigabyte buffers, asymmetry in the original C++.
-    pub fn read_buf(&mut self) -> Result<&'a [u8], UnexpectedEof> {
+    pub fn read_buf(&mut self) -> Result<&'a [u8], VarintError> {
         let len = self.read_u32()? as usize;
         self.read_raw_bytes(len)
     }
@@ -326,6 +340,9 @@ impl VarintWriter {
 // ---------------------------------------------------------------------------------------------
 
 /// The legacy voice/ping codec tag occupying the top 3 bits of a legacy UDP payload's first byte.
+///
+/// Exhaustive on purpose: the legacy type tag is a closed set of the protocol; a new one needs the consumer to
+/// act, so the compiler shows every `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LegacyType {
@@ -383,6 +400,9 @@ pub fn legacy_target_or_context(first_byte: u8) -> u8 {
 /// byte-swap at all — like `VarintReader::read_f32`'s float field, this is raw host-memory order,
 /// unconverted. Hardcoded little-endian here for the same reason (every realistic Mumble deployment
 /// runs little-endian hardware) — resolves PORTING.md §5.2's other "⚠️ TO VERIFY" point.
+///
+/// Exhaustive on purpose: a new kind of legacy ping needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyPing {
     /// The 12-byte short form accepted by `isPlainPing` (`versionBlob` + `timestamp` only; `sessions`/
@@ -454,6 +474,9 @@ pub fn encode_legacy_ping(ping: &LegacyPing) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------
 
 /// The four legacy voice codecs (`LegacyType` minus `Ping`).
+///
+/// Exhaustive on purpose: a new codec needs the consumer to act, so the compiler shows every `match` that needs a
+/// new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyVoiceCodec {
     CeltAlpha,
@@ -490,17 +513,18 @@ pub struct LegacyVoiceHeader {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LegacyVoiceError {
     Empty,
     UnknownType(UnknownLegacyType),
     /// The type tag was valid but named `Ping`, not one of the four voice codecs.
     NotVoice,
-    Truncated(UnexpectedEof),
+    Varint(VarintError),
 }
 
-impl From<UnexpectedEof> for LegacyVoiceError {
-    fn from(e: UnexpectedEof) -> Self {
-        LegacyVoiceError::Truncated(e)
+impl From<VarintError> for LegacyVoiceError {
+    fn from(e: VarintError) -> Self {
+        LegacyVoiceError::Varint(e)
     }
 }
 
@@ -527,7 +551,7 @@ pub fn parse_legacy_voice_header(data: &[u8]) -> Result<(LegacyVoiceHeader, Vari
 /// `mumble/src/mumble/*.cpp`). Each frame: a 1-byte TOC (low 7 bits = frame length, high bit = "more
 /// frames follow"); a length-0 frame ends the sequence even if the continuation bit happens to be set.
 /// Returns the number of frames walked.
-pub fn skip_celt_or_speex_frames(reader: &mut VarintReader<'_>) -> Result<usize, UnexpectedEof> {
+pub fn skip_celt_or_speex_frames(reader: &mut VarintReader<'_>) -> Result<usize, VarintError> {
     let mut frame_count = 0;
     loop {
         let toc = reader.read_raw_u8()?;
@@ -546,13 +570,13 @@ pub fn skip_celt_or_speex_frames(reader: &mut VarintReader<'_>) -> Result<usize,
 /// (`0x1FFF`) are the payload size and bit 14 (`0x2000`) is the end-of-transmission flag, followed by
 /// exactly that many bytes of Opus data — a single frame per packet, no TOC chain (unlike
 /// CELT/Speex above).
-pub fn parse_opus_frame<'a>(reader: &mut VarintReader<'a>) -> Result<(Bytes, bool), UnexpectedEof> {
+pub fn parse_opus_frame<'a>(reader: &mut VarintReader<'a>) -> Result<(Bytes, bool), VarintError> {
     let (payload, is_last_frame) = parse_opus_frame_ref(reader)?;
     Ok((Bytes::copy_from_slice(payload), is_last_frame))
 }
 
 /// [`parse_opus_frame`] with the payload borrowed from the reader's buffer instead of copied.
-pub(crate) fn parse_opus_frame_ref<'a>(reader: &mut VarintReader<'a>) -> Result<(&'a [u8], bool), UnexpectedEof> {
+pub(crate) fn parse_opus_frame_ref<'a>(reader: &mut VarintReader<'a>) -> Result<(&'a [u8], bool), VarintError> {
     let header = reader.read_u64()?;
     let size = (header & 0x1FFF) as usize;
     let is_last_frame = (header & 0x2000) != 0;
@@ -595,7 +619,34 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-        assert_eq!(outcome, Err(UnexpectedEof));
+        assert_eq!(outcome, Err(VarintError::TooManyNegationMarkers));
+    }
+
+    #[test]
+    fn a_ninth_negation_marker_is_too_many_markers() {
+        let mut bytes = vec![0xF8u8; 9];
+        bytes.push(0x05);
+        assert_eq!(VarintReader::new(&bytes).read_u64(), Err(VarintError::TooManyNegationMarkers));
+        // The header parser reports it as such, not as a short buffer.
+        let mut datagram = vec![(LegacyType::VoiceOpus as u8) << 5];
+        datagram.extend_from_slice(&bytes);
+        assert!(matches!(
+            parse_legacy_voice_header(&datagram),
+            Err(LegacyVoiceError::Varint(VarintError::TooManyNegationMarkers))
+        ));
+    }
+
+    #[test]
+    fn a_short_buffer_is_unexpected_eof() {
+        assert_eq!(VarintReader::new(&[]).read_u64(), Err(VarintError::UnexpectedEof));
+        // Eight markers and then nothing: the markers are within the limit, the buffer is what ends.
+        assert_eq!(VarintReader::new(&[0xF8; 8]).read_u64(), Err(VarintError::UnexpectedEof));
+        assert_eq!(VarintReader::new(&[0x81]).read_u64(), Err(VarintError::UnexpectedEof));
+        let datagram = [(LegacyType::VoiceOpus as u8) << 5];
+        assert!(matches!(
+            parse_legacy_voice_header(&datagram),
+            Err(LegacyVoiceError::Varint(VarintError::UnexpectedEof))
+        ));
     }
 
     #[test]
@@ -612,8 +663,8 @@ mod tests {
         // Up to 8 nested markers (`recursionLevel < 8`), a ninth is refused.
         assert_eq!(nested(8, &[0x05]), Ok(5));
         assert_eq!(nested(7, &[0x05]), Ok(!5u64));
-        assert_eq!(nested(9, &[0x05]), Err(UnexpectedEof));
-        assert_eq!(nested(9, &[]), Err(UnexpectedEof));
+        assert_eq!(nested(9, &[0x05]), Err(VarintError::TooManyNegationMarkers));
+        assert_eq!(nested(9, &[]), Err(VarintError::TooManyNegationMarkers));
         // The marker negates every kind of value that follows, the `0xFC` short case included.
         assert_eq!(read(&[0xFC]), Ok(u64::MAX));
         assert_eq!(read(&[0xF8, 0xFC]), Ok(0));
@@ -621,8 +672,8 @@ mod tests {
         assert_eq!(read(&[0xF8, 0xFD]), Ok(1));
         assert_eq!(read(&[0xF8, 0x80, 0x10]), Ok(!0x10u64));
         // A marker with nothing behind it is the end of the buffer.
-        assert_eq!(read(&[0xF8]), Err(UnexpectedEof));
-        assert_eq!(read(&[]), Err(UnexpectedEof));
+        assert_eq!(read(&[0xF8]), Err(VarintError::UnexpectedEof));
+        assert_eq!(read(&[]), Err(VarintError::UnexpectedEof));
     }
 
     /// The parser as it was written with indexing and `unwrap`, as the oracle of the total version.
@@ -672,10 +723,10 @@ mod tests {
         let mut reader = VarintReader::new(&bytes);
         assert_eq!(reader.read_f32(), Ok(1.5));
         assert_eq!(reader.remaining(), 0);
-        assert_eq!(reader.read_f32(), Err(UnexpectedEof));
+        assert_eq!(reader.read_f32(), Err(VarintError::UnexpectedEof));
         // A short read fails and consumes nothing.
         let mut reader = VarintReader::new(&bytes[..3]);
-        assert_eq!(reader.read_f32(), Err(UnexpectedEof));
+        assert_eq!(reader.read_f32(), Err(VarintError::UnexpectedEof));
         assert_eq!(reader.remaining(), 3);
     }
 
@@ -723,7 +774,7 @@ mod tests {
     fn read_u64_reports_unexpected_eof_on_truncated_input() {
         // A 2-byte-marker prefix (0x80) with no second byte present.
         let mut reader = VarintReader::new(&[0x80]);
-        assert_eq!(reader.read_u64(), Err(UnexpectedEof));
+        assert_eq!(reader.read_u64(), Err(VarintError::UnexpectedEof));
     }
 
     #[test]
@@ -875,7 +926,7 @@ mod tests {
                         assert_eq!(payload.as_ref(), slice);
                         assert_eq!(last, last_ref);
                     }
-                    (Err(UnexpectedEof), Err(UnexpectedEof)) => {}
+                    (Err(a), Err(b)) if a == b => {}
                     (owned, borrowed) => panic!("disagreement on {input:02x?}: {owned:?} vs {borrowed:?}"),
                 }
             }

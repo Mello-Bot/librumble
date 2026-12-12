@@ -1,3 +1,21 @@
+//! A Mumble client library: the TCP/TLS control channel, the handshake, the keep-alive, the OCB2 voice crypto, the
+//! UDP and tunnel voice paths and the Opus codec.
+//!
+//! # Which enums can grow
+//!
+//! An enum whose new variant a consumer can handle generically (an error, a kind) is `#[non_exhaustive]`: a `match`
+//! from outside the crate needs a wildcard arm, and the library can add a variant in a minor release. An enum whose
+//! new variant needs the consumer to act (a protocol message, a kind of voice event, a transport change, a preset)
+//! stays exhaustive and says so in its rustdoc: the compiler then shows every consumer the case it must handle.
+//!
+//! # Generated protocol types
+//!
+//! The protocol messages are the generated [`mumble_proto`] types, re-exported as `mumble_client::mumble_proto`: they
+//! are the protocol, version-locked in the same workspace. The library owns the type, and converts at the module
+//! boundary, only where it adds meaning or where a value that a client receives carries a secret:
+//! `SecretCryptSetup` and `Reject`. One written exception is a decoded
+//! `Message::Authenticate`: only a server receives it, and this crate is a client library.
+
 pub use mumble_proto;
 
 pub mod codec;
@@ -16,6 +34,9 @@ pub mod udp;
 pub mod voice;
 pub mod voice_crypto;
 
+#[cfg(doctest)]
+mod non_exhaustive_doctests;
+
 /// Shared test fixtures used by more than one module's own `#[cfg(test)]` block: the throwaway
 /// `ClientInfo`/`Credentials` pair that drives a handshake, and (with `rustls`) a TLS server with a
 /// self-signed certificate — kept in one place so the copies don't silently drift apart.
@@ -33,7 +54,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn credentials() -> Credentials {
-        Credentials { username: "alice".into(), password: None, tokens: vec![] }
+        Credentials::new("alice")
     }
 
     #[cfg(feature = "rustls")]

@@ -73,7 +73,7 @@ use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::connect::{ConnectError, ConnectStage, Timeouts};
-use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeOutcome};
+use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeLimits, HandshakeOutcome};
 use crate::limits::{LimitExceeded, OutgoingMessage, ServerTextLimits};
 use crate::message::{self, Message, MessageError};
 use crate::ping::{self, PingStats};
@@ -90,6 +90,9 @@ pub type Error = MessageError;
 
 /// One item from the ongoing per-connection event stream (§10's `Event` sketch, minus the
 /// `Opened`/`Failed` variants — see the module docs).
+///
+/// Exhaustive on purpose: a new kind of connection event needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A decoded control-channel message (`message::Message` — reused directly rather than
@@ -128,6 +131,9 @@ pub struct ConnectionOptions {
     pub frame_limit: FrameLimit,
     /// The client type announced in `Authenticate` (default: [`ClientType::Regular`]).
     pub client_type: ClientType,
+    /// The bounds on the state the handshake collects before `ServerSync` (default:
+    /// [`HandshakeLimits::default`]).
+    pub handshake_limits: HandshakeLimits,
 }
 
 impl ConnectionOptions {
@@ -140,6 +146,13 @@ impl ConnectionOptions {
     /// Sets the client type announced to the server in `Authenticate`.
     pub fn with_client_type(mut self, client_type: ClientType) -> Self {
         self.client_type = client_type;
+        self
+    }
+
+    /// Sets the bounds on the state the handshake collects before `ServerSync`; a server that passes one ends the
+    /// handshake with [`HandshakeError::LimitExceeded`].
+    pub fn with_handshake_limits(mut self, limits: HandshakeLimits) -> Self {
+        self.handshake_limits = limits;
         self
     }
 }
@@ -215,6 +228,7 @@ fn frame_too_large(e: PayloadTooLarge) -> SendError {
 /// message was refused before anything was encoded or written, so the connection carries on exactly as
 /// before and the caller may report the rejection and continue.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SendError {
     /// Refused before anything was written: the message is over a limit the server announced, or its
     /// encoded payload is above the protocol maximum. The connection is intact and fully usable. Not
@@ -453,7 +467,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             &mut limits,
             client_info,
             credentials,
-            options.client_type,
+            &options,
             &mut repaired_decodes,
         )
         .await?;
@@ -1007,9 +1021,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let _version = tcp::read_frame(&mut server_io).await.unwrap();
             let auth = tcp::read_frame(&mut server_io).await.unwrap();
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             prost::Message::decode(auth.payload).unwrap()
         });
         Connection::from_stream_with_options(client_io, &client_info(), &credentials(), options).await.unwrap();
@@ -1048,9 +1066,13 @@ mod tests {
             let _auth = tcp::read_frame(&mut server_io).await.unwrap();
             // One repaired message in the handshake, then ServerSync.
             tcp::write_frame(&mut server_io, MessageType::ChannelState.into(), &BAD_CHANNEL_NAME).await.unwrap();
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             server_io
         });
         let (mut connection, outcome) =
@@ -1213,9 +1235,13 @@ mod tests {
         let server = tokio::spawn(async move {
             tcp::read_frame(&mut server_io).await.unwrap(); // Version
             tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             server_io
         });
 
@@ -1239,9 +1265,13 @@ mod tests {
         let server = tokio::spawn(async move {
             tcp::read_frame(&mut server_io).await.unwrap(); // Version
             tcp::read_frame(&mut server_io).await.unwrap(); // Authenticate
-            message::write_message(&mut server_io, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
-                .await
-                .unwrap();
+            message::write_message(
+                &mut server_io,
+                MessageType::ServerSync,
+                &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+            )
+            .await
+            .unwrap();
             server_io
         });
 
@@ -1507,11 +1537,9 @@ mod tests {
             let auth = serve_handshake(&mut server_io, &[]).await;
             (server_io, auth)
         });
-        let credentials = Credentials {
-            username: "alice".into(),
-            password: Some("hunter2-secret".into()),
-            tokens: vec!["token-secret".into()],
-        };
+        let credentials = Credentials::new("alice")
+            .with_password(String::from("hunter2-secret"))
+            .with_token(String::from("token-secret"));
         let (connection, _) = Connection::from_stream(client_io, &client_info(), &credentials).await.unwrap();
         let (_server_io, auth) = server.await.unwrap();
 

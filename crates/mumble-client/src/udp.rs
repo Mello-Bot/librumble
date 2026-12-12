@@ -1,7 +1,6 @@
 //! The current (≥ Mumble 1.5) protobuf UDP voice/ping format (PORTING.md §5.1). The legacy pre-1.5 varint
 //! format (§5.2) lives in `legacy`, gated by the `legacy-udp` feature. When voice goes over UDP and when
-//! through the TCP tunnel is decided by [`crate::transport::TransportPolicy`]; the old truth table
-//! `UdpFallbackPolicy` is deprecated.
+//! through the TCP tunnel is decided by [`crate::transport::TransportPolicy`].
 //!
 //! This format is used both on a real UDP socket (after OCB2 decryption — deferred to STEP 6, §7) and
 //! inside a TCP `UDPTunnel` message's payload (§4.2 ID 1) — both cases carry the exact same
@@ -17,6 +16,12 @@ pub mod legacy;
 
 /// The 1-byte type tag prefixing every protobuf-format UDP payload (§5.1): `0 = Audio`, `1 = Ping`,
 /// matching `MumbleUDP.proto`'s declaration order.
+///
+/// Exhaustive on purpose: a new UDP message kind needs the consumer to act, so the compiler shows every `match`
+/// that needs a new arm.
+///
+/// Exhaustive on purpose: a new UDP message type needs the consumer to act, so the compiler shows every `match`
+/// that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UdpMessageType {
@@ -48,6 +53,7 @@ pub enum UdpMessage {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum UdpDecodeError {
     /// The payload was empty (no type byte to read).
     Empty,
@@ -150,39 +156,6 @@ fn encode_typed<M: prost::Message>(type_id: UdpMessageType, message: &M) -> Byte
     Bytes::from(out)
 }
 
-/// **Deprecated:** a truth table without a rule; use [`crate::transport::TransportPolicy`], which decides when
-/// to fall back and when to return (WP-L05, ADR-0052). Kept unchanged until a later breaking release.
-///
-/// Client-side UDP-vs-TCP-tunnel choice (§5.1, §6.1 point 2): mirrors upstream's
-/// `NetworkConfig::TcpModeEnabled() || !bUdp` (`mumble/src/mumble/ServerHandler.cpp`, around
-/// line 344-346) — the client always *tries* UDP, and falls back to wrapping the outgoing packet in a
-/// TCP `UDPTunnel` message if the user has forced TCP mode, or UDP hasn't been confirmed reachable for
-/// this server yet.
-///
-/// The two transports carry different bytes: a UDP datagram is OCB2-encrypted
-/// (`VoiceSession::encode_audio_frame`), a tunnel payload is the plaintext of this module's format
-/// (`VoiceSession::encode_tunnel_audio_frame_into`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[deprecated(note = "use transport::TransportPolicy")]
-pub struct UdpFallbackPolicy {
-    /// Mirrors `NetworkConfig::TcpModeEnabled()` — the user has forced TCP-tunnel mode.
-    pub tcp_mode_forced: bool,
-    /// Mirrors the per-server cached `bUdp` flag (`database->getUdp(qbaDigest)`) — whether a UDP
-    /// round trip has been confirmed working for this server. §5.1 flags the exact update trigger as
-    /// ⚠️ TO VERIFY ("presumably: receiving a UDP ping reply"); updating this flag is the caller's
-    /// responsibility, not this policy's.
-    pub udp_confirmed: bool,
-}
-
-#[allow(deprecated)]
-impl UdpFallbackPolicy {
-    /// Whether the next outgoing packet should be wrapped in a TCP `UDPTunnel` message rather than
-    /// sent over the real UDP socket.
-    pub fn should_tunnel_over_tcp(&self) -> bool {
-        self.tcp_mode_forced || !self.udp_confirmed
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,26 +221,5 @@ mod tests {
     fn decode_rejects_unknown_type_byte() {
         let err = decode(&[2, 0, 0]).unwrap_err();
         assert!(matches!(err, UdpDecodeError::UnknownType(UnknownUdpMessageType(2))));
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn fallback_policy_prefers_udp_once_confirmed() {
-        let policy = UdpFallbackPolicy { tcp_mode_forced: false, udp_confirmed: true };
-        assert!(!policy.should_tunnel_over_tcp());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn fallback_policy_tunnels_until_udp_confirmed() {
-        let policy = UdpFallbackPolicy { tcp_mode_forced: false, udp_confirmed: false };
-        assert!(policy.should_tunnel_over_tcp());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn fallback_policy_tunnels_when_tcp_mode_forced_even_if_udp_confirmed() {
-        let policy = UdpFallbackPolicy { tcp_mode_forced: true, udp_confirmed: true };
-        assert!(policy.should_tunnel_over_tcp());
     }
 }

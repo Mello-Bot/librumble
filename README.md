@@ -5,7 +5,7 @@ A from-scratch Rust implementation of the Mumble client protocol, split into sma
 - `mumble-proto` - Protobuf message types generated from `proto/` (TCP control channel and UDP voice).
 - `mumble-crypto` - OCB2-AES128 voice encryption primitives.
 - `mumble-client` - framing, TLS, handshake, ping, voice (Opus) and a connection API on top of tokio.
-- `mumble-server` - reserved for optional server-side support (behind the `server` feature of `mumble-client`).
+- `mumble-server` - reserved for optional server-side support.
 
 ## Status
 
@@ -46,7 +46,15 @@ Suitable as the base of a long-running client or bot:
   `max_decoders()` Opus decoders (256 by default, least recently heard dropped first); the legacy varint is
   decoded without recursion and a tunnelled voice payload above `MAX_UDP_PACKET_SIZE` is refused.
   `CryptSetupUpdate` wipes its key on drop and `mumble_proto::tcp::CryptSetup` implements `Zeroize`.
-- Secrets (passwords, tokens, voice keys) are redacted in `Debug` output.
+- Secrets (passwords, tokens, voice keys) are redacted in `Debug` output. `handshake::Credentials` is a builder over
+  wiping buffers, and a received `CryptSetup` travels in `message::SecretCryptSetup`, which wipes itself on drop, as
+  do the read-path copies of its frame (`porting/WP-L07.md` lists what stays out of reach).
+- The state a server sends before `ServerSync` is bounded (`handshake::HandshakeLimits`, set with
+  `ConnectionOptions::with_handshake_limits`), a `ServerSync` without a session ends the handshake, a refusal is a
+  typed `handshake::Reject`, and datagrams above `voice_crypto::MAX_DATAGRAM_LEN` are refused before decryption.
+- The codec API is typed (`codec::Channels`, `Vbr`, `PhaseInversion`) and the public error enums are
+  `#[non_exhaustive]`. The release that brought these changes is breaking; `porting/MIGRATION-L07.md` lists every change
+  and the notes per consumer.
 
 Opus is bound through the `opus` 0.4 crate over `opusic-sys`, which vendors and statically links libopus
 1.6.1: building needs a C compiler and CMake, and nothing from the system. The work package log is

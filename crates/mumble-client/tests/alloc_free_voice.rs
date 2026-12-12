@@ -12,6 +12,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use mumble_client::codec::{self, Encoder};
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto;
 use mumble_client::udp;
 use mumble_client::voice::{VoiceSession, VoiceSessionError};
@@ -107,18 +108,18 @@ struct Rig {
 }
 
 fn rig(version: Option<&mumble_proto::tcp::Version>, encoder: Encoder) -> Rig {
-    let setup = mumble_proto::tcp::CryptSetup {
+    let setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
         key: Some(KEY.to_vec()),
         client_nonce: Some(nonce(1).to_vec()),
         server_nonce: Some(nonce(2).to_vec()),
-    };
+    });
     let session = VoiceSession::new(&setup, version, encoder).unwrap();
     let server = VoiceCryptState::new(&KEY, nonce(2), nonce(1));
     Rig { session, server }
 }
 
 fn mono_encoder() -> Encoder {
-    Encoder::new(1, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap()
+    Encoder::new(codec::Channels::Mono, codec::SAMPLE_RATE, codec::Preset::Voip).unwrap()
 }
 
 fn sine(samples: usize, step: f32) -> Vec<i16> {
@@ -392,15 +393,28 @@ fn crypto_into_allocates_nothing() {
         assert!(b.decrypt_into(&[1, 2], &mut plain).is_err());
     });
     assert_eq!(n, 0);
+
+    // An oversize datagram is refused before any buffer grows.
+    let oversize = vec![0x55u8; mumble_client::voice_crypto::MAX_DATAGRAM_LEN + 1];
+    let (n, ()) = count(|| {
+        plain.clear();
+        assert_eq!(b.decrypt_into(&oversize, &mut plain), Err(mumble_client::voice_crypto::DecryptError::TooLong));
+    });
+    assert_eq!(n, 0, "an oversize datagram allocated");
 }
 
 /// A sending session with `channels` channels at `bitrate`, constant bitrate, and `PCM` of loud
 /// noise (the largest packets).
 fn sender(channels: u8, bitrate: i32) -> (Rig, Vec<i16>) {
     let preset = if channels == 2 { codec::Preset::Audio } else { codec::Preset::Voip };
-    let mut encoder = Encoder::new(channels, codec::SAMPLE_RATE, preset).unwrap();
+    let mut encoder = Encoder::new(
+        if channels == 2 { codec::Channels::Stereo } else { codec::Channels::Mono },
+        codec::SAMPLE_RATE,
+        preset,
+    )
+    .unwrap();
     encoder.set_bitrate(codec::Bitrate::Bits(bitrate)).unwrap();
-    encoder.toggle_vbr(false).unwrap();
+    encoder.set_vbr(codec::Vbr::Off).unwrap();
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let pcm = (0..FRAME_20MS * channels as usize)
         .map(|_| {
@@ -458,7 +472,7 @@ fn udp_ping_send_allocates_nothing() {
 fn receive_stream(server: &mut VoiceCryptState, packets: usize) -> Vec<Vec<u8>> {
     let mono = opus_packet(0.07);
     let stereo = {
-        let mut encoder = Encoder::new(2, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
+        let mut encoder = Encoder::new(codec::Channels::Stereo, codec::SAMPLE_RATE, codec::Preset::Audio).unwrap();
         let pcm: Vec<i16> = sine(FRAME_20MS, 0.03).iter().flat_map(|&s| [s, s / 3]).collect();
         let mut out = vec![0u8; 960];
         let len = encoder.encode_i16(&pcm, &mut out).unwrap();
@@ -500,7 +514,7 @@ fn udp_receive_allocates_nothing() {
         let mut rig = rig(Some(&modern()), mono_encoder());
         let channels = if stereo { 2 } else { 1 };
         if stereo {
-            rig.session.set_decode_channels(mumble_client::voice::DecodeChannels::Stereo);
+            rig.session.set_decode_channels(mumble_client::codec::Channels::Stereo);
         }
         let stream = receive_stream(&mut rig.server, WARM_UP + MEASURED);
         let mut pcm = Vec::with_capacity(mumble_client::voice::MAX_FRAME_SAMPLES_PER_CHANNEL * channels);
