@@ -133,3 +133,14 @@ bytes of two digits joined by single `:`, and rejects any other placement of `:`
 (`pin_parse_rejects_misplaced_colons`; fails on the previous parser). The register wording, the rustdoc of
 `ConnectError::pin_mismatch` and the doc of `deliver_from` are corrected. In `DecoderTable::decoder_for` a comment
 explains why the eviction may precede the construction of the decoder, which cannot fail with the fixed arguments.
+
+## Addendum: what a pin means (F-R1-10f, requested by near WP-N31 R4)
+A matching pin is accepted before, and without, PKIX validation: no expiry, name or chain check, only the handshake
+signature. The `# Security` sections of `pin_server_certificate`, `pin_or_pkix_server_certificate` and the verifier
+now say so, and that accepting pins are certificates a person accepted without a valid chain (or a first-use decision);
+a pin remembered from a PKIX acceptance is used to classify, not to accept. Tests: an expired pinned leaf and a pinned
+leaf under another name are accepted; a pinned leaf whose key the peer cannot prove is refused, in the pin-only and the
+PKIX-or-pin config (`a_pin_does_not_replace_the_proof_of_the_key` covers the pin-only case with another key).
+Fixture `expired_leaf_{cert,key}.der` (self-signed, valid 2020-01-01 to 2020-01-02, non-secret): the recipe is in the
+comment above `EXPIRED_LEAF_CERT_DER` in `crates/mumble-client/src/tls.rs` (OpenSSL 3.0 has no `-not_before`, hence
+`openssl ca -selfsign` with `-startdate`/`-enddate`).
