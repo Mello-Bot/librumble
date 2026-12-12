@@ -1,8 +1,8 @@
 # WP-L07 — librumble: review fixes, wave 2 (one breaking release)
 
-**Status:** Draft, rev. 2 (2026-12-12), answering the adversarial review of rev. 1
-(`porting/plans/WP-L07-review-fixes-wave-2.review.md`, R7-01..R7-17; answers in §13), for the owner. Nothing here is
-decided until the owner answers §12 and an ADR records it (T0).
+**Status:** Accepted (2026-12-12), rev. 2. The owner answered §12 on 2026-12-12: every decision as recommended in rev. 2,
+plus the points of §14; ADR-0063 (`porting/decisions/ADR-0063-review-fixes-wave-2.md`) records them. The adversarial
+review of rev. 1 is `porting/plans/WP-L07-review-fixes-wave-2.review.md` (R7-01..R7-17; answers in §13).
 **Target repository:** `librumble`, worktree `/home/user/librumble-wp-l07`, branch
 `claude/vibrant-planck-m2scxi-wp-l07`. **Base:** `origin/main` at `073fd70` (PR #13, the `# Security` notes and tests
 of `tls.rs`, merged into this branch with a merge commit, `2f21c0f`); rev. 1 was written on `8784018`, and the
@@ -1040,3 +1040,18 @@ where the plan does something other than the review's first option, the reason i
 16 MiB chosen with the reasons, 8 MiB offered), D-6 with the reconciled constants, D-7 with the corrected site list
 and a decision on `Some(0)`, D-10 with the new tag target and `2.1.x`. D-12 stays (A): the review is neutral, and
 keeping the empty crate costs nothing while the README names it.
+
+---
+
+## 14. Owner decisions (2026-12-12)
+
+All of §12 as recommended in rev. 2, recorded in ADR-0063, with these points:
+
+- **D-16 (A):** a plain comparison of `SecretCryptSetup` values (the one `Zeroizing` derives), documented as not
+  constant-time; no `subtle` in `mumble-client`.
+- **D-4:** the handshake limits are 65,536 distinct channels, 65,536 distinct users and 16 MiB of estimated decoded
+  state.
+- **D-7 (A):** `ServerSync` without a session is an error; `Some(0)` stays valid.
+- **D-6 (B):** datagrams over 1028 bytes are dropped before decryption.
+- **D-10 (A):** the version tags are placed by the owner on the current heads of `main` (librumble `v1.1.83` at
+  `073fd70`); the tag push is blocked in the agent environment, so the implementer creates no tag.
