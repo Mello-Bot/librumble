@@ -347,8 +347,9 @@ impl FromStr for CertificatePin {
     type Err = PinParseError;
 
     /// Reads `<algorithm>:<hex digest>`. After a known algorithm name the digest may be in lower or upper case,
-    /// with or without `:` between its bytes (the form a certificate viewer shows), so a fingerprint can be
-    /// pasted after typing `sha256:`. Surrounding white space is ignored. A bare digest, with no algorithm, is
+    /// either as plain hexadecimal digits or as bytes of two digits joined by single `:` (the form a certificate
+    /// viewer shows), so a fingerprint can be pasted after typing `sha256:`. Any other placement of `:` is
+    /// [`PinParseError::InvalidHex`]. Surrounding white space is ignored. A bare digest, with no algorithm, is
     /// refused: a pin that does not say what it hashes is not a pin.
     ///
     /// # Errors
@@ -366,15 +367,23 @@ impl FromStr for CertificatePin {
                 PinParseError::UnknownAlgorithm(name.to_owned())
             });
         };
-        let nibbles: Vec<u8> = digest
-            .chars()
-            .filter(|&c| c != ':')
-            .map(|c| c.to_digit(16).and_then(|nibble| u8::try_from(nibble).ok()).ok_or(PinParseError::InvalidHex))
-            .collect::<Result<_, _>>()?;
-        if nibbles.len() % 2 != 0 {
+        let hex_byte = |pair: &str| {
+            let valid = pair.len() == 2 && pair.bytes().all(|c| c.is_ascii_hexdigit());
+            // `from_str_radix` accepts exactly the two hexadecimal digits checked above.
+            u8::from_str_radix(pair, 16).ok().filter(|_| valid).ok_or(PinParseError::InvalidHex)
+        };
+        let bytes: Vec<u8> = if digest.contains(':') {
+            digest.split(':').map(hex_byte).collect::<Result<_, _>>()?
+        } else if digest.len() % 2 == 0 && digest.is_ascii() {
+            // Chunks of an ASCII string of even length are two bytes each.
+            digest
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| hex_byte(std::str::from_utf8(pair).unwrap_or("")))
+                .collect::<Result<_, _>>()?
+        } else {
             return Err(PinParseError::InvalidHex);
-        }
-        let bytes: Vec<u8> = nibbles.chunks_exact(2).map(|pair| pair[0] << 4 | pair[1]).collect();
+        };
         Self::from_digest(algorithm, &bytes)
     }
 }
@@ -906,6 +915,26 @@ mod tests {
             Err(PinParseError::WrongLength { algorithm: PinAlgorithm::Sha256, expected: 32, found: 33 })
         );
         assert!(PinParseError::InvalidHex.to_string().contains("hexadecimal"));
+    }
+
+    #[test]
+    fn pin_parse_rejects_misplaced_colons() {
+        let parse = |text: &str| text.parse::<CertificatePin>();
+        let colons: String =
+            SHA256_ABC.as_bytes().chunks(2).map(|p| std::str::from_utf8(p).unwrap()).collect::<Vec<_>>().join(":");
+        let expected = parse(&format!("sha256:{SHA256_ABC}")).unwrap();
+        assert_eq!(parse(&format!("sha256:{colons}")), Ok(expected));
+        let nibble_colon = format!("sha256:{}:0", &SHA256_ABC[..63]);
+        for bad in [
+            nibble_colon,
+            format!("sha256::::{SHA256_ABC}:::"),
+            format!("sha256:{colons}:"),
+            format!("sha256::{colons}"),
+            format!("sha256:{}::{}", &colons[..2], &colons[3..]),
+            format!("sha256:{}:{}", &SHA256_ABC[..3], &colons[4..]),
+        ] {
+            assert_eq!(parse(&bad), Err(PinParseError::InvalidHex), "{bad}");
+        }
     }
 
     #[test]
