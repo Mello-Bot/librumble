@@ -32,7 +32,6 @@ consumers' pins moved together.
 | F-R1-W4 | Return the frame length with `Event::Message` (or `ConnectionReader::last_frame_len()`), so the bot stops recomputing it | librumble-bot review W4 | open |
 | F-R1-W5 | An `establish` option that waits for the first `ServerConfig` after `ServerSync` | librumble-bot review W5 | open |
 | F-R1-UDP | The UDP socket loop around `VoiceSession`, duplicated in both consumers; the library owns no socket by choice. Low priority, behind a feature if the owner wants it | review "b" 6 | owner |
-| F-R1-10g | A verifier that refuses every server certificate and reports the presented one in a `CertificatePinMismatch`, so that a client with no roots and no pin needs no sentinel pin (rumble's `client_cert_tls::no_roots_sentinel`, 32 zero bytes) | rumble WP-R03 §1.7.3 step 2, R3-06; STEP 9.10 | open |
 | F-L07-1 | A decoded `Message::Authenticate` keeps the password and tokens in plain `String`s: a written exception of the rule that secrets live in wiping types (a client never receives one; it matters for `mumble-server`) | WP-L07 plan R7-08 | deferred (reopened by `mumble-server`) |
 | F-L07-2 | Copies of `CryptSetup` key material that are not wiped: rustls's own buffers, the exact-read functions (`tcp::read_frame`, `message::read_message`), a repeated `bytes` field in one payload, stack copies, copies the consumers keep, swap. prost's intermediate `Bytes` copy of a `bytes` field was found by the scanning-allocator test and is wiped (`WipingSlice`) | WP-L07 plan section 3.3 | accepted (known limits) |
 | F-L07-3 | One frame being decoded is outside the handshake byte estimate: decoding can make it up to about 16 times larger (empty repeated strings) before it can be measured | WP-L07 plan section 3.4 | accepted (belongs with F-R1-A3, the adaptive frame limit) |
@@ -41,6 +40,7 @@ consumers' pins moved together.
 
 | Id | Item | Closed by |
 | --- | --- | --- |
+| F-R1-10g | A verifier that refuses every server certificate and reports the presented one in a `CertificatePinMismatch`, so that a client with no roots and no pin needs no sentinel pin (rumble's `client_cert_tls::no_roots_sentinel`, 32 zero bytes) | feat(tls): `refuse_server_certificate`, tests `a_refusing_config_refuses_the_server_and_reports_its_certificate` and `a_refusing_config_replaces_a_pinned_verifier`; rumble drops its sentinel when it moves its pin |
 | F-R1-1 | Recursive decode of the legacy `0xF8` varint marker (`udp/legacy.rs`) and an unbounded `UDPTunnel` payload: a server that claims to be pre-1.5 can abort the process (stack overflow, reproduced) | fix(legacy-udp) and fix(voice) of WP-L06; a distinct error for over-nested markers is wave 2 (row below) |
 | F-R1-5 | One Opus decoder per server-chosen `sender_session`, without a cap | feat(voice) of WP-L06 |
 | F-R1-9 | `connect_host` dials every resolved address with no hook to reserve a connection budget per address (librumble-bot W2) | feat(connect) of WP-L06; the bot adopting it is a librumble-bot row |
