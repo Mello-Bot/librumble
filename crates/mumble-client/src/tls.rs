@@ -648,11 +648,11 @@ pub fn pin_server_certificate(config: &mut ClientConfig, pins: Vec<CertificatePi
 ///
 /// The pins keep their meaning in this config: a pin that matches is accepted before, and without, PKIX
 /// validation; no expiry, no server name and no chain check apply to it. Only the handshake signature is still
-/// verified, so the server must hold the key of the pinned certificate. A pin is therefore a person's decision about one certificate: pass as accepting pins only
-/// certificates a person accepted without a valid chain, or a first-use decision. Do not pass the pin of a
-/// certificate that was accepted because its chain validated: it would keep the certificate accepted after it
-/// expires, is revoked or is issued for another name. A consumer that remembers such a pin classifies the
-/// certificate with it (compares it with the presented one) instead.
+/// verified, so the server must hold the key of the pinned certificate. A pin is therefore a person's decision
+/// about one certificate: pass as accepting pins only certificates a person accepted without a valid chain, or a
+/// first-use decision. Do not pass the pin of a certificate that was accepted because its chain validated: it
+/// would keep the certificate accepted after it expires, is revoked or is issued for another name. A consumer that
+/// remembers such a pin classifies the certificate with it (compares it with the presented one) instead.
 ///
 /// # Errors
 ///
