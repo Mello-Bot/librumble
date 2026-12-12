@@ -183,6 +183,15 @@ fn channels_from_u8(channels: u8) -> Result<opus::Channels, OpusError> {
 pub struct Encoder {
     inner: opus::Encoder,
     channels: u8,
+    /// The configuration as set through this type, reapplied when `set_preset` rebuilds the encoder. libopus
+    /// reports the *effective* bitrate for `Bitrate::Auto` and `Bitrate::Max`, so it cannot be read back.
+    sample_rate: u32,
+    configured_bitrate: Bitrate,
+    vbr: bool,
+    phase_inversion: bool,
+    /// The bitrate the last rebuild applied, to tell `Auto` from the fixed value libopus reports for it.
+    #[cfg(test)]
+    applied_on_rebuild: Option<Bitrate>,
 }
 
 impl std::fmt::Debug for Encoder {
@@ -195,7 +204,17 @@ impl Encoder {
     pub fn new(channels: u8, sample_rate: u32, preset: Preset) -> Result<Self, OpusError> {
         let opus_channels = channels_from_u8(channels)?;
         let inner = opus::Encoder::new(sample_rate, opus_channels, preset.to_application()).codec()?;
-        Ok(Self { inner, channels })
+        // libopus starts with automatic bitrate, VBR on and phase inversion enabled.
+        Ok(Self {
+            inner,
+            channels,
+            sample_rate,
+            configured_bitrate: Bitrate::Auto,
+            vbr: true,
+            phase_inversion: true,
+            #[cfg(test)]
+            applied_on_rebuild: None,
+        })
     }
 
     pub fn channels(&self) -> u8 {
@@ -234,9 +253,11 @@ impl Encoder {
     /// st->application != value` → `OPUS_BAD_ARG`), so a live mid-call preset switch would *always*
     /// fail once actually transmitting — there was never a real code path this could succeed through,
     /// despite the CTL nominally being able to target a live encoder. `channels`/[`SAMPLE_RATE`] are
-    /// fixed for this encoder's whole life either way; the current bitrate is read off the old encoder
-    /// and reapplied to the new one, so a caller doesn't need to reapply it itself after calling this
-    /// regardless of call order.
+    /// fixed for this encoder's whole life either way. The configuration set through this type (the sample rate
+    /// given to [`Encoder::new`], the bitrate as last passed to `set_bitrate`, VBR and phase inversion) is
+    /// reapplied to the new encoder, so a caller doesn't need to set it again after calling this, regardless of call
+    /// order. The *configured* bitrate is reapplied, not the effective one libopus reports: `Bitrate::Auto` and
+    /// `Bitrate::Max` stay what they were.
     ///
     /// Bugfix (efficiency): guarded by a no-op check on the *current* preset — `rumble`'s
     /// `VoicePath::update_options` calls this on every voice-settings change, including edits to
@@ -246,11 +267,16 @@ impl Encoder {
         if self.preset()? == preset {
             return Ok(());
         }
-        let bitrate = self.inner.get_bitrate().codec()?;
         let opus_channels = channels_from_u8(self.channels)?;
-        let mut rebuilt = opus::Encoder::new(SAMPLE_RATE, opus_channels, preset.to_application()).codec()?;
-        rebuilt.set_bitrate(bitrate).codec()?;
+        let mut rebuilt = opus::Encoder::new(self.sample_rate, opus_channels, preset.to_application()).codec()?;
+        rebuilt.set_bitrate(self.configured_bitrate.to_opus()).codec()?;
+        rebuilt.set_vbr(self.vbr).codec()?;
+        rebuilt.set_phase_inversion_disabled(!self.phase_inversion).codec()?;
         self.inner = rebuilt;
+        #[cfg(test)]
+        {
+            self.applied_on_rebuild = Some(self.configured_bitrate);
+        }
         Ok(())
     }
 
@@ -259,7 +285,9 @@ impl Encoder {
     }
 
     pub fn set_bitrate(&mut self, bitrate: Bitrate) -> Result<(), OpusError> {
-        self.inner.set_bitrate(bitrate.to_opus()).codec()
+        self.inner.set_bitrate(bitrate.to_opus()).codec()?;
+        self.configured_bitrate = bitrate;
+        Ok(())
     }
 
     pub fn uses_vbr(&mut self) -> Result<bool, OpusError> {
@@ -267,7 +295,9 @@ impl Encoder {
     }
 
     pub fn toggle_vbr(&mut self, enable: bool) -> Result<(), OpusError> {
-        self.inner.set_vbr(enable).codec()
+        self.inner.set_vbr(enable).codec()?;
+        self.vbr = enable;
+        Ok(())
     }
 
     /// Whether the encoder is currently emitting a discontinuous-transmission (comfort-noise) frame,
@@ -284,7 +314,9 @@ impl Encoder {
     }
 
     pub fn toggle_phase_inversion(&mut self, enable: bool) -> Result<(), OpusError> {
-        self.inner.set_phase_inversion_disabled(!enable).codec()
+        self.inner.set_phase_inversion_disabled(!enable).codec()?;
+        self.phase_inversion = enable;
+        Ok(())
     }
 }
 
@@ -387,6 +419,35 @@ mod tests {
                 (sample_index as f32 * 0.1).sin() * 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn set_preset_keeps_the_configuration() {
+        // (a) CBR and phase inversion off survive the rebuild (libopus is queried).
+        let mut encoder = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        encoder.set_bitrate(Bitrate::Bits(24_000)).unwrap();
+        encoder.toggle_vbr(false).unwrap();
+        encoder.toggle_phase_inversion(false).unwrap();
+        encoder.set_preset(Preset::Audio).unwrap();
+        assert_eq!(encoder.preset().unwrap(), Preset::Audio);
+        assert_eq!(encoder.bitrate().unwrap(), Bitrate::Bits(24_000));
+        assert!(!encoder.uses_vbr().unwrap());
+        assert!(!encoder.uses_phase_inversion().unwrap());
+
+        // (b) The sample rate it was built with survives: a 20 ms frame at 16 kHz is 320 samples.
+        let mut narrow = Encoder::new(1, 16_000, Preset::Voip).unwrap();
+        narrow.set_preset(Preset::Audio).unwrap();
+        assert_eq!(narrow.sample_rate().unwrap(), 16_000);
+        let mut packet = vec![0u8; 4000];
+        assert!(narrow.encode_float(&sine_wave(1, 320), &mut packet).unwrap() > 0);
+
+        // (c) `Auto` and `Max` stay what they were, not the fixed value libopus reports for them.
+        let mut auto = Encoder::new(1, SAMPLE_RATE, Preset::Voip).unwrap();
+        auto.set_preset(Preset::Audio).unwrap();
+        assert_eq!(auto.applied_on_rebuild, Some(Bitrate::Auto));
+        auto.set_bitrate(Bitrate::Max).unwrap();
+        auto.set_preset(Preset::LowDelay).unwrap();
+        assert_eq!(auto.applied_on_rebuild, Some(Bitrate::Max));
     }
 
     #[test]
