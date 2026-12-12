@@ -313,8 +313,12 @@ pub const RESYNC_AFTER: Duration = Duration::from_secs(5);
 ///   before it decrypts, so it is neither a failure nor good;
 /// - `Ok(_)` or any other error (the datagram decrypted, then did not decode) → [`ResyncRule::on_decrypted`].
 ///
-/// Tunnelled packets are never decrypted and never count. The rule does not reset on a server-initiated
-/// resync (upstream does not either). A plain value without I/O; every method takes the current instant.
+/// - `Err(VoiceSessionError::Decrypt(DecryptError::TooLong))` → nothing, as `TooShort`: the datagram is dropped before
+///   it is decrypted.
+///
+/// Tunnelled packets are never decrypted and never
+/// count. The rule does not reset on a server-initiated resync (upstream does not either). A plain value without
+/// I/O; every method takes the current instant.
 #[derive(Debug, Clone)]
 pub struct ResyncRule {
     last_good: Instant,
@@ -2109,11 +2113,22 @@ mod tests {
     fn plain_grows_by_replacement() {
         let (mut server, mut client) = session_pair(Some(&modern_server_version()));
         assert_eq!(client.plain.capacity(), PLAIN_CAPACITY);
-        let big = [vec![9u8], vec![0x42; 2_100]].concat(); // unknown type byte: authenticates, does not parse
+        // A datagram above the limit is refused before decryption, so `plain` (twice the largest datagram) never has
+        // to grow on the UDP path.
+        let big = [vec![9u8], vec![0x42; 2_100]].concat();
         let packet = crate::voice_crypto::tests::encrypt_oversize(&mut server.crypt, &big);
-        assert!(client.decode_packet_raw_ref(&packet).is_err());
+        assert!(matches!(
+            client.decode_packet_raw_ref(&packet),
+            Err(VoiceSessionError::Decrypt(DecryptError::TooLong))
+        ));
         let grown = client.plain.capacity();
-        assert!(grown >= 2_101, "capacity {grown}");
+        assert_eq!(grown, PLAIN_CAPACITY);
+        // The replacement itself still works: `grow_by_replacement` swaps in a larger, empty buffer.
+        let mut buffer = Zeroizing::new(Vec::<u8>::with_capacity(4));
+        buffer.extend_from_slice(&[1, 2, 3]);
+        grow_by_replacement(&mut buffer, 100);
+        assert!(buffer.capacity() >= 100);
+        assert!(buffer.is_empty());
         for frame in 0..20 {
             let packet = relayed_audio_packet(&mut server, 2, frame, &opus_packet(1));
             client.decode_packet(&packet).unwrap();

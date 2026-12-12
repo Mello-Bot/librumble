@@ -33,8 +33,16 @@ pub const WIRE_HEADER_LEN: usize = 4;
 /// `Mumble::Protocol::MAX_UDP_PACKET_SIZE` (`mumble/src/mumble/ServerHandler.cpp:229`) minus
 /// [`WIRE_HEADER_LEN`] (`libmumble/examples/ExampleServer/User.cpp:179`).
 pub const MAX_PLAINTEXT_LEN: usize = 1020;
-/// The protocol's max UDP voice packet size, header included.
+/// The largest datagram **this client sends**: the protocol's max UDP voice packet size, header included
+/// (`MAX_UDP_PACKET_SIZE`, 1024). What it accepts is [`MAX_DATAGRAM_LEN`].
 pub const MAX_PACKET_LEN: usize = MAX_PLAINTEXT_LEN + WIRE_HEADER_LEN;
+/// The largest datagram **this client accepts** before decryption: [`MAX_PACKET_LEN`] plus [`WIRE_HEADER_LEN`], 1028
+/// bytes, the most a conforming Murmur sends (1024 bytes of plaintext and the 4-byte OCB2 header,
+/// `murmur/Server.cpp:1096-1133`). A longer one is [`DecryptError::TooLong`].
+///
+/// The official client discards a datagram above 1024 bytes (`ServerHandler.cpp:236-247`), which also drops the
+/// 1025 to 1028 byte datagrams Murmur itself sends; this limit is the deliberate, looser bound.
+pub const MAX_DATAGRAM_LEN: usize = MAX_PACKET_LEN + WIRE_HEADER_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -68,6 +76,10 @@ pub enum DecryptError {
     /// any of these cases either (all paths `return {}`) — a caller must treat this as "drop the
     /// packet," never inspect further to decide otherwise.
     Rejected,
+    /// More than [`MAX_DATAGRAM_LEN`] bytes: refused before any decryption work, with no change to the counters, the
+    /// nonce or the history. Like [`DecryptError::TooShort`] it says nothing about the keys, so it is neither a
+    /// failure nor a success for [`ResyncRule`](crate::voice::ResyncRule).
+    TooLong,
 }
 
 impl std::fmt::Display for DecryptError {
@@ -75,6 +87,7 @@ impl std::fmt::Display for DecryptError {
         match self {
             DecryptError::TooShort => write!(f, "packet shorter than the {WIRE_HEADER_LEN}-byte wire header"),
             DecryptError::Rejected => write!(f, "packet rejected (out of order, duplicate, or authentication failure)"),
+            DecryptError::TooLong => write!(f, "packet longer than the {MAX_DATAGRAM_LEN}-byte datagram limit"),
         }
     }
 }
@@ -318,6 +331,10 @@ impl VoiceCryptState {
         packet: &[u8],
         out: impl FnOnce(usize) -> &'b mut [u8],
     ) -> Result<usize, DecryptError> {
+        // Refused before anything else: no nonce, history or counter changes, and no buffer grows.
+        if packet.len() > MAX_DATAGRAM_LEN {
+            return Err(DecryptError::TooLong);
+        }
         // The header is the nonce byte and the 3-byte truncated tag (§7.5): a fixed-size tag, so OCB2
         // always authenticates it (DEV-33, STEP_6.md).
         let Some((&[nonce_byte, ref tag @ ..], ciphertext)) = packet.split_first_chunk::<WIRE_HEADER_LEN>() else {
@@ -925,6 +942,40 @@ pub(crate) mod tests {
             assert_eq!(receiver.decrypt(&packet), Err(DecryptError::Rejected), "tag byte {i}");
         }
         assert_eq!(receiver.good(), 0);
+    }
+
+    #[test]
+    fn a_datagram_above_the_limit_is_too_long_and_changes_nothing() {
+        let (mut sender, mut receiver) = pair();
+        // A packet that authenticates, so the only thing standing between it and success is the length.
+        let packet = sender.encrypt(&[7u8; MAX_PLAINTEXT_LEN]).unwrap();
+        assert_eq!(packet.len(), MAX_PACKET_LEN);
+        let before = (receiver.good(), receiver.late(), receiver.lost(), receiver.resync());
+
+        let mut oversize = packet.clone();
+        oversize.resize(MAX_DATAGRAM_LEN + 1, 0);
+        assert_eq!(receiver.decrypt(&oversize), Err(DecryptError::TooLong));
+        let mut out = bytes::BytesMut::new();
+        assert_eq!(receiver.decrypt_into(&oversize, &mut out), Err(DecryptError::TooLong));
+        assert!(out.is_empty());
+        assert_eq!((receiver.good(), receiver.late(), receiver.lost(), receiver.resync()), before);
+
+        // The refusal left the nonce and the history alone: the genuine packet still decrypts, in order.
+        assert_eq!(receiver.decrypt(&packet).unwrap(), vec![7u8; MAX_PLAINTEXT_LEN]);
+        assert_eq!(receiver.good(), before.0 + 1);
+        assert_eq!(receiver.lost(), before.2);
+    }
+
+    #[test]
+    fn the_datagram_limit_is_inclusive() {
+        let (_, mut receiver) = pair();
+        let mut at_limit = vec![0u8; MAX_DATAGRAM_LEN];
+        at_limit[0] = 1;
+        // Not authentic, but past the length check: `Rejected`, not `TooLong`.
+        assert_eq!(receiver.decrypt(&at_limit), Err(DecryptError::Rejected));
+        at_limit.push(0);
+        assert_eq!(receiver.decrypt(&at_limit), Err(DecryptError::TooLong));
+        assert_eq!(MAX_DATAGRAM_LEN, 1028);
     }
 
     #[test]

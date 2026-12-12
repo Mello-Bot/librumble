@@ -180,6 +180,7 @@ pub fn encrypt_error_matched_with_a_wildcard() {}
 ///     match error {
 ///         DecryptError::TooShort => 0,
 ///         DecryptError::Rejected => 0,
+///         DecryptError::TooLong => 0,
 ///     }
 /// }
 /// ```
@@ -193,6 +194,7 @@ pub fn decrypt_error_matched_without_a_wildcard() {}
 ///     match error {
 ///         DecryptError::TooShort => 0,
 ///         DecryptError::Rejected => 0,
+///         DecryptError::TooLong => 0,
 ///         _ => 1,
 ///     }
 /// }

@@ -393,6 +393,14 @@ fn crypto_into_allocates_nothing() {
         assert!(b.decrypt_into(&[1, 2], &mut plain).is_err());
     });
     assert_eq!(n, 0);
+
+    // An oversize datagram is refused before any buffer grows.
+    let oversize = vec![0x55u8; mumble_client::voice_crypto::MAX_DATAGRAM_LEN + 1];
+    let (n, ()) = count(|| {
+        plain.clear();
+        assert_eq!(b.decrypt_into(&oversize, &mut plain), Err(mumble_client::voice_crypto::DecryptError::TooLong));
+    });
+    assert_eq!(n, 0, "an oversize datagram allocated");
 }
 
 /// A sending session with `channels` channels at `bitrate`, constant bitrate, and `PCM` of loud
