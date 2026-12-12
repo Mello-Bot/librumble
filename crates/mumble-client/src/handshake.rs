@@ -8,7 +8,8 @@
 //! The functions here run over any stream and apply no timeout of their own.
 //! [`Connection::establish`](crate::connection::Connection::establish) runs the handshake under the
 //! official client's bound (see [`connect::Timeouts::handshake_bound`](crate::connect::Timeouts::handshake_bound));
-//! a caller of [`perform_handshake`] wraps it in `tokio::time::timeout` itself.
+//! a caller of [`Connection::from_stream`](crate::connection::Connection::from_stream) wraps it in
+//! `tokio::time::timeout` itself.
 
 use std::collections::HashSet;
 
@@ -695,20 +696,10 @@ impl StateBudget {
     }
 }
 
-/// Where the handshake loop gets its messages from: exact reads on a bare stream (the public
-/// [`perform_handshake`], which hands the stream back and must not over-read) or the connection's
-/// buffered frame reader (bytes read past `ServerSync` stay buffered for the connection).
+/// Where the handshake loop gets its messages from: the connection's buffered frame reader (bytes read past
+/// `ServerSync` stay buffered for the connection).
 trait MessageSource {
     async fn next_message(&mut self) -> Result<Message, MessageError>;
-}
-
-/// Exact reads: consumes precisely one frame per message.
-struct ExactSource<'a, S>(&'a mut S);
-
-impl<S: AsyncRead + Unpin> MessageSource for ExactSource<'_, S> {
-    async fn next_message(&mut self) -> Result<Message, MessageError> {
-        message::read_message(self.0).await
-    }
 }
 
 /// Buffered reads through the connection's `FrameReader`, so its frame limit applies and cancellation
@@ -728,7 +719,7 @@ impl<S: AsyncRead + Unpin> MessageSource for BufferedSource<'_, S> {
                 *self.repaired_decodes += u64::from(repaired);
                 Ok(message)
             }
-            // The transport ended before `ServerSync`: the same error the exact-read path reports.
+            // The transport ended before `ServerSync`.
             None => Err(FramingError::Io(std::io::ErrorKind::UnexpectedEof.into()).into()),
         }
     }
@@ -803,31 +794,8 @@ async fn collect_outcome<M: MessageSource>(
     }
 }
 
-/// Runs the client-initiated handshake to completion over an already-connected stream (a plain TCP
-/// stream or a TLS stream).
-///
-/// Sends `Version` then `Authenticate` immediately, without waiting for anything from the server
-/// (§6.1 point 2), then reads messages until either `Reject` (→ `Err`) or `ServerSync` (→ `Ok`, §6.1
-/// point 5) arrives. `CryptSetup`/`ChannelState`/`UserState` seen along the way are accumulated;
-/// anything else doesn't block the sequence.
-///
-/// Reads exactly the frames it needs and nothing more, so the bare stream can be handed on afterwards;
-/// frames use the protocol maximum as their size limit ([`crate::tcp::read_frame`]). Use
-/// `connection::Connection::from_stream` to keep a buffered, cancel-safe connection with a
-/// configurable limit.
-pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    client_info: &ClientInfo,
-    credentials: &Credentials,
-) -> Result<HandshakeOutcome, HandshakeError> {
-    send_handshake_messages(stream, client_info, credentials, ClientType::Regular).await?;
-    // The limits are only tracked by a `Connection`; a bare stream has nobody to hand them to.
-    let mut limits = ServerTextLimits::CLIENT_DEFAULT;
-    collect_outcome(&mut ExactSource(stream), &mut limits, &HandshakeLimits::default()).await
-}
-
-/// The handshake of a `Connection`: like [`perform_handshake`], but reading through `reader`, so the
-/// frame limit applies and bytes read past `ServerSync` stay buffered in `reader`. A `ServerConfig` that
+/// The handshake of a `Connection`: sends `Version` then `Authenticate` without waiting (§6.1 point 2), then reads
+/// through `reader`, so the frame limit applies and bytes read past `ServerSync` stay buffered in `reader`. A `ServerConfig` that
 /// arrives before `ServerSync` is applied to `limits`. `client_type` is announced in `Authenticate`. Every
 /// message that had to be repaired to decode (see `message::decode_frame`) adds one to `repaired_decodes`.
 pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -846,7 +814,13 @@ pub(crate) async fn perform_buffered_handshake<S: AsyncRead + AsyncWrite + Unpin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection::Connection;
     use crate::test_support::{client_info, credentials};
+
+    /// Runs the handshake of a `Connection` over `client` and returns its outcome.
+    async fn handshake_over(client: tokio::io::DuplexStream) -> Result<HandshakeOutcome, HandshakeError> {
+        Connection::from_stream(client, &client_info(), &credentials()).await.map(|(_connection, outcome)| outcome)
+    }
 
     #[test]
     fn pack_version_v2_matches_the_confirmed_bit_layout() {
@@ -906,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_completes_on_server_sync_and_collects_updates_along_the_way() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (client, mut server) = tokio::io::duplex(4096);
 
         message::write_message(
             &mut server,
@@ -953,7 +927,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+        let outcome = handshake_over(client).await.unwrap();
 
         assert_eq!(outcome.session, 7);
         assert_eq!(outcome.max_bandwidth, Some(72000));
@@ -979,7 +953,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_crypt_setup_before_server_sync_replaces_the_first() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (client, mut server) = tokio::io::duplex(4096);
         for key in [[0x11u8; 16], [0x22u8; 16]] {
             message::write_message(
                 &mut server,
@@ -997,14 +971,14 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+        let outcome = handshake_over(client).await.unwrap();
 
         assert_eq!(outcome.crypt_setup.unwrap().key(), Some([0x22u8; 16].as_slice()));
     }
 
     #[tokio::test]
     async fn handshake_fails_on_reject() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (client, mut server) = tokio::io::duplex(4096);
 
         message::write_message(
             &mut server,
@@ -1014,19 +988,19 @@ mod tests {
         .await
         .unwrap();
 
-        let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
+        let err = handshake_over(client).await.unwrap_err();
 
         assert!(matches!(err, HandshakeError::Rejected(reject) if reject.reason.as_deref() == Some("server full")));
     }
 
     #[tokio::test]
     async fn server_sync_without_session_is_missing_session() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (client, mut server) = tokio::io::duplex(4096);
         message::write_message(&mut server, MessageType::ServerSync, &mumble_proto::tcp::ServerSync::default())
             .await
             .unwrap();
 
-        let err = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap_err();
+        let err = handshake_over(client).await.unwrap_err();
 
         assert!(matches!(err, HandshakeError::MissingSession), "{err:?}");
         assert!(!err.to_string().contains('{'));
@@ -1034,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_sync_with_session_zero_is_a_session() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (client, mut server) = tokio::io::duplex(4096);
         message::write_message(
             &mut server,
             MessageType::ServerSync,
@@ -1043,7 +1017,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+        let outcome = handshake_over(client).await.unwrap();
 
         assert_eq!(outcome.session, 0);
     }
@@ -1221,7 +1195,7 @@ mod tests {
     async fn handshake_with_invalid_channel_name_succeeds() {
         // A server that is not Murmur (Murmur re-encodes names as valid UTF-8) sends a channel name
         // with invalid UTF-8 in its connect burst.
-        let (mut client, mut server) = tokio::io::duplex(4096);
+        let (client, mut server) = tokio::io::duplex(4096);
         crate::tcp::write_frame(
             &mut server,
             MessageType::ChannelState.into(),
@@ -1237,7 +1211,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+        let outcome = handshake_over(client).await.unwrap();
 
         assert_eq!(outcome.session, 3);
         assert_eq!(outcome.channel_states.len(), 1);
@@ -1248,7 +1222,6 @@ mod tests {
     // Handshake limits
     // ---------------------------------------------------------------------------------------------
 
-    use crate::connection::Connection;
     use std::time::Duration;
 
     fn channel(id: u32, name_len: usize) -> mumble_proto::tcp::ChannelState {

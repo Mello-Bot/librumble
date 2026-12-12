@@ -382,7 +382,6 @@ dependencies = [
  "bytes",
  "mumble-crypto",
  "mumble-proto",
- "mumble-server",
  "opus",
  "prost",
  "rustls",

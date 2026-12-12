@@ -8,7 +8,7 @@
 //! - [`KeepAlive`]: the rule driven by its own interval, for a `select!` loop next to
 //!   [`Connection::next_event`](crate::connection::Connection::next_event);
 //!
-//! plus the building blocks of the message itself ([`PingStats`], [`build_ping_message`], [`send_ping`]).
+//! plus the building blocks of the message itself ([`PingStats`], [`build_ping_message`]).
 //! The caller owns the timestamps and sends the pings; the connection runs no timer of its own, so
 //! `next_event` stays cancel-safe and a split connection needs no shared state.
 //!
@@ -52,13 +52,11 @@
 
 use std::time::Duration;
 
-use tokio::io::AsyncWrite;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::connect::{self, Timeouts};
 
-use crate::message::{self, Message, MessageError};
-use crate::tcp::MessageType;
+use crate::message::Message;
 use crate::voice_crypto::VoiceCryptState;
 
 /// `iPingIntervalMsec`'s default (`mumble/src/mumble/Settings.h:487`).
@@ -217,19 +215,9 @@ pub fn build_ping_message(timestamp: u64, stats: &PingStats) -> mumble_proto::tc
     }
 }
 
-/// Encodes and sends one TCP `Ping`.
-pub async fn send_ping<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    timestamp: u64,
-    stats: &PingStats,
-) -> Result<(), MessageError> {
-    message::write_message(writer, MessageType::Ping, &build_ping_message(timestamp, stats)).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::read_message;
 
     #[test]
     fn ping_stats_from_crypt_state() {
@@ -267,25 +255,17 @@ mod tests {
         assert_eq!(PING_INTERVAL, Duration::from_millis(5000));
     }
 
-    #[tokio::test]
-    async fn send_ping_writes_a_decodable_ping_message() {
-        let mut buf: Vec<u8> = Vec::new();
+    #[test]
+    fn build_ping_message_carries_the_timestamp_and_the_counters() {
         let stats = PingStats { good: 10, late: 1, lost: 2, resync: 0 };
-        send_ping(&mut buf, 999, &stats).await.unwrap();
 
-        let mut cursor: &[u8] = &buf;
-        let received = read_message(&mut cursor).await.unwrap();
+        let ping = build_ping_message(999, &stats);
 
-        match received {
-            Message::Ping(ping) => {
-                assert_eq!(ping.timestamp, Some(999));
-                assert_eq!(ping.good, Some(10));
-                assert_eq!(ping.late, Some(1));
-                assert_eq!(ping.lost, Some(2));
-                assert_eq!(ping.resync, Some(0));
-            }
-            other => panic!("expected Ping, got {other:?}"),
-        }
+        assert_eq!(ping.timestamp, Some(999));
+        assert_eq!(ping.good, Some(10));
+        assert_eq!(ping.late, Some(1));
+        assert_eq!(ping.lost, Some(2));
+        assert_eq!(ping.resync, Some(0));
     }
 
     #[test]

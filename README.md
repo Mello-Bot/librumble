@@ -5,7 +5,7 @@ A from-scratch Rust implementation of the Mumble client protocol, split into sma
 - `mumble-proto` - Protobuf message types generated from `proto/` (TCP control channel and UDP voice).
 - `mumble-crypto` - OCB2-AES128 voice encryption primitives.
 - `mumble-client` - framing, TLS, handshake, ping, voice (Opus) and a connection API on top of tokio.
-- `mumble-server` - reserved for optional server-side support (behind the `server` feature of `mumble-client`).
+- `mumble-server` - reserved for optional server-side support.
 
 ## Status
 
