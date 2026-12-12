@@ -56,6 +56,8 @@ it tested (WP-B06 §8.1). No consumer merges while its pin points to a branch-on
 | Change | Sites at `9591402` | Migration |
 | --- | --- | --- |
 | `Credentials` | `bot/src/connect.rs:481-521` (`CredentialsGuard`, literal at `:493`), `bot/src/io/mod.rs:23`, `examples/conformance_setup.rs:68`, `tests/conformance.rs:141`, `tests/scenarios/mod.rs:285, 304`; bot-repository sites in the fake: `fake/selftest_users.rs:147, 328`, `fake/selftest.rs:29, 154, 192` | `Credentials::new(name).with_password(Zeroizing::new(secret.expose().to_owned()))`; `CredentialsGuard` removed in the pin-move commit (its fields become private here, so it cannot compile after the move; WP-B06 MN-6) |
+| `FramingError` | `fake/src/conn.rs:107` (exhaustive match) | wildcard arm (the enum is `#[non_exhaustive]`) |
+| `Message::CryptSetup` length | `bot/src/io/inbound.rs:110` (`len(m)`) | `len(m.as_proto())` |
 | `HandshakeError` | `bot/src/connect.rs:421-428` (nested exhaustive match) | `Rejected(reject)` → bot `RejectKind::from(reject.kind)`; `LimitExceeded` → bot's typed protocol error (WP-B06 B4); `MissingSession` likewise; wildcard arm |
 | `SendError` | `bot/src/io/writer.rs:117-120, 179-182` | wildcard arm (treat as `Failed`) |
 | `CryptSetup` received | `bot/src/voice/mod.rs:39, 131, 181, 291-304`, `bot/src/voice/task.rs:377, 426-450`, `bot/src/actor/mod.rs:403, 521-523`, `bot/src/actor/live.rs:434, 585`, `bot/src/io/writer.rs:420` (test) | `SecretCryptSetup` everywhere a received one travels; the manual `zeroize()` calls go away (kept harmless if left); outgoing (`SendCryptSetup`, `build_resync_request`, `build_decrypt_iv_reply`, `bot/src/io/writer.rs:402-408`) stay prost |
@@ -77,10 +79,10 @@ it tested (WP-B06 §8.1). No consumer merges while its pin points to a branch-on
 | `VoiceSession::new` in tests | `net/voice.rs:1215, 1375, 1441, 1464, 2191, 2581` | `&SecretCryptSetup::from(prost_setup)` |
 | `Encoder::new(u8, ..)` | 17 sites; production `net/voice.rs:633` (`channels as u8`) | `Channels::Mono`/`Stereo` |
 | `preset()` no longer returns `Result` | `net/voice.rs:1787, 1932` (`encoder.preset().unwrap()`, R7-10) | `encoder.preset()` |
-| `on_udp_ping_sent(now)` | `net/voice.rs:1023` | `on_udp_ping_sent()` |
+| `on_udp_ping_sent(now)` | `net/voice.rs:1023`; `send_udp_ping(.., now)` at `net/voice.rs:971`, whose `now` only fed it | `on_udp_ping_sent()`; drop the `now` parameter of `send_udp_ping` and its callers |
 | `HandshakeOutcome` literals | `net/voice.rs:1259, 1353, 1420, 2133` (tests) | `default()` then assign |
 | `VoiceSessionError`/`DecryptError` | `net/voice.rs:1093-1116` | compiles (wildcards present); `TooLong` falls into `Decrypt(_)` → not decrypted, as wanted; `ResyncRule::observe_datagram` may replace the datagram match (not the tunnel one, `:1093-1096`) |
-| Handshake limits, session check | test `net/bridge.rs:2664` sends `ServerSync::default()` (`drive_connection_reports_disconnect_with_a_reason_on_stream_error`) and unwraps `Connection::from_stream` | add `session: Some(..)` (R7-03; rev. 1 said "breaks none", which was false); the other fakes send a session (`net/bridge.rs:2215`); the default limits apply |
+| Handshake limits, session check | test `net/bridge.rs:2664` sends `ServerSync::default()` (`drive_connection_reports_disconnect_with_a_reason_on_stream_error`) and unwraps `Connection::from_stream` | add `session: Some(1)` and expect session 1 instead of 0 in its assertion (R7-03; rev. 1 said "breaks none", which was false); the other fakes send a session (`net/bridge.rs:2215`); the default limits apply |
 | Exact-read functions | ≈100 sites in fakes | unchanged (D-11 (A)) |
 | `DecodeChannels` | comment only (`net/voice.rs:56`) | update the comment |
 | Feature flags | default features | unchanged (`rustls`, `legacy-udp`) |

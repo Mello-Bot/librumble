@@ -311,10 +311,9 @@ pub const RESYNC_AFTER: Duration = Duration::from_secs(5);
 /// - `Err(VoiceSessionError::Decrypt(DecryptError::Rejected))` → [`ResyncRule::on_decrypt_failure`];
 /// - `Err(VoiceSessionError::Decrypt(DecryptError::TooShort))` → nothing: upstream drops a datagram that short
 ///   before it decrypts, so it is neither a failure nor good;
-/// - `Ok(_)` or any other error (the datagram decrypted, then did not decode) → [`ResyncRule::on_decrypted`].
-///
 /// - `Err(VoiceSessionError::Decrypt(DecryptError::TooLong))` → nothing, as `TooShort`: the datagram is dropped before
-///   it is decrypted.
+///   it is decrypted;
+/// - `Ok(_)` or any other error (the datagram decrypted, then did not decode) → [`ResyncRule::on_decrypted`].
 ///
 /// [`ResyncRule::observe_datagram`] does this classification. Tunnelled packets are never decrypted and never
 /// count. The rule does not reset on a server-initiated resync (upstream does not either). A plain value without

@@ -301,19 +301,19 @@ impl Encoder {
 
     /// Reconfigures this encoder's application/preset. **Always rebuilds the underlying
     /// `opus::Encoder` from scratch** (unless `preset` already matches the live one — see below)
-    /// rather than calling `opus_encoder_ctl(OPUS_SET_APPLICATION_REQUEST)` on the live one — bugfix,
+    /// rather than calling `opus_encoder_ctl(OPUS_SET_APPLICATION_REQUEST)` on the live one, as
     /// confirmed against real libopus source (`opus_encoder.c`'s handler for that request): it rejects
     /// any change to `application` once the encoder has processed its first frame (`!st->first &&
     /// st->application != value` → `OPUS_BAD_ARG`), so a live mid-call preset switch would *always*
     /// fail once actually transmitting — there was never a real code path this could succeed through,
-    /// despite the CTL nominally being able to target a live encoder. `channels`/[`SAMPLE_RATE`] are
-    /// fixed for this encoder's whole life either way. The configuration set through this type (the sample rate
+    /// despite the CTL nominally being able to target a live encoder. The channel layout is fixed for this
+    /// encoder's whole life. The configuration set through this type (the sample rate
     /// given to [`Encoder::new`], the bitrate as last passed to `set_bitrate`, VBR and phase inversion) is
     /// reapplied to the new encoder, so a caller doesn't need to set it again after calling this, regardless of call
     /// order. The *configured* bitrate is reapplied, not the effective one libopus reports: `Bitrate::Auto` and
     /// `Bitrate::Max` stay what they were.
     ///
-    /// Bugfix (efficiency): guarded by a no-op check on the *current* preset — `rumble`'s
+    /// Efficiency: guarded by a no-op check on the *current* preset — `rumble`'s
     /// `VoicePath::update_options` calls this on every voice-settings change, including edits to
     /// unrelated fields (VAD threshold, bitrate, AGC gain), so without this guard an unrelated
     /// keystroke would rebuild the encoder from scratch for no reason.
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(encoder.preset(), Preset::Audio);
     }
 
-    /// Bugfix regression test: real libopus rejects `OPUS_SET_APPLICATION_REQUEST` once the encoder
+    /// Regression test: real libopus rejects `OPUS_SET_APPLICATION_REQUEST` once the encoder
     /// has processed its first frame (`opus_encoder.c`'s `!st->first && st->application != value` ->
     /// `OPUS_BAD_ARG`) — `preset_round_trips_through_the_encoder` above never encodes anything first,
     /// so it never exercised this. `set_preset` must succeed here too, exactly matching the live
@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(encoder.bitrate().unwrap(), Bitrate::Bits(24_000));
     }
 
-    /// Bugfix (efficiency): `set_preset` skips the rebuild entirely when `preset` already matches the
+    /// Efficiency: `set_preset` skips the rebuild entirely when `preset` already matches the
     /// live encoder (`rumble`'s `VoicePath::update_options` calls this on every voice-settings change,
     /// not just an actual preset switch) — this can't observe the rebuild being skipped directly, but
     /// confirms the no-op path is still a genuine no-op: idempotent, and doesn't disturb other state.
