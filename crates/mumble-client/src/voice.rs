@@ -101,7 +101,7 @@
 //! better-founded persistent-mode design rather than content-sniffing an inherently ambiguous byte.
 //!
 //! ## §6.1 point 4's three `CryptSetup` shapes, resolved
-//! Carried forward as an open question since STEP_3 → STEP_5 → STEP_6 → STEP_8: `classify_crypt_setup`
+//! Carried forward as an open question since STEP_3 → STEP_5 → STEP_6 → STEP_8: `SecretCryptSetup::classify`
 //! resolves it, confirmed against **both** sides' real upstream handlers (not just the client's), since
 //! understanding what the server does with the shapes a client itself sends was necessary to get this
 //! right: `mumble/src/mumble/Messages.cpp:1075-1099` (`MainWindow::msgCryptSetup`, client-received) and
@@ -120,6 +120,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{self, Bitrate, Decoder, Encoder, OpusError, Preset};
 use crate::handshake;
+pub use crate::message::SecretCryptSetup;
 use crate::udp;
 use crate::voice_crypto::{DecryptError, EncryptError, VoiceCryptState};
 
@@ -144,7 +145,8 @@ pub const MAX_OPUS_PAYLOAD: usize = 960;
 
 /// §5.1's two UDP wire formats, resolved once per session (see module docs for why not per-packet).
 ///
-/// Exhaustive on purpose: a new wire format needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new wire format needs the consumer to act, so the compiler shows every `match` that
+/// needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireFormat {
     /// ≥ Mumble 1.5: `MumbleUDP.proto`'s `Audio`/`Ping`, §5.1's `udp::NetHeader`-tagged format.
@@ -187,10 +189,10 @@ pub fn wire_format_for(server_version: Option<&mumble_proto::tcp::Version>) -> W
 /// itself the same way. Moving the arrays out by value copies them, and a copy that was moved or `Copy`-ed
 /// onto the stack is outside what a destructor can wipe: bind them by reference (`ref key`) where that is
 /// possible. This type is the library's own copy; the `CryptSetup` message it was classified from, and its
-/// frame in the transport buffers, are the caller's and the transport's to wipe (see
-/// [`HandshakeOutcome::crypt_setup`](crate::handshake::HandshakeOutcome::crypt_setup)).
+/// frame in the transport buffers, are wiped as described at [`SecretCryptSetup`].
 ///
-/// Exhaustive on purpose: the three shapes are those of upstream's handler; a new shape needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: the three shapes are those of upstream's handler; a new shape needs the consumer to
+/// act, so the compiler shows every `match` that needs a new arm.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CryptSetupUpdate {
     /// `key` + `client_nonce` + `server_nonce` all present: the *only* point the OCB2 key is ever set
@@ -261,27 +263,29 @@ fn fixed_bytes<const N: usize>(field: &'static str, bytes: &[u8]) -> Result<[u8;
     bytes.try_into().map_err(|_| CryptSetupFieldLengthError { field, expected: N, actual: bytes.len() })
 }
 
-/// Classifies a decoded `CryptSetup` message into one of §6.1 point 4's three shapes. Mirrors
-/// upstream's exact `if (has_key && has_client_nonce && has_server_nonce) ... else if (has_server_nonce)
-/// ... else` structure (`Messages.cpp:1082-1098`) rather than pattern-matching on `(key, client_nonce,
-/// server_nonce)` tuples directly, since the real condition's second branch does *not* require
-/// `client_nonce` to be absent — only that the first branch didn't already match.
-pub fn classify_crypt_setup(
-    msg: &mumble_proto::tcp::CryptSetup,
-) -> Result<CryptSetupUpdate, CryptSetupFieldLengthError> {
-    if let (Some(key), Some(client_nonce), Some(server_nonce)) = (&msg.key, &msg.client_nonce, &msg.server_nonce) {
-        return Ok(CryptSetupUpdate::InitialKeyExchange {
-            key: fixed_bytes("key", key)?,
-            client_nonce: fixed_bytes("client_nonce", client_nonce)?,
-            server_nonce: fixed_bytes("server_nonce", server_nonce)?,
-        });
+impl SecretCryptSetup {
+    /// Classifies the message into one of §6.1 point 4's three shapes. Mirrors upstream's exact
+    /// `if (has_key && has_client_nonce && has_server_nonce) ... else if (has_server_nonce) ... else` structure
+    /// (`Messages.cpp:1082-1098`) rather than pattern-matching on `(key, client_nonce, server_nonce)` tuples
+    /// directly, since the real condition's second branch does *not* require `client_nonce` to be absent: only that
+    /// the first branch didn't already match.
+    pub fn classify(&self) -> Result<CryptSetupUpdate, CryptSetupFieldLengthError> {
+        if let (Some(key), Some(client_nonce), Some(server_nonce)) =
+            (self.key(), self.client_nonce(), self.server_nonce())
+        {
+            return Ok(CryptSetupUpdate::InitialKeyExchange {
+                key: fixed_bytes("key", key)?,
+                client_nonce: fixed_bytes("client_nonce", client_nonce)?,
+                server_nonce: fixed_bytes("server_nonce", server_nonce)?,
+            });
+        }
+        if let Some(server_nonce) = self.server_nonce() {
+            return Ok(CryptSetupUpdate::ServerInitiatedDecryptIvResync {
+                server_nonce: fixed_bytes("server_nonce", server_nonce)?,
+            });
+        }
+        Ok(CryptSetupUpdate::UnexpectedShape)
     }
-    if let Some(server_nonce) = &msg.server_nonce {
-        return Ok(CryptSetupUpdate::ServerInitiatedDecryptIvResync {
-            server_nonce: fixed_bytes("server_nonce", server_nonce)?,
-        });
-    }
-    Ok(CryptSetupUpdate::UnexpectedShape)
 }
 
 /// Builds the empty client-initiated resync-*request* shape (§6.1 point 4's third shape, in its
@@ -453,7 +457,8 @@ impl DecodeChannels {
 /// One received voice-channel event after OCB2 decryption and wire-format dispatch, **without** the Opus
 /// decode: the payload of [`VoiceSession::decode_packet_raw`].
 ///
-/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawVoiceEvent {
     /// An audio frame with its still-encoded Opus payload.
@@ -489,7 +494,8 @@ pub enum RawVoiceEvent {
 
 /// One received voice-channel event, after OCB2 decryption and full wire-format dispatch.
 ///
-/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceEvent {
     Audio {
@@ -532,7 +538,8 @@ pub const MAX_FRAME_SAMPLES_PER_CHANNEL: usize = MAX_OPUS_FRAME_SAMPLES;
 /// [`VoiceSession::decode_packet_into`] and [`VoiceSession::decode_tunnel_packet_into`], with the
 /// same variants as [`VoiceEvent`].
 ///
-/// Exhaustive on purpose: a new kind of decoded voice needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new kind of decoded voice needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedVoice {
     /// An audio frame; its PCM was appended to the caller's buffer.
@@ -571,7 +578,8 @@ pub enum DecodedVoice {
 /// [`VoiceSession::decode_packet_raw_ref`] (borrowing the session's plaintext buffer) and
 /// [`VoiceSession::decode_tunnel_packet_raw_ref`] (borrowing the caller's payload).
 ///
-/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every `match` that needs a new arm.
+/// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every
+/// `match` that needs a new arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawVoiceEventRef<'a> {
     /// An audio frame with its still-encoded Opus payload.
@@ -814,14 +822,14 @@ impl VoiceSession {
     /// already configured by the caller (channel count, preset, bitrate — `rumble`'s concern, not
     /// this library's).
     ///
-    /// `crypt_setup` carries the voice key: wipe the caller's copy once the session exists
-    /// (`crypt_setup.zeroize()`, [`zeroize::Zeroize`] is implemented for it), as the session keeps its own.
+    /// `crypt_setup` carries the voice key and wipes itself when it is dropped; the session keeps its own copy of
+    /// the key schedule.
     pub fn new(
-        crypt_setup: &mumble_proto::tcp::CryptSetup,
+        crypt_setup: &SecretCryptSetup,
         server_version: Option<&mumble_proto::tcp::Version>,
         encoder: Encoder,
     ) -> Result<Self, VoiceSessionError> {
-        match classify_crypt_setup(crypt_setup)? {
+        match crypt_setup.classify()? {
             CryptSetupUpdate::InitialKeyExchange { ref key, ref client_nonce, ref server_nonce } => Ok(Self {
                 crypt: VoiceCryptState::new(key, *client_nonce, *server_nonce),
                 encoder,
@@ -854,14 +862,9 @@ impl VoiceSession {
     /// here. Returns the classified shape so the caller can react to `UnexpectedShape` (e.g. by
     /// sending `build_decrypt_iv_reply` back).
     ///
-    /// A message with a `key` carries the voice key: wipe it afterwards (`msg.zeroize()`;
-    /// [`zeroize::Zeroize`] is implemented for `CryptSetup`). The returned [`CryptSetupUpdate`] wipes itself
-    /// when dropped.
-    pub fn apply_crypt_setup_update(
-        &mut self,
-        msg: &mumble_proto::tcp::CryptSetup,
-    ) -> Result<CryptSetupUpdate, VoiceSessionError> {
-        let update = classify_crypt_setup(msg)?;
+    /// `msg` and the returned [`CryptSetupUpdate`] wipe themselves when dropped.
+    pub fn apply_crypt_setup_update(&mut self, msg: &SecretCryptSetup) -> Result<CryptSetupUpdate, VoiceSessionError> {
+        let update = msg.classify()?;
         match &update {
             CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce } => {
                 self.crypt = VoiceCryptState::new(key, *client_nonce, *server_nonce);
@@ -1460,13 +1463,13 @@ mod tests {
         (key, client_nonce, server_nonce)
     }
 
-    fn initial_key_exchange_message() -> mumble_proto::tcp::CryptSetup {
+    fn initial_key_exchange_message() -> SecretCryptSetup {
         let (key, client_nonce, server_nonce) = key_and_nonces();
-        mumble_proto::tcp::CryptSetup {
+        SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
             key: Some(key.to_vec()),
             client_nonce: Some(client_nonce.to_vec()),
             server_nonce: Some(server_nonce.to_vec()),
-        }
+        })
     }
 
     fn mono_encoder() -> Encoder {
@@ -1478,16 +1481,16 @@ mod tests {
     /// encrypt nonce is the server's decrypt nonce, and vice versa).
     fn session_pair(server_version: Option<&mumble_proto::tcp::Version>) -> (VoiceSession, VoiceSession) {
         let (key, client_nonce, server_nonce) = key_and_nonces();
-        let client_crypt_setup = mumble_proto::tcp::CryptSetup {
+        let client_crypt_setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
             key: Some(key.to_vec()),
             client_nonce: Some(client_nonce.to_vec()),
             server_nonce: Some(server_nonce.to_vec()),
-        };
-        let server_crypt_setup = mumble_proto::tcp::CryptSetup {
+        });
+        let server_crypt_setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
             key: Some(key.to_vec()),
             client_nonce: Some(server_nonce.to_vec()),
             server_nonce: Some(client_nonce.to_vec()),
-        };
+        });
 
         let client = VoiceSession::new(&client_crypt_setup, server_version, mono_encoder()).unwrap();
         let server = VoiceSession::new(&server_crypt_setup, server_version, mono_encoder()).unwrap();
@@ -2155,36 +2158,85 @@ mod tests {
     }
 
     #[test]
-    fn classify_crypt_setup_recognizes_all_three_shapes() {
+    fn secret_crypt_setup_classify_matches_upstream_shapes() {
         let (key, client_nonce, server_nonce) = key_and_nonces();
 
         assert_eq!(
-            classify_crypt_setup(&initial_key_exchange_message()).unwrap(),
+            initial_key_exchange_message().classify().unwrap(),
             CryptSetupUpdate::InitialKeyExchange { key, client_nonce, server_nonce }
         );
 
-        let resync = mumble_proto::tcp::CryptSetup { server_nonce: Some(server_nonce.to_vec()), ..Default::default() };
-        assert_eq!(
-            classify_crypt_setup(&resync).unwrap(),
-            CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce }
-        );
+        let resync = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
+            server_nonce: Some(server_nonce.to_vec()),
+            ..Default::default()
+        });
+        assert_eq!(resync.classify().unwrap(), CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce });
 
-        assert_eq!(
-            classify_crypt_setup(&mumble_proto::tcp::CryptSetup::default()).unwrap(),
-            CryptSetupUpdate::UnexpectedShape
-        );
+        assert_eq!(SecretCryptSetup::default().classify().unwrap(), CryptSetupUpdate::UnexpectedShape);
+
+        // Upstream's second branch does not require `client_nonce` to be absent: a `server_nonce` next to a
+        // `client_nonce` but without a key is still a resync.
+        let nonces_only = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
+            client_nonce: Some(client_nonce.to_vec()),
+            server_nonce: Some(server_nonce.to_vec()),
+            ..Default::default()
+        });
+        assert_eq!(nonces_only.classify().unwrap(), CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce });
     }
 
     #[test]
-    fn classify_crypt_setup_rejects_a_wrong_length_field() {
-        let bad = mumble_proto::tcp::CryptSetup { server_nonce: Some(vec![1, 2, 3]), ..Default::default() };
-        let err = classify_crypt_setup(&bad).unwrap_err();
+    fn secret_crypt_setup_classify_rejects_a_wrong_length_field() {
+        let bad = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
+            server_nonce: Some(vec![1, 2, 3]),
+            ..Default::default()
+        });
+        let err = bad.classify().unwrap_err();
         assert_eq!(err, CryptSetupFieldLengthError { field: "server_nonce", expected: NONCE_SIZE, actual: 3 });
     }
 
     #[test]
+    fn secret_crypt_setup_debug_is_redacted() {
+        let setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
+            key: Some(vec![0xAB; KEY_SIZE]),
+            client_nonce: None,
+            server_nonce: Some(vec![0xEF; NONCE_SIZE]),
+        });
+        let shown = format!("{setup:?}");
+        assert_eq!(shown, "SecretCryptSetup { key: present, client_nonce: absent, server_nonce: present }");
+        for byte in ["171", "239", "0xAB", "0xEF"] {
+            assert!(!shown.contains(byte), "{byte} leaked: {shown}");
+        }
+    }
+
+    #[test]
+    fn secret_crypt_setup_round_trips_through_as_proto() {
+        let sent = initial_key_exchange_message();
+        let wire = prost::Message::encode_to_vec(sent.as_proto());
+        let received = <mumble_proto::tcp::CryptSetup as prost::Message>::decode(wire.as_slice()).unwrap();
+        assert_eq!(SecretCryptSetup::from(received), sent);
+        assert_eq!(sent.key(), sent.as_proto().key.as_deref());
+    }
+
+    #[test]
+    fn secret_crypt_setup_wipes_by_its_field_type() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        let mut setup = initial_key_exchange_message();
+        assert_zeroize_on_drop(&setup);
+        assert!(setup.key().is_some());
+
+        setup.zeroize();
+
+        assert_eq!(setup.key().unwrap_or_default(), &[] as &[u8]);
+        assert_eq!(setup.client_nonce().unwrap_or_default(), &[] as &[u8]);
+        assert_eq!(setup.server_nonce().unwrap_or_default(), &[] as &[u8]);
+    }
+
+    #[test]
     fn voice_session_new_rejects_a_non_initial_crypt_setup() {
-        let resync = mumble_proto::tcp::CryptSetup { server_nonce: Some(vec![0u8; NONCE_SIZE]), ..Default::default() };
+        let resync = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
+            server_nonce: Some(vec![0u8; NONCE_SIZE]),
+            ..Default::default()
+        });
         assert!(matches!(
             VoiceSession::new(&resync, None, mono_encoder()),
             Err(VoiceSessionError::NotAnInitialKeyExchange)
@@ -2224,8 +2276,10 @@ mod tests {
         assert_eq!(client.crypt_state().resync(), 0);
 
         let new_server_nonce = server.crypt_state().encrypt_iv();
-        let resync_msg =
-            mumble_proto::tcp::CryptSetup { server_nonce: Some(new_server_nonce.to_vec()), ..Default::default() };
+        let resync_msg = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
+            server_nonce: Some(new_server_nonce.to_vec()),
+            ..Default::default()
+        });
 
         let update = client.apply_crypt_setup_update(&resync_msg).unwrap();
         assert_eq!(update, CryptSetupUpdate::ServerInitiatedDecryptIvResync { server_nonce: new_server_nonce });
@@ -2594,11 +2648,11 @@ mod tests {
 
     #[test]
     fn debug_redacts_key_material() {
-        let setup = mumble_proto::tcp::CryptSetup {
+        let setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
             key: Some(vec![0xAB; KEY_SIZE]),
             client_nonce: Some(vec![0xCD; NONCE_SIZE]),
             server_nonce: Some(vec![0xCD; NONCE_SIZE]),
-        };
+        });
         let session = VoiceSession::new(&setup, Some(&modern_server_version()), mono_encoder()).unwrap();
         let shown = format!("{session:?}");
         assert_eq!(

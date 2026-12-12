@@ -15,7 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::connection::ClientType;
 use crate::limits::ServerTextLimits;
-use crate::message::{self, Message, MessageError};
+use crate::message::{self, Message, MessageError, SecretCryptSetup};
 use crate::tcp::{FrameReader, FramingError, MessageType, HEADER_LEN};
 
 /// The `version_v2` wire blob's bit layout, confirmed against upstream `mumble/src/Version.h:24-42`
@@ -241,19 +241,17 @@ fn build_authenticate_message(credentials: &Credentials, client_type: ClientType
 ///
 /// # Key material
 ///
-/// `crypt_setup` holds the voice key in ordinary heap buffers, and the struct does not wipe them on drop
-/// (a `Drop` impl would stop callers moving the other fields out). Once the `VoiceSession` is built from it
-/// ([`VoiceSession::new`](crate::voice::VoiceSession::new)), call
-/// `outcome.crypt_setup.zeroize()` (`mumble_proto::tcp::CryptSetup` implements [`zeroize::Zeroize`]), or
-/// move it into a `Zeroizing<CryptSetup>`. The copies in rustls's and this crate's read buffers are not
-/// reachable from here.
+/// `crypt_setup` is a [`SecretCryptSetup`]: it wipes itself when dropped, also when a later `CryptSetup` replaces it
+/// before `ServerSync`, and so does every clone. The struct has no `Drop` of its own, so the other fields can still
+/// be moved out. The copies in rustls's buffers are not reachable from here; see [`SecretCryptSetup`] for the
+/// complete list of what stays unwiped.
 #[derive(Clone, Default)]
 pub struct HandshakeOutcome {
     pub session: u32,
     pub max_bandwidth: Option<u32>,
     pub welcome_text: Option<String>,
     pub permissions: Option<u64>,
-    pub crypt_setup: Option<mumble_proto::tcp::CryptSetup>,
+    pub crypt_setup: Option<SecretCryptSetup>,
     /// The server's own `Version` message — confirmed against upstream (`mumble/src/murmur/
     /// Server.cpp:1516-1527`, `Server::encrypted()`) that the server sends this unprompted, right
     /// after the TLS handshake completes, independent of whatever order it arrives relative to the
@@ -565,7 +563,7 @@ mod tests {
         assert_eq!(outcome.max_bandwidth, Some(72000));
         assert_eq!(outcome.welcome_text.as_deref(), Some("hi"));
         assert_eq!(outcome.permissions, Some(0xF));
-        assert_eq!(outcome.crypt_setup.unwrap().key, Some(vec![1, 2, 3]));
+        assert_eq!(outcome.crypt_setup.unwrap().key(), Some([1u8, 2, 3].as_slice()));
         assert_eq!(outcome.server_version.unwrap().version_v2, Some(pack_version_v2(1, 5, 735)));
         assert_eq!(outcome.channel_states.len(), 1);
         assert_eq!(outcome.user_states.len(), 1);
@@ -581,6 +579,31 @@ mod tests {
             }
             other => panic!("expected Authenticate, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_crypt_setup_before_server_sync_replaces_the_first() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        for key in [[0x11u8; 16], [0x22u8; 16]] {
+            message::write_message(
+                &mut server,
+                MessageType::CryptSetup,
+                &mumble_proto::tcp::CryptSetup { key: Some(key.to_vec()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        }
+        message::write_message(
+            &mut server,
+            MessageType::ServerSync,
+            &mumble_proto::tcp::ServerSync { session: Some(1), ..Default::default() },
+        )
+        .await
+        .unwrap();
+
+        let outcome = perform_handshake(&mut client, &client_info(), &credentials()).await.unwrap();
+
+        assert_eq!(outcome.crypt_setup.unwrap().key(), Some([0x22u8; 16].as_slice()));
     }
 
     #[tokio::test]
@@ -668,11 +691,11 @@ mod tests {
         let outcome = HandshakeOutcome {
             session: 7,
             welcome_text: Some("welcome".into()),
-            crypt_setup: Some(mumble_proto::tcp::CryptSetup {
+            crypt_setup: Some(SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
                 key: Some(vec![0xAB; 16]),
                 client_nonce: Some(vec![0xCD; 16]),
                 server_nonce: Some(vec![0xEF; 16]),
-            }),
+            })),
             ..Default::default()
         };
         let shown = format!("{outcome:?}");

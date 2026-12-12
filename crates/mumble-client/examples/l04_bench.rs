@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use bytes::BytesMut;
 use mumble_client::codec::{self, Bitrate, Decoder, Encoder, Preset};
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto;
 use mumble_client::udp;
 use mumble_client::voice::{VoiceSession, MAX_FRAME_SAMPLES_PER_CHANNEL};
@@ -38,11 +39,11 @@ fn encoder() -> Encoder {
 
 /// A client session and the server's side of its crypto.
 fn rig() -> (VoiceSession, VoiceCryptState) {
-    let setup = mumble_proto::tcp::CryptSetup {
+    let setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
         key: Some(KEY.to_vec()),
         client_nonce: Some(nonce(1).to_vec()),
         server_nonce: Some(nonce(2).to_vec()),
-    };
+    });
     let version = mumble_proto::tcp::Version {
         version_v2: Some((1u64 << 48) | (5u64 << 32) | (735u64 << 16)),
         ..Default::default()

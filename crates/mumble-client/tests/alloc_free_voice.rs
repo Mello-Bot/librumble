@@ -12,6 +12,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use mumble_client::codec::{self, Encoder};
+use mumble_client::message::SecretCryptSetup;
 use mumble_client::mumble_proto;
 use mumble_client::udp;
 use mumble_client::voice::{VoiceSession, VoiceSessionError};
@@ -107,11 +108,11 @@ struct Rig {
 }
 
 fn rig(version: Option<&mumble_proto::tcp::Version>, encoder: Encoder) -> Rig {
-    let setup = mumble_proto::tcp::CryptSetup {
+    let setup = SecretCryptSetup::from(mumble_proto::tcp::CryptSetup {
         key: Some(KEY.to_vec()),
         client_nonce: Some(nonce(1).to_vec()),
         server_nonce: Some(nonce(2).to_vec()),
-    };
+    });
     let session = VoiceSession::new(&setup, version, encoder).unwrap();
     let server = VoiceCryptState::new(&KEY, nonce(2), nonce(1));
     Rig { session, server }

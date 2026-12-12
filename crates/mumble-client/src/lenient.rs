@@ -37,7 +37,9 @@ const WIRE_END_GROUP: u8 = 4;
 const WIRE_FIXED32: u8 = 5;
 
 /// The field table of the message a frame of `message_type` carries; `None` for `UdpTunnel`, whose payload
-/// is not a protobuf message.
+/// is not a protobuf message, and for `CryptSetup`: the server builds it for this client alone and never forwards
+/// another user's text through it, so there is nothing to repair, and the repair would rebuild the payload in
+/// growing buffers that leave key bytes in freed memory.
 pub(crate) fn fields_for(message_type: MessageType) -> Option<&'static MessageFields> {
     let name = match message_type {
         MessageType::Version => "MumbleProto.Version",
@@ -55,7 +57,7 @@ pub(crate) fn fields_for(message_type: MessageType) -> Option<&'static MessageFi
         MessageType::PermissionDenied => "MumbleProto.PermissionDenied",
         MessageType::Acl => "MumbleProto.ACL",
         MessageType::QueryUsers => "MumbleProto.QueryUsers",
-        MessageType::CryptSetup => "MumbleProto.CryptSetup",
+        MessageType::CryptSetup => return None,
         MessageType::ContextActionModify => "MumbleProto.ContextActionModify",
         MessageType::ContextAction => "MumbleProto.ContextAction",
         MessageType::UserList => "MumbleProto.UserList",
@@ -365,7 +367,7 @@ mod tests {
         for id in 0..=26u16 {
             let message_type = MessageType::try_from(id).expect("every id of the catalog is known");
             match message_type {
-                MessageType::UdpTunnel => assert!(fields_for(message_type).is_none()),
+                MessageType::UdpTunnel | MessageType::CryptSetup => assert!(fields_for(message_type).is_none()),
                 other => assert!(fields_for(other).is_some(), "no field table for {other:?}"),
             }
         }
