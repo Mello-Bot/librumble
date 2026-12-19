@@ -15,7 +15,6 @@ consumers' pins moved together.
 
 | Id | Item | Source | Status |
 | --- | --- | --- | --- |
-| F-R1-2 | `CryptOcb2::decrypt` authenticated nothing with an empty tag and panicked with one longer than 16 bytes (inherited from libmumble) | review 2 | open (Mello-Bot/librumble#9) |
 | F-R1-8 | Project rules not enforced by tools: no workspace `[lints]` table, missing docs (161 items in `mumble-client`), `#[allow]` without `reason` | review 8 | owner |
 | F-R1-13 | Comments that are not timeless, and 21 references to `PORTING.md`, which is not in the repository | review 13 | owner |
 | F-R1-10b | SPKI pins (`CertificatePin` constructor over the public key; needs an X.509 parser) | WP-L06 D-2 | open |
@@ -40,6 +39,7 @@ consumers' pins moved together.
 
 | Id | Item | Closed by |
 | --- | --- | --- |
+| F-R1-2 | `CryptOcb2::decrypt` authenticated nothing with an empty tag and panicked with one longer than 16 bytes (inherited from libmumble) | fix(mumble-crypto)! of Mello-Bot/librumble#9: the tag is always authenticated |
 | F-R1-10g | A verifier that refuses every server certificate and reports the presented one in a `CertificatePinMismatch`, so that a client with no roots and no pin needs no sentinel pin (rumble's `client_cert_tls::no_roots_sentinel`, 32 zero bytes) | feat(tls): `refuse_server_certificate`, tests `a_refusing_config_refuses_the_server_and_reports_its_certificate` and `a_refusing_config_replaces_a_pinned_verifier`; rumble drops its sentinel when it moves its pin |
 | F-R1-1 | Recursive decode of the legacy `0xF8` varint marker (`udp/legacy.rs`) and an unbounded `UDPTunnel` payload: a server that claims to be pre-1.5 can abort the process (stack overflow, reproduced) | fix(legacy-udp) and fix(voice) of WP-L06; a distinct error for over-nested markers is wave 2 (row below) |
 | F-R1-5 | One Opus decoder per server-chosen `sender_session`, without a cap | feat(voice) of WP-L06 |
