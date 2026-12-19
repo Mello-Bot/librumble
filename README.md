@@ -7,10 +7,27 @@ A from-scratch Rust implementation of the Mumble client protocol, split into sma
 - `mumble-client` - framing, TLS, handshake, ping, voice (Opus) and a connection API on top of tokio.
 - `mumble-server` - reserved for optional server-side support.
 
+> [!WARNING]
+> **AI-written code.** This library is "vibe-coded": its code, tests and documentation were written almost
+> entirely by AI coding agents (Claude Code). A human maintainer set the goals, took the design decisions and
+> approved every merge, and the work followed a written process (plans, adversarial reviews, tests,
+> conformance runs against a real Mumble server), recorded in `porting/`. No independent human expert has
+> audited the code, the cryptography (OCB2-AES128) and the TLS handling included.
+>
+> Use it at your own risk: it is provided "as is", without warranty of any kind (see the licences). Review it
+> yourself before relying on it where a defect or a security flaw could cause harm.
+
 ## Status
 
-Unpublished and early-stage: the protocol layers are implemented and have been checked against a real
-Mumble 1.5 server, but the API may still change. Design notes and per-step logs live in `porting/`.
+Early-stage: the protocol layers are implemented and have been checked against a real Mumble 1.5 server,
+but the API may still change between releases. The crates are not published on crates.io; depend on them
+through git, pinned to a tag or a commit:
+
+```toml
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", tag = "vX.Y.Z" }
+```
+
+Design notes and per-step logs live in `porting/`.
 
 Suitable as the base of a long-running client or bot:
 
@@ -66,7 +83,32 @@ A live compatibility check is available as an example; it needs a reachable serv
 MUMBLE_TEST_HOST=... MUMBLE_TEST_PASSWORD=... cargo run -p mumble-client --example live_compat
 ```
 
+## Security
+
+`tls::client_config` accepts any server certificate: a client built on it sends its password to whoever
+answers, a man in the middle included. Verify the server with `tls::pin_server_certificate` or
+`tls::pin_or_pkix_server_certificate` (see above). The open items, security ones included, are listed in
+`porting/FOLLOW-UPS.md`.
+
+Please report vulnerabilities privately, through the repository's "Security" tab, rather than in a public
+issue.
+
+## Sources
+
+librumble ports and completes these projects, which served as references for the protocol and its behaviour:
+
+- [libmumble](https://github.com/mumble-voip/libmumble), the Mumble protocol library this project ports.
+- [Mumble](https://github.com/mumble-voip/mumble), the official client and server: the behaviour libmumble
+  does not cover (timeouts, keep-alive, UDP and TCP-tunnel voice transport, crypt resync, certificate trust)
+  follows it, and the protocol definitions in `proto/` come from it.
+- [pymumble-typed](https://github.com/Mello-Bot/pymumble-typed), used in the early phases to compare the
+  wire format and the order of messages.
+
 ## Licence
 
-Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The files in
-`proto/` come from Mumble and are BSD 3-clause licensed (see `proto/README.md`).
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Parts of this project are derived from libmumble, Copyright (C) 2022 The Mumble Developers, and are
+distributed under the BSD 3-clause licence; its full text, which must be kept, is in
+[LICENSE-BSD-libmumble](LICENSE-BSD-libmumble). The files in `proto/` come from Mumble and are BSD 3-clause
+licensed as well (see `proto/README.md`).
