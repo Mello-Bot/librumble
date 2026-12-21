@@ -24,7 +24,7 @@ but the API may still change between releases. The crates are not published on c
 through git, pinned to a tag or a commit:
 
 ```toml
-mumble-client = { git = "https://github.com/Mello-Bot/librumble", tag = "vX.Y.Z" }
+mumble-client = { git = "https://github.com/Mello-Bot/librumble", tag = "v2.1.17" }
 ```
 
 Design notes and per-step logs live in `porting/`.
