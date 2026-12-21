@@ -10,8 +10,8 @@ list of the bits here, taken from the bot's; the bot switches to it when the own
 
 ## What changed
 - New module `mumble_client::permissions` with `Permissions`, a newtype over the wire bits: the constants of upstream's
-  `ChanACL::Perm` (`src/ACL.h`), `from_bits`, `bits`, `contains`, `is_empty`, `|` and `|=`. Same code, names and tests as
-  `mumble-bot/src/ids.rs`, so the bot's switch is an import.
+  `ChanACL::Perm` (`src/ACL.h`), `from_bits`, `bits`, `contains`, `is_empty`, `|` and `|=`. Same names and tests as
+  `mumble-bot/src/ids.rs`.
 - Unknown bits are kept, so a newer server's permissions survive a round trip.
 
 ## Not included
@@ -19,5 +19,7 @@ list of the bits here, taken from the bot's; the bot switches to it when the own
   it. It stays with the consumers until two of them need the same thing.
 - `ServerSync.permissions` is a `uint64` on the wire and stays so in `HandshakeOutcome`; the bits in use fit in 32.
 
-## For the bot, when it aligns
-Replace `ids::Permissions` with a re-export of `mumble_client::permissions::Permissions`.
+## The bot
+Aligned in its WP-B07 (2026-12-21). It takes the values from here but keeps its own type: its ADR-0014 allows no librumble
+type in its public API, and its type also has a `Display` with the names of the permissions. The re-export first proposed
+here did not take either into account.
