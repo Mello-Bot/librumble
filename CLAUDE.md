@@ -32,13 +32,28 @@ full note.
 ## General Rust skills (BeautifulRust)
 
 The `beautiful-rust` plugin ([BeautifulRust](https://github.com/morganlinton/BeautifulRust), MIT) adds general Rust
-guidance, the same as in `near` (`near/CLAUDE.md`, "General Rust skills"):
+guidance, the same as in `near` (`near/CLAUDE.md`, "General Rust skills"). Its skills and tools are **project tools**
+(owner, 2026-12-21): load the matching skill before the work in the "When" column, also for small changes, and pass this
+on to sub-agents that write or review Rust.
 
 | Skill | When | Use |
 | --- | --- | --- |
 | `beautiful-rust:rust-best-practices` | planning or writing Rust | Idiomatic types, APIs, errors, ownership, async and tests. |
 | `beautiful-rust:rust-review` | reviewing Rust | A prioritized review where every finding cites its rule and gives a fix. |
 | `beautiful-rust:rust-port` | carrying behaviour over from another implementation | Behaviour-preserving checks of a port; the plans and work logs of this repository replace the `PORTING.md` the skill writes. |
+
+The plugin's MCP server, `beautiful-rust` in `.mcp.json`, has four read-only tools:
+
+| Tool | When |
+| --- | --- |
+| `search_guidance` | Quoting or citing a Rust rule, in a plan or a review. |
+| `explain_lint` | Deciding what to do about a rustc or clippy lint. |
+| `get_crate_versions` | Before adding or upgrading a dependency: newest version, minimum Rust version, features. |
+| `get_crate_dependencies` | Before adding a dependency: what it pulls in. |
+
+The server is hosted by the plugin's author and, unlike the plugin, is not pinned to a commit. Send it only search
+phrases, lint names and public crate names, never code or details of this project. When it is not reachable, use the
+skills and crates.io directly.
 
 **Precedence.** This repository's rules win over the plugin's: this file, its plans and decisions (ADRs) and the rules
 it adopts from other files, in that order. Where the plugin advises otherwise (for example `expect` with a reason, a
@@ -53,5 +68,6 @@ and enables the plugin. Claude Code applies it once the folder is trusted; insta
 claude plugin install beautiful-rust@beautiful-rust --scope project
 ```
 
-Cloud sessions on claude.ai take their plugins from the account, not from this file. Moving the pin is a reviewed
+Claude Code asks once per clone to approve the server in `.mcp.json`. Cloud sessions on claude.ai take their plugins from
+the account, not from this file, and reach the server only if their environment allows `mcp.beautifulrust.dev`. Moving the pin is a reviewed
 change: read the plugin's diff between the two commits before committing the new `sha`.
