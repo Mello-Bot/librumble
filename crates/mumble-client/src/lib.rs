@@ -18,6 +18,7 @@
 
 pub use mumble_proto;
 
+pub mod blob;
 pub mod codec;
 pub mod connect;
 pub mod connection;
