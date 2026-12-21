@@ -42,14 +42,14 @@ on to sub-agents that write or review Rust.
 | `beautiful-rust:rust-review` | reviewing Rust | A prioritized review where every finding cites its rule and gives a fix. |
 | `beautiful-rust:rust-port` | carrying behaviour over from another implementation | Behaviour-preserving checks of a port; the plans and work logs of this repository replace the `PORTING.md` the skill writes. |
 
-The plugin's MCP server, `beautiful-rust` in `.mcp.json`, has four read-only tools:
+The plugin's MCP server, `beautiful-rust` in `.mcp.json`, has these read-only tools:
 
 | Tool | When |
 | --- | --- |
 | `search_guidance` | Quoting or citing a Rust rule, in a plan or a review. |
 | `explain_lint` | Deciding what to do about a rustc or clippy lint. |
 | `get_crate_versions` | Before adding or upgrading a dependency: newest version, minimum Rust version, features. |
-| `get_crate_dependencies` | Before adding a dependency: what it pulls in. |
+| `get_crate_dependencies` | Before adding a dependency: what it pulls in. Documented, but not yet offered by the server on 2026-12-21; use crates.io until it is. |
 
 The server is hosted by the plugin's author and, unlike the plugin, is not pinned to a commit. Send it only search
 phrases, lint names and public crate names, never code or details of this project. When it is not reachable, use the
