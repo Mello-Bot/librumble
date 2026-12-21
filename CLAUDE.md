@@ -22,6 +22,11 @@ the `near` repository on 2026-12-05. New work packages (`WP-L03` onward) are pla
 Shared behaviour that both `rumble` and `librumble-bot` need belongs here, at the lowest common layer; the upper
 layers align afterwards, when the owner says so.
 
+**`librumble-bot` stays aligned (owner, 2026-12-21).** A change here that the bot has an equivalent of is followed by the
+bot's alignment in the same piece of work, without asking again. `near` pins the bot's version, so this is safe for it:
+tell the main `near` session what changed. Content the library hands over must suit both a consumer that keeps it in
+memory (`rumble`) and one that stores it on disk (`near`, through the bot).
+
 ## Build disk space in cloud sessions
 
 Cloud sessions have a small, fixed disk allowance. This repository's `target/` is 2-3 GB; a `rumble` build next to

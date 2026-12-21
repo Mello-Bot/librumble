@@ -23,7 +23,6 @@ consumers' pins moved together.
 | F-R1-10e | near stores a pin per Mumble client or records the first certificate, and shows a changed one | WP-L06 D-14 | upstream (near) |
 | F-R1-5b | Measure the libopus decoder state size (`opus_decoder_get_size`) and correct the estimate in the rustdoc of `DEFAULT_MAX_DECODERS` | WP-L06 D-6 | open |
 | F-R1-A1 | Shared server-state model (roster reducer): rumble (`state/roster.rs`) and librumble-bot (`state/apply.rs`) each have one, with different `ChannelRemove` semantics. Against PORTING §10: a separate plan and an ADR after both waves (owner, 2026-12-11) | review "b" 1; librumble-bot review A1 | owner (separate plan) |
-| F-R1-A2 | Blob model (empty, inline or hash field; Murmur's 128 UTF-16 rule; `RequestBlob` answer recognition); rumble does not handle hash-only textures | librumble-bot review A2 | open |
 | F-R1-A3 | Adaptive frame limit after `ServerConfig` in `Connection`/`ConnectionReader` | librumble-bot review A3 | open |
 | F-R1-A4 | Typed `PermissionDenied` kinds (the typed `Reject` half is closed by WP-L07; the bot already types `PermissionDenied`, an additive method later) | librumble-bot review A4 | open |
 | F-R1-A5 | A small voice driver: decrypt-IV answer, resync request, UDP ping numbering and RTT (`PingClock`), also filling the `Ping` fields `PingStats` lacks | review "b" 5; librumble-bot review A5 | open |
@@ -61,3 +60,4 @@ consumers' pins moved together.
 | F-R1-1c | `DecryptError::TooLong`: a pre-decryption limit on UDP datagrams (1024 like the official client, or 1028 like Murmur's largest), treated by `ResyncRule` as neither failure nor good | `feat(voice-crypto)!` and `feat(voice)` of WP-L07: `DecryptError::TooLong`, `MAX_DATAGRAM_LEN`, `ResyncRule::observe_datagram` |
 | F-R1-4b | Wiping librumble's own read-path copies of a `CryptSetup` frame (`tcp.rs` frame buffer); rustls's own buffers stay out of reach | `fix(tcp)` of WP-L07: the read-path copies of a `CryptSetup` frame are wiped (residuals in F-L07-2) |
 | F-R1-4c | A second `CryptSetup` during the handshake overwrites the first in `HandshakeOutcome` without wiping it (`handshake.rs:329`) | `feat(voice)!` of WP-L07: a second `CryptSetup` replaces the first and the replaced one wipes itself |
+| F-R1-A2 | Blob model (empty, inline or hash field; Murmur's 128 UTF-16 rule; `RequestBlob` answer recognition) | WP-L09: `mumble_client::blob`; each consumer keeps its own storage |
