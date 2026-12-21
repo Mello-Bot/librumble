@@ -25,6 +25,7 @@ pub mod handshake;
 mod lenient;
 pub mod limits;
 pub mod message;
+pub mod permissions;
 pub mod ping;
 pub mod tcp;
 #[cfg(feature = "rustls")]
