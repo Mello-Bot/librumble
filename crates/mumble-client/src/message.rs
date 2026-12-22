@@ -106,7 +106,7 @@ impl std::fmt::Debug for Message {
             Message::BanList(m) => f.debug_tuple("BanList").field(m).finish(),
             Message::TextMessage(m) => f.debug_tuple("TextMessage").field(m).finish(),
             Message::PermissionDenied(m) => f.debug_tuple("PermissionDenied").field(m).finish(),
-            Message::Acl(m) => f.debug_tuple("Acl").field(m).finish(),
+            Message::Acl(m) => f.debug_tuple("Acl").field(&without_tokens(m)).finish(),
             Message::QueryUsers(m) => f.debug_tuple("QueryUsers").field(m).finish(),
             Message::CryptSetup(_) => f.debug_tuple("CryptSetup").field(&format_args!("<redacted>")).finish(),
             Message::ContextActionModify(m) => f.debug_tuple("ContextActionModify").field(m).finish(),
@@ -123,6 +123,19 @@ impl std::fmt::Debug for Message {
             Message::Other(m) => f.debug_tuple("Other").field(m).finish(),
         }
     }
+}
+
+/// The rules without the access tokens they name: the password of a channel is one of them.
+fn without_tokens(acl: &mumble_proto::tcp::Acl) -> mumble_proto::tcp::Acl {
+    let mut acl = acl.clone();
+    for group in acl.acls.iter_mut().filter_map(|rule| rule.group.as_mut()) {
+        // The server skips any of these in front of a name, and `#` among them makes the name a token.
+        let prefix = group.len() - group.trim_start_matches(['!', '~', '#', '$']).len();
+        if group[..prefix].contains('#') {
+            group.replace_range(prefix.., "<redacted>");
+        }
+    }
+    acl
 }
 
 /// A `CryptSetup` message received from the server: the OCB2 key and nonces, or a nonce resync.
@@ -584,6 +597,22 @@ mod tests {
         let err = read_message(&mut cursor).await.unwrap_err();
 
         assert!(matches!(err, MessageError::Decode(_)));
+    }
+
+    #[test]
+    fn message_debug_redacts_the_tokens_of_acl() {
+        let shown = |group: &str| {
+            let rule = mumble_proto::tcp::acl::ChanAcl { group: Some(group.into()), ..Default::default() };
+            format!("{:?}", Message::Acl(mumble_proto::tcp::Acl { acls: vec![rule], ..Default::default() }))
+        };
+        for (group, expected) in
+            [("#secret", "\"#<redacted>\""), ("!~#secret", "\"!~#<redacted>\""), ("#$secret", "\"#$<redacted>\"")]
+        {
+            let shown = shown(group);
+            assert!(shown.contains(expected) && !shown.contains("secret"), "{shown}");
+        }
+        assert!(shown("~sub,0,1").contains("~sub,0,1"));
+        assert!(shown("admin").contains("admin"));
     }
 
     #[test]
