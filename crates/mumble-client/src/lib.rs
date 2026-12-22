@@ -18,6 +18,7 @@
 
 pub use mumble_proto;
 
+pub mod backoff;
 pub mod blob;
 pub mod codec;
 pub mod connect;
@@ -28,6 +29,7 @@ pub mod limits;
 pub mod message;
 pub mod permissions;
 pub mod ping;
+pub mod server_ping;
 pub mod tcp;
 #[cfg(feature = "rustls")]
 pub mod tls;

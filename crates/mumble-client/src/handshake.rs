@@ -19,7 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::connection::{ClientType, ConnectionOptions};
 use crate::limits::ServerTextLimits;
 use crate::message::{self, Message, MessageError, SecretCryptSetup};
-use crate::tcp::{FrameReader, FramingError, MessageType, HEADER_LEN};
+use crate::tcp::{FrameReader, FramingError, MessageType, PayloadTooLarge, HEADER_LEN};
 
 /// The `version_v2` wire blob's bit layout, confirmed against upstream `mumble/src/Version.h:24-42`
 /// and `libmumble/include/mumble/Types.hpp:79-103` (same layout; the fork calls the fourth field
@@ -234,6 +234,22 @@ fn build_authenticate_message(credentials: &Credentials, client_type: ClientType
     })
 }
 
+/// The frame that replaces the access tokens of a client that is already logged in: an `Authenticate` with tokens only.
+pub(crate) fn access_tokens_frame(tokens: &[Zeroizing<String>]) -> Result<Zeroizing<Vec<u8>>, PayloadTooLarge> {
+    let message = SecretAuthenticate(mumble_proto::tcp::Authenticate {
+        tokens: tokens.iter().map(|token| token.as_str().to_owned()).collect(),
+        ..Default::default()
+    });
+    encode_secret_frame(&message)
+}
+
+/// Encodes `message` into a buffer of its exact size, which is zeroed on drop. A buffer that grew would leave copies.
+fn encode_secret_frame(message: &SecretAuthenticate) -> Result<Zeroizing<Vec<u8>>, PayloadTooLarge> {
+    let mut frame = Zeroizing::new(Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&message.0)));
+    message::encode_frame_into(&mut *frame, MessageType::Authenticate, &message.0)?;
+    Ok(frame)
+}
+
 /// What the handshake produced once `ServerSync` is received: the client's own session ID plus
 /// whatever `CryptSetup`/`ChannelState`/`UserState` arrived along the way. §6.1 point 3 notes
 /// `ChannelState`/`UserState` are a standing state-update stream, not a one-shot burst — the ones
@@ -373,6 +389,22 @@ impl std::fmt::Display for RejectKind {
 }
 
 impl RejectKind {
+    /// Whether the same login is refused again until a person changes something: a wrong password, an invalid name, a
+    /// missing certificate, an incompatible version, an authenticator that says no.
+    ///
+    /// A name in use, a full server and the like pass by themselves. So may a kind this crate does not know.
+    pub fn is_configuration(self) -> bool {
+        matches!(
+            self,
+            Self::WrongServerPassword
+                | Self::WrongUserPassword
+                | Self::InvalidUsername
+                | Self::NoCertificate
+                | Self::WrongVersion
+                | Self::AuthenticatorFail
+        )
+    }
+
     fn from_raw(raw: Option<i32>) -> Self {
         use mumble_proto::tcp::reject::RejectType;
         let Some(raw) = raw else { return Self::None };
@@ -742,10 +774,7 @@ async fn send_handshake_messages<S: AsyncWrite + Unpin>(
     stream.write_all(&frame).await.map_err(FramingError::from)?;
 
     let authenticate = build_authenticate_message(credentials, client_type);
-    let mut secret_frame =
-        Zeroizing::new(Vec::with_capacity(HEADER_LEN + prost::Message::encoded_len(&authenticate.0)));
-    message::encode_frame_into(&mut *secret_frame, MessageType::Authenticate, &authenticate.0)
-        .map_err(FramingError::from)?;
+    let secret_frame = encode_secret_frame(&authenticate).map_err(FramingError::from)?;
     stream.write_all(&secret_frame).await.map_err(FramingError::from)?;
     stream.flush().await.map_err(FramingError::from)?;
     Ok(())
@@ -1081,6 +1110,24 @@ mod tests {
         assert!(credentials.has_password());
         assert_eq!(credentials.token_count(), 2);
         assert_eq!(credentials.password.as_ref().map(|password| password.as_str()), Some("hunter2-secret"));
+    }
+
+    #[test]
+    fn only_refusals_a_person_must_fix_are_about_the_configuration() {
+        use RejectKind as K;
+        for kind in [
+            K::WrongServerPassword,
+            K::WrongUserPassword,
+            K::InvalidUsername,
+            K::NoCertificate,
+            K::WrongVersion,
+            K::AuthenticatorFail,
+        ] {
+            assert!(kind.is_configuration(), "{kind:?}");
+        }
+        for kind in [K::None, K::UsernameInUse, K::ServerFull, K::NoNewConnections, K::Unknown(99)] {
+            assert!(!kind.is_configuration(), "{kind:?}");
+        }
     }
 
     #[test]
