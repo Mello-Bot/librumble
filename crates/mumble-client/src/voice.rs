@@ -467,6 +467,10 @@ pub enum RawVoiceEvent {
         frame_number: u64,
         /// The context the audio was sent in: 0 normal speech, 1 shout, 2 whisper, 3 channel listener.
         context: u32,
+        /// How loud the server asks to play it, a factor that is finite and above zero: 1.0 for unchanged. Other values
+        /// come from the volume a user set for a channel they listen to. A server can ask for any factor, so whoever
+        /// plays the audio sets the ceiling.
+        volume_adjustment: f32,
         /// One Opus packet, exactly as received.
         opus_data: Vec<u8>,
         /// Whether this frame ends the transmission.
@@ -505,6 +509,10 @@ pub enum VoiceEvent {
         /// The context this audio was sent in — 0 normal speech, 1 shout, 2 whisper, 3 channel
         /// listener (§4.3's `Audio.Header::Context`).
         context: u32,
+        /// How loud the server asks to play it, a factor that is finite and above zero: 1.0 for unchanged. Other values
+        /// come from the volume a user set for a channel they listen to. A server can ask for any factor, so whoever
+        /// plays the audio sets the ceiling.
+        volume_adjustment: f32,
         /// Decoded PCM, `i16`, interleaved per [`VoiceSession::decode_channels`]: mono by default
         /// (so "interleaved" is vacuous), left/right pairs after
         /// [`VoiceSession::set_decode_channels`]`(`[`Channels::Stereo`]`)`.
@@ -538,7 +546,7 @@ pub const MAX_FRAME_SAMPLES_PER_CHANNEL: usize = MAX_OPUS_FRAME_SAMPLES;
 ///
 /// Exhaustive on purpose: a new kind of decoded voice needs the consumer to act, so the compiler shows every
 /// `match` that needs a new arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DecodedVoice {
     /// An audio frame; its PCM was appended to the caller's buffer.
     Audio {
@@ -548,6 +556,10 @@ pub enum DecodedVoice {
         frame_number: u64,
         /// The context the audio was sent in: 0 normal speech, 1 shout, 2 whisper, 3 channel listener.
         context: u32,
+        /// How loud the server asks to play it, a factor that is finite and above zero: 1.0 for unchanged. Other values
+        /// come from the volume a user set for a channel they listen to. A server can ask for any factor, so whoever
+        /// plays the audio sets the ceiling.
+        volume_adjustment: f32,
         /// Number of `i16` values appended, interleaved per [`VoiceSession::decode_channels`]
         /// (divide by the channel count for samples per channel).
         pcm_len: usize,
@@ -578,7 +590,7 @@ pub enum DecodedVoice {
 ///
 /// Exhaustive on purpose: a new kind of voice event needs the consumer to act, so the compiler shows every
 /// `match` that needs a new arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RawVoiceEventRef<'a> {
     /// An audio frame with its still-encoded Opus payload.
     Audio {
@@ -588,6 +600,10 @@ pub enum RawVoiceEventRef<'a> {
         frame_number: u64,
         /// The context the audio was sent in: 0 normal speech, 1 shout, 2 whisper, 3 channel listener.
         context: u32,
+        /// How loud the server asks to play it, a factor that is finite and above zero: 1.0 for unchanged. Other values
+        /// come from the volume a user set for a channel they listen to. A server can ask for any factor, so whoever
+        /// plays the audio sets the ceiling.
+        volume_adjustment: f32,
         /// One Opus packet, exactly as received.
         opus_data: &'a [u8],
         /// Whether this frame ends the transmission.
@@ -615,15 +631,21 @@ impl From<RawVoiceEventRef<'_>> for RawVoiceEvent {
     /// Copies the Opus payload into an owned `Vec` (one allocation for an audio event).
     fn from(event: RawVoiceEventRef<'_>) -> Self {
         match event {
-            RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
-                RawVoiceEvent::Audio {
-                    sender_session,
-                    frame_number,
-                    context,
-                    opus_data: opus_data.to_vec(),
-                    is_terminator,
-                }
-            }
+            RawVoiceEventRef::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment,
+                opus_data,
+                is_terminator,
+            } => RawVoiceEvent::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment,
+                opus_data: opus_data.to_vec(),
+                is_terminator,
+            },
             RawVoiceEventRef::Ping { timestamp } => RawVoiceEvent::Ping { timestamp },
             #[cfg(feature = "legacy-udp")]
             RawVoiceEventRef::UnsupportedLegacyCodec { sender_session, frame_number, codec } => {
@@ -1294,8 +1316,8 @@ impl VoiceSession {
 /// The owned event of a [`DecodedVoice`] whose PCM is `pcm`.
 fn voice_event(decoded: DecodedVoice, pcm: Vec<i16>) -> VoiceEvent {
     match decoded {
-        DecodedVoice::Audio { sender_session, frame_number, context, is_terminator, .. } => {
-            VoiceEvent::Audio { sender_session, frame_number, context, pcm, is_terminator }
+        DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, is_terminator, .. } => {
+            VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment, pcm, is_terminator }
         }
         DecodedVoice::Ping { timestamp } => VoiceEvent::Ping { timestamp },
         #[cfg(feature = "legacy-udp")]
@@ -1362,7 +1384,14 @@ fn decode_event(
     pcm: &mut Vec<i16>,
 ) -> Result<DecodedVoice, VoiceSessionError> {
     match event {
-        RawVoiceEventRef::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
+        RawVoiceEventRef::Audio {
+            sender_session,
+            frame_number,
+            context,
+            volume_adjustment,
+            opus_data,
+            is_terminator,
+        } => {
             let decoder = decoders.decoder_for(sender_session, channels)?;
             let channels = channels.count();
             // The scratch is created for two channels, so this replacement never happens in practice;
@@ -1375,13 +1404,26 @@ fn decode_event(
             let samples = decoder.decode_i16(opus_data, &mut scratch[..room], false)?;
             let pcm_len = samples * channels;
             pcm.extend_from_slice(&scratch[..pcm_len]);
-            Ok(DecodedVoice::Audio { sender_session, frame_number, context, pcm_len, is_terminator })
+            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, pcm_len, is_terminator })
         }
         RawVoiceEventRef::Ping { timestamp } => Ok(DecodedVoice::Ping { timestamp }),
         #[cfg(feature = "legacy-udp")]
         RawVoiceEventRef::UnsupportedLegacyCodec { sender_session, frame_number, codec } => {
             Ok(DecodedVoice::UnsupportedLegacyCodec { sender_session, frame_number, codec })
         }
+    }
+}
+
+/// The volume adjustment of audio that carries none.
+const UNCHANGED_VOLUME: f32 = 1.0;
+
+/// The factor to play audio with, from the packet's field. As upstream, 0 is a field that is not there; a negative or
+/// not finite factor means nothing and changes nothing either.
+fn volume_factor(field: f32) -> f32 {
+    if field.is_finite() && field > 0.0 {
+        field
+    } else {
+        UNCHANGED_VOLUME
     }
 }
 
@@ -1397,6 +1439,7 @@ fn raw_protobuf_audio(audio: udp::borrowed::AudioRef<'_>) -> RawVoiceEventRef<'_
         sender_session: audio.sender_session,
         frame_number: audio.frame_number,
         context,
+        volume_adjustment: volume_factor(audio.volume_adjustment),
         opus_data: audio.opus_data,
         is_terminator: audio.is_terminator,
     }
@@ -1425,6 +1468,7 @@ fn parse_legacy_format(plaintext: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSe
                 sender_session,
                 frame_number: header.frame_number,
                 context: header.target_or_context as u32,
+                volume_adjustment: UNCHANGED_VOLUME,
                 opus_data: payload,
                 is_terminator: is_last_frame,
             })
@@ -1562,9 +1606,16 @@ mod tests {
         raw: RawVoiceEvent,
     ) -> Result<VoiceEvent, VoiceSessionError> {
         match raw {
-            RawVoiceEvent::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
+            RawVoiceEvent::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment,
+                opus_data,
+                is_terminator,
+            } => {
                 let pcm = reference_decode_opus_payload(session, sender_session, &opus_data)?;
-                Ok(VoiceEvent::Audio { sender_session, frame_number, context, pcm, is_terminator })
+                Ok(VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment, pcm, is_terminator })
             }
             RawVoiceEvent::Ping { timestamp } => Ok(VoiceEvent::Ping { timestamp }),
             #[cfg(feature = "legacy-udp")]
@@ -1653,6 +1704,7 @@ mod tests {
             sender_session: audio.sender_session,
             frame_number: audio.frame_number,
             context,
+            volume_adjustment: volume_factor(audio.volume_adjustment),
             opus_data: audio.opus_data,
             is_terminator: audio.is_terminator,
         }
@@ -1681,6 +1733,7 @@ mod tests {
                     sender_session,
                     frame_number: header.frame_number,
                     context: header.target_or_context as u32,
+                    volume_adjustment: UNCHANGED_VOLUME,
                     opus_data: payload.to_vec(),
                     is_terminator: is_last_frame,
                 })
@@ -2085,6 +2138,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_usable_volume_adjustment_is_passed_on() {
+        for (field, factor) in [(0.0, 1.0), (0.5, 0.5), (4.0, 4.0), (-1.0, 1.0), (f32::NAN, 1.0), (f32::INFINITY, 1.0)]
+        {
+            assert_eq!(volume_factor(field), factor, "{field}");
+        }
+    }
+
+    #[test]
     fn positional_audio_is_decoded_like_prost() {
         let (mut server, mut a) = session_pair(Some(&modern_server_version()));
         let (_, mut b) = session_pair(Some(&modern_server_version()));
@@ -2100,7 +2161,10 @@ mod tests {
         let packet = server.crypt.encrypt(&plaintext).unwrap();
         let ours = a.decode_packet(&packet);
         let reference = reference_decode_packet(&mut b, &packet);
-        assert!(matches!(ours, Ok(VoiceEvent::Audio { sender_session: 4, frame_number: 12, context: 1, .. })));
+        assert!(matches!(
+            ours,
+            Ok(VoiceEvent::Audio { sender_session: 4, frame_number: 12, context: 1, volume_adjustment: 0.5, .. })
+        ));
         assert!(same_result(&ours, &reference));
     }
 
@@ -2325,7 +2389,7 @@ mod tests {
 
         let packet = client.encode_audio_frame(&pcm_in, 0, 7, false).unwrap();
         match server.decode_packet(&packet).unwrap() {
-            VoiceEvent::Audio { sender_session, frame_number, context, pcm, is_terminator } => {
+            VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment: _, pcm, is_terminator } => {
                 assert_eq!(sender_session, 0); // proto3 default -- this port never sets it when sending.
                 assert_eq!(frame_number, 7);
                 assert_eq!(context, 0); // `Header::Target(0)` degrading-gracefully-decoded as context 0.
@@ -2877,7 +2941,14 @@ mod tests {
         let opus = opus_packet(1);
         let packet = relayed_audio_packet(&mut client, 7, 11, &opus);
         match server.decode_packet_raw(&packet).unwrap() {
-            RawVoiceEvent::Audio { sender_session, frame_number, context, opus_data, is_terminator } => {
+            RawVoiceEvent::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment: _,
+                opus_data,
+                is_terminator,
+            } => {
                 assert_eq!((sender_session, frame_number, context, is_terminator), (7, 11, 2, true));
                 assert_eq!(opus_data, opus);
             }
