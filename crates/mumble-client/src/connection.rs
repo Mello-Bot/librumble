@@ -71,6 +71,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use zeroize::Zeroizing;
 
 use crate::connect::{ConnectError, ConnectStage, Timeouts};
 use crate::handshake::{self, ClientInfo, Credentials, HandshakeError, HandshakeLimits, HandshakeOutcome};
@@ -342,15 +343,60 @@ async fn next_event_from<R: AsyncRead + Unpin>(
 #[derive(Debug)]
 struct WriteBuffer {
     out: BytesMut,
+    /// A frame with secrets, kept apart because `out` is reused and never wiped.
+    secret: Option<SecretFrame>,
+}
+
+/// A whole frame that is zeroed once it is written or dropped.
+struct SecretFrame {
+    bytes: Zeroizing<Vec<u8>>,
+    written: usize,
+}
+
+impl SecretFrame {
+    fn remaining(&self) -> &[u8] {
+        &self.bytes[self.written..]
+    }
+}
+
+impl std::fmt::Debug for SecretFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFrame").field("remaining", &self.remaining().len()).finish_non_exhaustive()
+    }
 }
 
 impl WriteBuffer {
     fn new() -> Self {
-        Self { out: BytesMut::with_capacity(WRITE_BUFFER_INITIAL) }
+        Self { out: BytesMut::with_capacity(WRITE_BUFFER_INITIAL), secret: None }
     }
 
     fn len(&self) -> usize {
-        self.out.len()
+        self.out.len() + self.secret.as_ref().map_or(0, |frame| frame.remaining().len())
+    }
+
+    /// Writes the secret frame, if there is one, and wipes it. Cancel-safe: `written` follows every write.
+    async fn drain_secret<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) -> Result<(), Error> {
+        while let Some(frame) = self.secret.as_mut().filter(|frame| !frame.remaining().is_empty()) {
+            let n = stream.write(frame.remaining()).await.map_err(io_error)?;
+            if n == 0 {
+                return Err(io_error(std::io::ErrorKind::WriteZero.into()));
+            }
+            frame.written += n;
+        }
+        self.secret = None;
+        Ok(())
+    }
+
+    /// Sends a frame that carries secrets, after any pending tail.
+    async fn send_secret<W: AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut W,
+        bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<(), SendError> {
+        // A secret frame that a cancelled send left behind goes out first.
+        self.drain(stream).await?;
+        self.secret = Some(SecretFrame { bytes, written: 0 });
+        Ok(self.drain(stream).await?)
     }
 
     /// Writes everything buffered, then flushes. Releases a buffer grown past 64 KiB once it is empty.
@@ -359,6 +405,8 @@ impl WriteBuffer {
     /// that count, so a fully written large frame would report almost no capacity while the allocation
     /// is still held.
     async fn drain<W: AsyncWrite + Unpin>(&mut self, stream: &mut W) -> Result<(), Error> {
+        // A secret frame is stored only while `out` is empty, so whatever `out` holds now came later.
+        self.drain_secret(stream).await?;
         let oversized = self.out.capacity() > WRITE_BUFFER_RELEASE_ABOVE;
         if !self.out.is_empty() {
             stream.write_all_buf(&mut self.out).await.map_err(io_error)?;
@@ -576,6 +624,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.write.send(&mut self.stream, &self.limits, MessageType::TextMessage, message).await
     }
 
+    /// Replaces the access tokens given at login, without connecting again; none removes them all.
+    ///
+    /// The server answers with a `ChannelState` for every channel, whose `can_enter` follows the new tokens. The
+    /// frame is wiped once written; rustls keeps copies of its own (see [`SecretCryptSetup`](message::SecretCryptSetup)).
+    ///
+    /// Cancellation: see the module docs; a cancelled send may still be delivered later.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Rejected`] (not fatal, nothing written) or [`SendError::Failed`] (fatal).
+    pub async fn send_access_tokens(&mut self, tokens: &[Zeroizing<String>]) -> Result<(), SendError> {
+        let frame = handshake::access_tokens_frame(tokens).map_err(frame_too_large)?;
+        self.write.send_secret(&mut self.stream, frame).await
+    }
+
     /// Encodes and sends any other outgoing control message by its wire type — the escape hatch for
     /// every message this type has no dedicated `send_*` helper for, so `Connection` never needs to
     /// grow one-off wrappers for the rest of the 27-entry catalog (§4.3) to stay a complete client.
@@ -756,6 +819,12 @@ impl<W: AsyncWrite + Unpin> ConnectionWriter<W> {
     /// Sends a `TextMessage`; see [`Connection::send_text_message`].
     pub async fn send_text_message(&mut self, message: &mumble_proto::tcp::TextMessage) -> Result<(), SendError> {
         self.write.send(&mut self.stream, &self.limits, MessageType::TextMessage, message).await
+    }
+
+    /// Replaces the access tokens given at login; see [`Connection::send_access_tokens`].
+    pub async fn send_access_tokens(&mut self, tokens: &[Zeroizing<String>]) -> Result<(), SendError> {
+        let frame = handshake::access_tokens_frame(tokens).map_err(frame_too_large)?;
+        self.write.send_secret(&mut self.stream, frame).await
     }
 
     /// Encodes and sends any other outgoing control message; see [`Connection::send_raw`].
@@ -1589,6 +1658,60 @@ mod tests {
             // Whatever prefix of the first frame was written, both frames decode in order.
             assert!(matches!(message::read_message(&mut server_io).await.unwrap(), Message::TextMessage(_)));
             assert!(matches!(message::read_message(&mut server_io).await.unwrap(), Message::Ping(_)));
+        }
+    }
+
+    fn tokens(tokens: &[&str]) -> Vec<Zeroizing<String>> {
+        tokens.iter().map(|token| Zeroizing::new((*token).to_owned())).collect()
+    }
+
+    #[tokio::test]
+    async fn access_tokens_are_replaced_by_an_authenticate_with_nothing_else() {
+        let (mut connection, mut server_io) = handshaken(1 << 16).await;
+        connection.send_access_tokens(&tokens(&["blue", "red"])).await.unwrap();
+        connection.send_access_tokens(&[]).await.unwrap();
+        assert!(connection.write.secret.is_none(), "wiped once written");
+
+        for expected in [vec!["blue".to_owned(), "red".to_owned()], vec![]] {
+            match message::read_message(&mut server_io).await.unwrap() {
+                Message::Authenticate(received) => {
+                    assert_eq!(received, mumble_proto::tcp::Authenticate { tokens: expected, ..Default::default() })
+                }
+                other => panic!("expected Authenticate, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn access_tokens_cancelled_at_any_byte_boundary_never_tear_the_stream() {
+        for polls in 1..=80 {
+            let (mut connection, mut server_io, controls) = handshaken_wire().await;
+            controls.trickle(true);
+            // Something is already pending, then the tokens are cancelled, then two more messages follow.
+            poll_then_drop(connection.send_text_message(&text("before")), 1);
+            poll_then_drop(connection.send_access_tokens(&tokens(&["blue"])), polls);
+            let stored = connection.write.secret.is_some();
+            let debug = format!("{:?}", connection.write);
+            assert!(!debug.contains("98, 108, 117, 101") && !debug.contains("blue"), "{debug}");
+            connection.send_text_message(&text("after")).await.unwrap();
+            connection.send_ping(5, &PingStats::default()).await.unwrap();
+            assert_eq!(connection.pending_len(), 0);
+
+            let mut kinds = Vec::new();
+            loop {
+                match message::read_message(&mut server_io).await.unwrap() {
+                    Message::TextMessage(received) => kinds.push(received.message),
+                    Message::Authenticate(received) => kinds.push(received.tokens.concat()),
+                    Message::Ping(_) => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            if stored {
+                assert_eq!(kinds, ["before", "blue", "after"], "after {polls} polls");
+            } else {
+                // Cancelled before the frame was taken over, or after it was written.
+                assert!(kinds == ["before", "after"] || kinds == ["before", "blue", "after"], "{kinds:?}");
+            }
         }
     }
 
