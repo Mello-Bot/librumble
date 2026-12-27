@@ -700,21 +700,21 @@ struct SenderDecoder {
     /// The frame number after the latest packet; `None` when nothing is expected: after the end of a transmission, or a
     /// packet that is not made of whole frames.
     next_frame: Option<u64>,
+    /// Samples per channel already made up since the latest packet ([`VoiceSession::conceal_into`]).
+    continued: usize,
     /// The value of [`DecoderTable::heard`] when this sender's last audio packet arrived.
     last_heard: u64,
 }
 
-/// The per-sender Opus decoders of a session, at most `max` of them: when a packet arrives from a new
-/// sender and the table is full, the sender heard least recently loses its decoder.
 impl SenderDecoder {
-    /// How many frames are missing between the latest packet and `frame_number`, 0 if they cannot be a loss.
+    /// How many frames to fill in between the latest packet and `frame_number`: the missing ones, less what was made up
+    /// meanwhile. 0 if they cannot be a loss.
     fn missing_before(&self, frame_number: u64) -> usize {
         let missing = self.next_frame.and_then(|next| frame_number.checked_sub(next)).unwrap_or(0);
-        if missing <= MAX_CONCEALED_FRAMES {
-            missing as usize
-        } else {
-            0
+        if missing > MAX_CONCEALED_FRAMES {
+            return 0;
         }
+        (missing as usize).saturating_sub(self.continued / SAMPLES_PER_FRAME)
     }
 
     /// Notes a decoded packet of `samples` per channel.
@@ -724,6 +724,7 @@ impl SenderDecoder {
         } else {
             frame_number.checked_add((samples / SAMPLES_PER_FRAME) as u64)
         };
+        self.continued = 0;
         self.next_frame = match (self.next_frame, end) {
             // It was overtaken by a later one, unless the numbers have begun anew.
             (Some(next), Some(end)) if end < next && next - end <= MAX_CONCEALED_FRAMES => Some(next),
@@ -732,6 +733,8 @@ impl SenderDecoder {
     }
 }
 
+/// The per-sender Opus decoders of a session, at most `max` of them: when a packet arrives from a new
+/// sender and the table is full, the sender heard least recently loses its decoder.
 struct DecoderTable {
     map: HashMap<u32, SenderDecoder>,
     max: NonZeroUsize,
@@ -822,7 +825,7 @@ impl DecoderTable {
             Entry::Vacant(entry) => {
                 let mut decoder = Decoder::new(channels, codec::SAMPLE_RATE)?;
                 decoder.set_phase_inversion(PhaseInversion::Disabled)?;
-                entry.insert(SenderDecoder { decoder, next_frame: None, last_heard: stamp })
+                entry.insert(SenderDecoder { decoder, next_frame: None, continued: 0, last_heard: stamp })
             }
         };
         Ok(entry)
@@ -1411,7 +1414,8 @@ impl VoiceSession {
 
     /// Appends `samples` per channel that continue what `sender_session` said, for a caller that has to play something and
     /// has nothing: the next packet is late or lost. Opus fades it out if it goes on. Returns the number of `i16` values
-    /// appended, 0 for a sender without a decoder, and at most those of [`MAX_FRAME_SAMPLES_PER_CHANNEL`]. The sender's next packet joins on to it.
+    /// appended, 0 for a sender without a decoder, and at most those of [`MAX_FRAME_SAMPLES_PER_CHANNEL`]. The sender's next packet joins on to it,
+    /// and if others were lost before that one, only what this does not cover is filled in.
     ///
     /// # Errors
     ///
@@ -1426,6 +1430,7 @@ impl VoiceSession {
         let channels = self.decode_channels.count();
         let room = samples.min(MAX_FRAME_SAMPLES_PER_CHANNEL) * channels;
         let samples = sender.decoder.decode_i16(&[], &mut self.opus_decode_scratch[..room], false)?;
+        sender.continued = sender.continued.saturating_add(samples);
         pcm.extend_from_slice(&self.opus_decode_scratch[..samples * channels]);
         Ok(samples * channels)
     }
@@ -3664,6 +3669,14 @@ mod tests {
                 .collect();
             assert!(energies[0] > 1e6 && energies[29] < energies[0] / 1000.0, "{energies:?}");
             assert!(server.conceal_into(0, 100, &mut pcm).is_err());
+            server.set_loss_concealment(LossConcealment::On);
+            let mut filled = |packet: usize| match server.decode_tunnel_packet_into(&packets[packet], &mut pcm).unwrap()
+            {
+                DecodedVoice::Audio { concealed_len, .. } => concealed_len / channels.count() / SAMPLES_PER_FRAME,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(filled(16), 0, "what was made up stands for the packet that is missing");
+            assert_eq!(filled(18), 2, "but not for the next one");
             assert_eq!(
                 server.conceal_into(0, 1_000_000, &mut pcm).unwrap(),
                 MAX_FRAME_SAMPLES_PER_CHANNEL * channels.count()
