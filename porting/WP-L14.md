@@ -10,7 +10,8 @@ Decided with the owner on 2026-12-27.
 ## What changed
 - **Receiving**, `VoiceSession::set_loss_concealment(LossConcealment::On)`: decoding a packet first fills in the ones missing right before
   it, up to 120 ms. libopus recovers the last of them from the copy in the packet, if there is one, and makes up the rest.
-  `VoiceSession::conceal_into` continues a voice when there is no next packet to decode yet. The official client makes up lost packets
+  `VoiceSession::conceal_into` continues a voice when there is no next packet to decode yet. What it made up stands for lost
+  packets: the next one does not fill in the same time again. The official client makes up lost packets
   too (`AudioOutputSpeech.cpp`), but does not use the copies.
 - **Sending**, `Encoder::set_inband_fec`, `Encoder::set_expected_packet_loss` and `VoiceSession::set_encoder_loss_protection`: each packet
   also carries a small copy of the one before it.
