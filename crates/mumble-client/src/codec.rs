@@ -207,6 +207,25 @@ pub enum Vbr {
     On,
 }
 
+/// Whether each packet also carries a smaller copy of the one before it (Opus in-band forward error correction), from which
+/// a receiver recovers a lost packet once the next one is there. libopus starts with [`InbandFec::Off`].
+///
+/// The copy takes its bits from the same bitrate, and any Opus decoder ignores it if it has no use for it. libopus writes
+/// one only in its speech modes, at a sufficient bitrate and with an expected packet loss above zero
+/// ([`Encoder::set_expected_packet_loss`]): never with [`Preset::LowDelay`].
+///
+/// **Not for music.** The higher the expected loss, the sooner libopus leaves its music mode to be able to write copies; at
+/// 10 % it does so for all music, which then sounds clearly worse even when nothing is lost.
+///
+/// Exhaustive on purpose: a switch has two positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InbandFec {
+    /// No copies.
+    Off,
+    /// Copies where libopus finds them worth their bits.
+    On,
+}
+
 /// Whether the codec may invert the phase of a stereo channel to improve the downmix to mono. libopus starts with
 /// [`PhaseInversion::Enabled`].
 ///
@@ -229,7 +248,7 @@ impl PhaseInversion {
 /// Wraps `opus::Encoder` (`Opus::Encoder`, `Opus.hpp:72-109`).
 ///
 /// The getters that return what was configured through this type (`channels`, `sample_rate`, `preset`, `vbr`,
-/// `phase_inversion`) read a cached value and take `&self`; `bitrate` and `in_dtx` ask libopus, which reports the
+/// `phase_inversion`, `inband_fec`, `expected_packet_loss`) read a cached value and take `&self`; `bitrate` and `in_dtx` ask libopus, which reports the
 /// effective bitrate for `Bitrate::Auto` and the encoder's run-time state, and so take `&mut self`.
 pub struct Encoder {
     inner: opus::Encoder,
@@ -241,6 +260,8 @@ pub struct Encoder {
     configured_bitrate: Bitrate,
     vbr: Vbr,
     phase_inversion: PhaseInversion,
+    inband_fec: InbandFec,
+    expected_packet_loss: u8,
     /// The bitrate the last rebuild applied, to tell `Auto` from the fixed value libopus reports for it.
     #[cfg(test)]
     applied_on_rebuild: Option<Bitrate>,
@@ -264,6 +285,8 @@ impl Encoder {
             configured_bitrate: Bitrate::Auto,
             vbr: Vbr::On,
             phase_inversion: PhaseInversion::Enabled,
+            inband_fec: InbandFec::Off,
+            expected_packet_loss: 0,
             #[cfg(test)]
             applied_on_rebuild: None,
         })
@@ -308,7 +331,7 @@ impl Encoder {
     /// fail once actually transmitting — there was never a real code path this could succeed through,
     /// despite the CTL nominally being able to target a live encoder. The channel layout is fixed for this
     /// encoder's whole life. The configuration set through this type (the sample rate
-    /// given to [`Encoder::new`], the bitrate as last passed to `set_bitrate`, VBR and phase inversion) is
+    /// given to [`Encoder::new`], the bitrate as last passed to `set_bitrate`, VBR, phase inversion and the protection against loss) is
     /// reapplied to the new encoder, so a caller doesn't need to set it again after calling this, regardless of call
     /// order. The *configured* bitrate is reapplied, not the effective one libopus reports: `Bitrate::Auto` and
     /// `Bitrate::Max` stay what they were.
@@ -326,6 +349,8 @@ impl Encoder {
         rebuilt.set_bitrate(self.configured_bitrate.to_opus()).codec()?;
         rebuilt.set_vbr(self.vbr == Vbr::On).codec()?;
         rebuilt.set_phase_inversion_disabled(self.phase_inversion.disabled()).codec()?;
+        rebuilt.set_inband_fec(self.inband_fec == InbandFec::On).codec()?;
+        rebuilt.set_packet_loss_perc(self.expected_packet_loss.into()).codec()?;
         self.inner = rebuilt;
         self.preset = preset;
         #[cfg(test)]
@@ -366,6 +391,35 @@ impl Encoder {
     pub fn set_phase_inversion(&mut self, value: PhaseInversion) -> Result<(), OpusError> {
         self.inner.set_phase_inversion_disabled(value.disabled()).codec()?;
         self.phase_inversion = value;
+        Ok(())
+    }
+
+    /// Whether packets carry a copy of the one before them ([`InbandFec::Off`] unless changed).
+    pub fn inband_fec(&self) -> InbandFec {
+        self.inband_fec
+    }
+
+    /// See [`InbandFec`], also for when not to use it.
+    pub fn set_inband_fec(&mut self, value: InbandFec) -> Result<(), OpusError> {
+        self.inner.set_inband_fec(value == InbandFec::On).codec()?;
+        self.inband_fec = value;
+        Ok(())
+    }
+
+    /// The share of packets expected to get lost, in percent (0 unless changed).
+    pub fn expected_packet_loss(&self) -> u8 {
+        self.expected_packet_loss
+    }
+
+    /// Tells the encoder how many percent of the packets to expect to get lost. It then relies less on earlier packets, so
+    /// that a lost one harms the next ones less, and gives [`InbandFec::On`] its copies.
+    ///
+    /// # Errors
+    ///
+    /// More than 100 percent is refused.
+    pub fn set_expected_packet_loss(&mut self, percent: u8) -> Result<(), OpusError> {
+        self.inner.set_packet_loss_perc(percent.into()).codec()?;
+        self.expected_packet_loss = percent;
         Ok(())
     }
 
@@ -623,6 +677,19 @@ mod tests {
         // empirically, not a bug in this wrapper.
         encoder.set_bitrate(Bitrate::Max).unwrap();
         assert!(matches!(encoder.bitrate().unwrap(), Bitrate::Bits(bits) if bits > 32_000));
+    }
+
+    #[test]
+    fn the_protection_against_loss_survives_a_change_of_preset() {
+        let mut encoder = Encoder::new(Channels::Mono, SAMPLE_RATE, Preset::Voip).unwrap();
+        assert_eq!((encoder.inband_fec(), encoder.expected_packet_loss()), (InbandFec::Off, 0));
+        encoder.set_inband_fec(InbandFec::On).unwrap();
+        encoder.set_expected_packet_loss(5).unwrap();
+        assert!(encoder.set_expected_packet_loss(101).is_err());
+        encoder.set_preset(Preset::Audio).unwrap();
+        assert_eq!((encoder.inband_fec(), encoder.expected_packet_loss()), (InbandFec::On, 5));
+        assert!(encoder.inner.get_inband_fec().unwrap());
+        assert_eq!(encoder.inner.get_packet_loss_perc().unwrap(), 5);
     }
 
     #[test]
