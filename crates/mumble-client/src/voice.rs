@@ -118,7 +118,7 @@ use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
 use tokio::time::Instant;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::codec::{self, Bitrate, Channels, Decoder, Encoder, OpusError, Preset};
+use crate::codec::{self, Bitrate, Channels, Decoder, Encoder, OpusError, PhaseInversion, Preset};
 use crate::handshake;
 pub use crate::message::SecretCryptSetup;
 use crate::udp;
@@ -743,6 +743,9 @@ impl DecoderTable {
 
     /// The decoder of `sender`, stamped as just heard. A sender without one gets a new decoder with
     /// `channels` channels, after the least recently heard sender is dropped if the table is full.
+    ///
+    /// The decoders do not invert phase, as in the official client (`AudioOutputSpeech.cpp`): the two channels can then be
+    /// added up without losing the sounds that the encoder had inverted in one of them.
     fn decoder_for(&mut self, sender: u32, channels: Channels) -> Result<&mut Decoder, OpusError> {
         self.heard = self.heard.wrapping_add(1);
         let stamp = self.heard;
@@ -758,7 +761,9 @@ impl DecoderTable {
                 entry
             }
             Entry::Vacant(entry) => {
-                entry.insert(SenderDecoder { decoder: Decoder::new(channels, codec::SAMPLE_RATE)?, last_heard: stamp })
+                let mut decoder = Decoder::new(channels, codec::SAMPLE_RATE)?;
+                decoder.set_phase_inversion(PhaseInversion::Disabled)?;
+                entry.insert(SenderDecoder { decoder, last_heard: stamp })
             }
         };
         Ok(&mut entry.decoder)
@@ -2925,7 +2930,8 @@ mod tests {
         assert!(server.decoders.is_empty());
         let packet = relayed_audio_packet(&mut client, 5, 2, &opus);
         server.decode_packet(&packet).unwrap();
-        assert_eq!(server.decoders.get(5).unwrap().channels(), Channels::Stereo);
+        let decoder = server.decoders.get(5).unwrap();
+        assert_eq!((decoder.channels(), decoder.phase_inversion()), (Channels::Stereo, PhaseInversion::Disabled));
 
         server.set_decode_channels(Channels::Mono);
         let packet = relayed_audio_packet(&mut client, 5, 3, &opus);
