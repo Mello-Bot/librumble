@@ -118,7 +118,7 @@ use mumble_crypto::{KEY_SIZE, NONCE_SIZE};
 use tokio::time::Instant;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::codec::{self, Bitrate, Channels, Decoder, Encoder, OpusError, PhaseInversion, Preset};
+use crate::codec::{self, Bitrate, Channels, Decoder, Encoder, InbandFec, OpusError, PhaseInversion, Preset};
 use crate::handshake;
 pub use crate::message::SecretCryptSetup;
 use crate::udp;
@@ -561,8 +561,12 @@ pub enum DecodedVoice {
         /// plays the audio sets the ceiling.
         volume_adjustment: f32,
         /// Number of `i16` values appended, interleaved per [`VoiceSession::decode_channels`]
-        /// (divide by the channel count for samples per channel).
+        /// (divide by the channel count for samples per channel), without `concealed_len`.
         pcm_len: usize,
+        /// Number of `i16` values appended **before** those of the packet, in the place of packets missing right before
+        /// it: whole 10 ms frames, the last of which is `frame_number - 1`. Always 0 without
+        /// [`VoiceSession::set_loss_concealment`].
+        concealed_len: usize,
         /// Whether this frame ends the transmission.
         is_terminator: bool,
     },
@@ -670,15 +674,64 @@ pub const DEFAULT_MAX_DECODERS: NonZeroUsize = match NonZeroUsize::new(256) {
 /// number of decoders but no longer promises that adding one allocates nothing.
 const MAX_RESERVED_DECODERS: usize = 1 << 16;
 
+/// The longest run of missing packets that a [`LossConcealment::On`] session fills, in frames of 10 ms: two packets of the
+/// longest usual duration. A longer one is no loss but a pause, and what Opus makes up fades to silence by then anyway.
+const MAX_CONCEALED_FRAMES: u64 = 12;
+
+/// The samples per channel of one step of a frame number: 10 ms.
+const SAMPLES_PER_FRAME: usize = codec::SAMPLE_RATE as usize / 100;
+
+/// Whether a session fills in for lost packets when the next one of the same sender is decoded, see
+/// [`VoiceSession::set_loss_concealment`].
+///
+/// Exhaustive on purpose: a switch has two positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LossConcealment {
+    /// Only what was received is decoded.
+    #[default]
+    Off,
+    /// The packets missing before a received one are recovered or made up.
+    On,
+}
+
 /// One sender's Opus decoder and when it was last heard.
 struct SenderDecoder {
     decoder: Decoder,
+    /// The frame number after the latest packet; `None` when nothing is expected: after the end of a transmission, or a
+    /// packet that is not made of whole frames.
+    next_frame: Option<u64>,
     /// The value of [`DecoderTable::heard`] when this sender's last audio packet arrived.
     last_heard: u64,
 }
 
 /// The per-sender Opus decoders of a session, at most `max` of them: when a packet arrives from a new
 /// sender and the table is full, the sender heard least recently loses its decoder.
+impl SenderDecoder {
+    /// How many frames are missing between the latest packet and `frame_number`, 0 if they cannot be a loss.
+    fn missing_before(&self, frame_number: u64) -> usize {
+        let missing = self.next_frame.and_then(|next| frame_number.checked_sub(next)).unwrap_or(0);
+        if missing <= MAX_CONCEALED_FRAMES {
+            missing as usize
+        } else {
+            0
+        }
+    }
+
+    /// Notes a decoded packet of `samples` per channel.
+    fn received(&mut self, frame_number: u64, samples: usize, is_terminator: bool) {
+        let end = if is_terminator || samples % SAMPLES_PER_FRAME != 0 {
+            None
+        } else {
+            frame_number.checked_add((samples / SAMPLES_PER_FRAME) as u64)
+        };
+        self.next_frame = match (self.next_frame, end) {
+            // It was overtaken by a later one, unless the numbers have begun anew.
+            (Some(next), Some(end)) if end < next && next - end <= MAX_CONCEALED_FRAMES => Some(next),
+            _ => end,
+        };
+    }
+}
+
 struct DecoderTable {
     map: HashMap<u32, SenderDecoder>,
     max: NonZeroUsize,
@@ -721,6 +774,12 @@ impl DecoderTable {
         self.map.get(&sender).map(|entry| &entry.decoder)
     }
 
+    /// For the reference decoder of the tests, whose body stays as it was.
+    #[cfg(test)]
+    fn decoder_for(&mut self, sender: u32, channels: Channels) -> Result<&mut Decoder, OpusError> {
+        Ok(&mut self.sender_for(sender, channels)?.decoder)
+    }
+
     fn remove(&mut self, sender: u32) -> bool {
         self.map.remove(&sender).is_some()
     }
@@ -746,7 +805,7 @@ impl DecoderTable {
     ///
     /// The decoders do not invert phase, as in the official client (`AudioOutputSpeech.cpp`): the two channels can then be
     /// added up without losing the sounds that the encoder had inverted in one of them.
-    fn decoder_for(&mut self, sender: u32, channels: Channels) -> Result<&mut Decoder, OpusError> {
+    fn sender_for(&mut self, sender: u32, channels: Channels) -> Result<&mut SenderDecoder, OpusError> {
         self.heard = self.heard.wrapping_add(1);
         let stamp = self.heard;
         // Eviction precedes the construction of the new decoder, which does not fail for its fixed arguments:
@@ -763,10 +822,10 @@ impl DecoderTable {
             Entry::Vacant(entry) => {
                 let mut decoder = Decoder::new(channels, codec::SAMPLE_RATE)?;
                 decoder.set_phase_inversion(PhaseInversion::Disabled)?;
-                entry.insert(SenderDecoder { decoder, last_heard: stamp })
+                entry.insert(SenderDecoder { decoder, next_frame: None, last_heard: stamp })
             }
         };
-        Ok(&mut entry.decoder)
+        Ok(entry)
     }
 }
 
@@ -788,6 +847,7 @@ pub struct VoiceSession {
     encoder: Encoder,
     decoders: DecoderTable,
     decode_channels: Channels,
+    loss_concealment: LossConcealment,
     format: WireFormat,
     /// Reused decode target for [`Self::decode_opus_payload`], sized once to
     /// [`MAX_OPUS_FRAME_SAMPLES`] per channel for two channels — avoids re-zeroing that (worst-case,
@@ -857,6 +917,7 @@ impl VoiceSession {
                 encoder,
                 decoders: DecoderTable::new(),
                 decode_channels: Channels::default(),
+                loss_concealment: LossConcealment::default(),
                 format: wire_format_for(server_version),
                 opus_decode_scratch: Zeroizing::new(vec![0i16; MAX_OPUS_FRAME_SAMPLES * 2]),
                 opus_encode_scratch: Zeroizing::new(vec![0u8; MAX_OPUS_PAYLOAD]),
@@ -919,6 +980,13 @@ impl VoiceSession {
     /// this is safe mid-session and what it doesn't cover.
     pub fn set_encoder_preset(&mut self, preset: Preset) -> Result<(), OpusError> {
         self.encoder.set_preset(preset)
+    }
+
+    /// Changes how the outgoing voice is protected against lost packets, see [`codec::InbandFec`] and
+    /// [`Encoder::set_expected_packet_loss`]. As safe mid-session as [`Self::set_encoder_bitrate`].
+    pub fn set_encoder_loss_protection(&mut self, fec: InbandFec, expected_loss_percent: u8) -> Result<(), OpusError> {
+        self.encoder.set_expected_packet_loss(expected_loss_percent)?;
+        self.encoder.set_inband_fec(fec)
     }
 
     /// Encodes `pcm` (`Encoder::channels()`-interleaved) as one outgoing Opus/`Audio` frame and
@@ -1153,7 +1221,14 @@ impl VoiceSession {
     pub fn decode_packet_into(&mut self, packet: &[u8], pcm: &mut Vec<i16>) -> Result<DecodedVoice, VoiceSessionError> {
         self.decrypt_to_plain(packet)?;
         let event = parse_plaintext_ref(self.format, &self.plain)?;
-        decode_event(&mut self.decoders, self.decode_channels, &mut self.opus_decode_scratch, event, pcm)
+        decode_event(
+            &mut self.decoders,
+            self.decode_channels,
+            self.loss_concealment,
+            &mut self.opus_decode_scratch,
+            event,
+            pcm,
+        )
     }
 
     /// Like [`Self::decode_packet`] but stops before the Opus decode: decrypts, dispatches on the wire
@@ -1262,7 +1337,14 @@ impl VoiceSession {
         pcm: &mut Vec<i16>,
     ) -> Result<DecodedVoice, VoiceSessionError> {
         let event = tunnel_event(self.format, payload)?;
-        decode_event(&mut self.decoders, self.decode_channels, &mut self.opus_decode_scratch, event, pcm)
+        decode_event(
+            &mut self.decoders,
+            self.decode_channels,
+            self.loss_concealment,
+            &mut self.opus_decode_scratch,
+            event,
+            pcm,
+        )
     }
 
     /// Drops the Opus decoder of `sender_session`, so the next packet from that session starts from a
@@ -1311,6 +1393,43 @@ impl VoiceSession {
         }
     }
 
+    /// Whether lost packets are filled in, [`LossConcealment::Off`] unless changed.
+    pub fn loss_concealment(&self) -> LossConcealment {
+        self.loss_concealment
+    }
+
+    /// With [`LossConcealment::On`], a packet decoded with [`Self::decode_packet_into`] or
+    /// [`Self::decode_tunnel_packet_into`] is preceded by the sound of the packets missing right before it, up to 120 ms
+    /// ([`DecodedVoice::Audio::concealed_len`]). Opus recovers the last one if the sender protects its packets
+    /// ([`codec::InbandFec`]) and makes up the others from what it decoded before. Nothing waits for this.
+    ///
+    /// A packet that was not lost but overtaken still gets decoded when it arrives: the caller, who has its place filled by
+    /// then, uses whichever it likes.
+    pub fn set_loss_concealment(&mut self, value: LossConcealment) {
+        self.loss_concealment = value;
+    }
+
+    /// Appends `samples` per channel that continue what `sender_session` said, for a caller that has to play something and
+    /// has nothing: the next packet is late or lost. Opus fades it out if it goes on. Returns the number of `i16` values
+    /// appended, 0 for a sender without a decoder, and at most those of [`MAX_FRAME_SAMPLES_PER_CHANNEL`]. The sender's next packet joins on to it.
+    ///
+    /// # Errors
+    ///
+    /// Opus refuses a number of samples that is not a multiple of 2.5 ms.
+    pub fn conceal_into(
+        &mut self,
+        sender_session: u32,
+        samples: usize,
+        pcm: &mut Vec<i16>,
+    ) -> Result<usize, OpusError> {
+        let Some(sender) = self.decoders.map.get_mut(&sender_session) else { return Ok(0) };
+        let channels = self.decode_channels.count();
+        let room = samples.min(MAX_FRAME_SAMPLES_PER_CHANNEL) * channels;
+        let samples = sender.decoder.decode_i16(&[], &mut self.opus_decode_scratch[..room], false)?;
+        pcm.extend_from_slice(&self.opus_decode_scratch[..samples * channels]);
+        Ok(samples * channels)
+    }
+
     /// The UDP dispatch with an owned result, kept for the existing tests that call it.
     #[cfg(test)]
     fn parse_plaintext(&self, plaintext: &[u8]) -> Result<RawVoiceEvent, VoiceSessionError> {
@@ -1318,10 +1437,19 @@ impl VoiceSession {
     }
 }
 
-/// The owned event of a [`DecodedVoice`] whose PCM is `pcm`.
-fn voice_event(decoded: DecodedVoice, pcm: Vec<i16>) -> VoiceEvent {
+/// The owned event of a [`DecodedVoice`] whose PCM is `pcm`, without what was filled in before it.
+fn voice_event(decoded: DecodedVoice, mut pcm: Vec<i16>) -> VoiceEvent {
     match decoded {
-        DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, is_terminator, .. } => {
+        DecodedVoice::Audio {
+            sender_session,
+            frame_number,
+            context,
+            volume_adjustment,
+            concealed_len,
+            is_terminator,
+            ..
+        } => {
+            pcm.drain(..concealed_len);
             VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment, pcm, is_terminator }
         }
         DecodedVoice::Ping { timestamp } => VoiceEvent::Ping { timestamp },
@@ -1384,6 +1512,7 @@ fn parse_plaintext_ref(format: WireFormat, plaintext: &[u8]) -> Result<RawVoiceE
 fn decode_event(
     decoders: &mut DecoderTable,
     channels: Channels,
+    concealment: LossConcealment,
     scratch: &mut Zeroizing<Vec<i16>>,
     event: RawVoiceEventRef<'_>,
     pcm: &mut Vec<i16>,
@@ -1397,7 +1526,7 @@ fn decode_event(
             opus_data,
             is_terminator,
         } => {
-            let decoder = decoders.decoder_for(sender_session, channels)?;
+            let sender = decoders.sender_for(sender_session, channels)?;
             let channels = channels.count();
             // The scratch is created for two channels, so this replacement never happens in practice;
             // `decode_i16` is given the room of the session's channel count.
@@ -1405,11 +1534,38 @@ fn decode_event(
             if scratch.len() < room {
                 *scratch = Zeroizing::new(vec![0; room]);
             }
+            let before = pcm.len();
+            let missing = match concealment {
+                LossConcealment::Off => 0,
+                LossConcealment::On => sender.missing_before(frame_number),
+            };
+            // At most `MAX_CONCEALED_FRAMES`, which is as long as the longest packet.
+            let concealed_len = missing * SAMPLES_PER_FRAME * channels;
+            if concealed_len > 0 {
+                // libopus takes the last part from the copy in this packet, if there is one, and makes up the rest.
+                sender.decoder.decode_i16(opus_data, &mut scratch[..concealed_len], true)?;
+                pcm.extend_from_slice(&scratch[..concealed_len]);
+            }
             // `decode_i16` returns samples *per channel*; the interleaved PCM holds `channels` times that.
-            let samples = decoder.decode_i16(opus_data, &mut scratch[..room], false)?;
+            let samples = match sender.decoder.decode_i16(opus_data, &mut scratch[..room], false) {
+                Ok(samples) => samples,
+                Err(error) => {
+                    pcm.truncate(before);
+                    return Err(error.into());
+                }
+            };
+            sender.received(frame_number, samples, is_terminator);
             let pcm_len = samples * channels;
             pcm.extend_from_slice(&scratch[..pcm_len]);
-            Ok(DecodedVoice::Audio { sender_session, frame_number, context, volume_adjustment, pcm_len, is_terminator })
+            Ok(DecodedVoice::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment,
+                pcm_len,
+                concealed_len,
+                is_terminator,
+            })
         }
         RawVoiceEventRef::Ping { timestamp } => Ok(DecodedVoice::Ping { timestamp }),
         #[cfg(feature = "legacy-udp")]
@@ -3385,6 +3541,133 @@ mod tests {
             assert!(!rule.observe_datagram(dropped, secs(start, 9_000)));
             assert!(!rule.observe_datagram(dropped, secs(start, 20_000)));
             assert!(rule.observe_datagram(&rejected, secs(start, 20_001)));
+        }
+    }
+
+    /// Something like a sung vowel, which libopus takes for speech: harmonics of 150 Hz, from the sample `from` on.
+    fn vowel(from: usize, samples: usize) -> Vec<i16> {
+        let at = |i: usize, harmonic: f32| {
+            (std::f32::consts::TAU * 150.0 * harmonic * i as f32 / codec::SAMPLE_RATE as f32).sin() / harmonic
+        };
+        (from..from + samples).map(|i| ((1..=12).map(|k| at(i, k as f32)).sum::<f32>() * 5000.0) as i16).collect()
+    }
+
+    /// Twenty packets of 20 ms, silent up to the tenth, where a vowel begins.
+    fn onset_at_packet_ten(fec: InbandFec) -> Vec<BytesMut> {
+        let (mut client, _server) = twin_senders(1, 40_000);
+        client.set_encoder_loss_protection(fec, 5).unwrap();
+        (0..20)
+            .map(|packet| {
+                let pcm =
+                    if packet < 10 { vec![0; FRAME_SAMPLES] } else { vowel(packet * FRAME_SAMPLES, FRAME_SAMPLES) };
+                tunnel_payload_of(&mut client, &pcm, packet as u64 * 2, packet == 19)
+            })
+            .collect()
+    }
+
+    /// Decodes the packets with these numbers, and returns for each what was filled in before it and its own sound.
+    fn receive(packets: &[BytesMut], arrive: &[usize]) -> Vec<(Vec<i16>, Vec<i16>)> {
+        let (_client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_loss_concealment(LossConcealment::On);
+        arrive
+            .iter()
+            .map(|&packet| {
+                let mut pcm = Vec::new();
+                match server.decode_tunnel_packet_into(&packets[packet], &mut pcm).unwrap() {
+                    DecodedVoice::Audio { concealed_len, pcm_len, .. } => {
+                        let own = pcm.split_off(concealed_len);
+                        assert_eq!(own.len(), pcm_len);
+                        (pcm, own)
+                    }
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_lost_packet_is_recovered_from_the_copy_in_the_next_one() {
+        let without_ten: Vec<usize> = (0..20).filter(|&packet| packet != 10).collect();
+        let onset = |fec| {
+            let received = receive(&onset_at_packet_ten(fec), &without_ten);
+            assert!(received
+                .iter()
+                .enumerate()
+                .all(|(i, (filled, _))| filled.len() == if i == 10 { FRAME_SAMPLES } else { 0 }));
+            channel_energy(&received[10].0, 0)
+        };
+        let (made_up, recovered) = (onset(InbandFec::Off), onset(InbandFec::On));
+        assert!(recovered > 1e6 && recovered > 100.0 * made_up, "{recovered} {made_up}");
+    }
+
+    #[test]
+    fn only_what_can_be_a_loss_is_filled_in() {
+        let packets = onset_at_packet_ten(InbandFec::On);
+        let filled = |arrive: &[usize]| -> Vec<usize> {
+            receive(&packets, arrive).iter().map(|(filled, _)| filled.len() / SAMPLES_PER_FRAME).collect()
+        };
+        assert_eq!(filled(&[5, 6]), [0, 0], "someone who was speaking already");
+        assert_eq!(filled(&[0, 7, 15]), [0, 12, 0], "up to 120 ms");
+        assert_eq!(filled(&[0, 2, 1, 3]), [0, 2, 0, 0], "overtaken");
+        assert_eq!(filled(&[0, 0, 1]), [0, 0, 0], "twice");
+        assert_eq!(filled(&[19, 0, 1]), [0, 0, 0], "numbers that begin anew");
+
+        let (mut client, mut server) = session_pair(Some(&modern_server_version()));
+        server.set_loss_concealment(LossConcealment::On);
+        let mut pcm = Vec::new();
+        for (number, terminator) in [(0, true), (4, false), (u64::MAX, false), (3, false)] {
+            let payload = tunnel_payload_of(&mut client, &vowel(0, FRAME_SAMPLES), number, terminator);
+            let decoded = server.decode_tunnel_packet_into(&payload, &mut pcm).unwrap();
+            assert!(matches!(decoded, DecodedVoice::Audio { concealed_len: 0, .. }), "after the end, and at the limit");
+        }
+    }
+
+    #[test]
+    fn nothing_is_filled_in_unless_asked_for() {
+        let packets = onset_at_packet_ten(InbandFec::On);
+        let (_client, mut server) = session_pair(Some(&modern_server_version()));
+        assert_eq!(server.loss_concealment(), LossConcealment::Off);
+        let mut pcm = Vec::new();
+        for packet in [0, 2] {
+            server.decode_tunnel_packet_into(&packets[packet], &mut pcm).unwrap();
+        }
+        assert_eq!(pcm.len(), 2 * FRAME_SAMPLES);
+
+        server.set_loss_concealment(LossConcealment::On);
+        match server.decode_tunnel_packet(&packets[4]).unwrap() {
+            VoiceEvent::Audio { pcm, .. } => {
+                assert_eq!(pcm.len(), FRAME_SAMPLES, "the owned event is the packet alone")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_was_said_goes_on_when_nothing_arrives_and_fades() {
+        let packets = onset_at_packet_ten(InbandFec::Off);
+        for channels in [Channels::Mono, Channels::Stereo] {
+            let (_client, mut server) = session_pair(Some(&modern_server_version()));
+            server.set_decode_channels(channels);
+            let mut pcm = Vec::new();
+            assert_eq!(server.conceal_into(0, SAMPLES_PER_FRAME, &mut pcm).unwrap(), 0, "a sender never heard");
+            assert_eq!(server.decoder_count(), 0);
+            for packet in &packets[..15] {
+                server.decode_tunnel_packet_into(packet, &mut pcm).unwrap();
+            }
+            let energies: Vec<f64> = (0..30)
+                .map(|_| {
+                    pcm.clear();
+                    let appended = server.conceal_into(0, SAMPLES_PER_FRAME, &mut pcm).unwrap();
+                    assert_eq!((appended, pcm.len()), (SAMPLES_PER_FRAME * channels.count(), appended));
+                    channel_energy(&pcm, 0)
+                })
+                .collect();
+            assert!(energies[0] > 1e6 && energies[29] < energies[0] / 1000.0, "{energies:?}");
+            assert!(server.conceal_into(0, 100, &mut pcm).is_err());
+            assert_eq!(
+                server.conceal_into(0, 1_000_000, &mut pcm).unwrap(),
+                MAX_FRAME_SAMPLES_PER_CHANNEL * channels.count()
+            );
         }
     }
 }
