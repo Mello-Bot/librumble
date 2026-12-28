@@ -14,8 +14,8 @@
 //!   `bool` is "varint ≠ 0"; `float` is 4 little-endian bytes; a length must fit the rest. The last
 //!   occurrence of a scalar (and of the `target`/`context` oneof) wins.
 //! - **`positional_data`** (repeated float): unpacked (wire type 5, one value) and packed
-//!   (length-delimited, the length a multiple of 4; length 0 is no value). Values are counted, not
-//!   stored.
+//!   (length-delimited, the length a multiple of 4; length 0 is no value). Values are counted and
+//!   only the first three are stored.
 //! - **Unknown fields** are skipped with a depth budget: 100 at top level, one less inside every
 //!   enclosing group. Skipping any field with budget 0 is an error; an end-group tag is consumed
 //!   without a budget check and must match its start group; a stray end-group and an unterminated
@@ -36,10 +36,25 @@ pub(crate) struct AudioRef<'a> {
     pub(crate) frame_number: u64,
     /// The last `opus_data` of the message, borrowed.
     pub(crate) opus_data: &'a [u8],
-    /// How many `positional_data` values the message carries (validated, not stored).
-    pub(crate) positional_values: usize,
+    /// The first `positional_data` values of the message, and how many it carries.
+    positional: [f32; 3],
+    positional_values: usize,
     pub(crate) volume_adjustment: f32,
     pub(crate) is_terminator: bool,
+}
+
+impl AudioRef<'_> {
+    /// The `positional_data`, if it is a position: exactly three values.
+    pub(crate) fn position(&self) -> Option<[f32; 3]> {
+        (self.positional_values == self.positional.len()).then_some(self.positional)
+    }
+
+    fn push_positional(&mut self, value: [u8; 4]) {
+        if let Some(slot) = self.positional.get_mut(self.positional_values) {
+            *slot = f32::from_le_bytes(value);
+        }
+        self.positional_values += 1;
+    }
 }
 
 /// The input is not a valid protobuf message of the expected type.
@@ -154,6 +169,7 @@ pub(crate) fn decode_audio_ref(payload: &[u8]) -> Result<AudioRef<'_>, Malformed
         sender_session: 0,
         frame_number: 0,
         opus_data: &[],
+        positional: [0.0; 3],
         positional_values: 0,
         volume_adjustment: 0.0,
         is_terminator: false,
@@ -188,11 +204,12 @@ pub(crate) fn decode_audio_ref(payload: &[u8]) -> Result<AudioRef<'_>, Malformed
                     if packed.len() % 4 != 0 {
                         return Err(Malformed);
                     }
-                    audio.positional_values += packed.len() / 4;
+                    for value in packed.chunks_exact(4) {
+                        audio.push_positional([value[0], value[1], value[2], value[3]]);
+                    }
                 } else {
                     expect(wire_type, THIRTY_TWO_BIT)?;
-                    reader.fixed32()?;
-                    audio.positional_values += 1;
+                    audio.push_positional(reader.fixed32()?);
                 }
             }
             7 => {
@@ -320,6 +337,9 @@ mod tests {
                 assert_eq!(a.frame_number, p.frame_number, "frame_number of {input:02x?}");
                 assert_eq!(a.opus_data, p.opus_data.as_slice(), "opus_data of {input:02x?}");
                 assert_eq!(a.positional_values, p.positional_data.len(), "positional_data of {input:02x?}");
+                let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                let position = (p.positional_data.len() == 3).then(|| bits(&p.positional_data));
+                assert_eq!(a.position().map(|p| bits(&p)), position, "position of {input:02x?}");
                 assert_eq!(
                     a.volume_adjustment.to_bits(),
                     p.volume_adjustment.to_bits(),

@@ -258,6 +258,12 @@ fn baseline_counts_of_the_allocating_api() {
         let packet = rig.session.encode_audio_frame(&pcm, 0, i as u64, i % 7 == 6).unwrap();
         drop(packet);
     });
+    rig.session.set_position(Some([1.0, 2.0, 3.0]));
+    assert_each("encode_audio_frame, with a position that changes", ROUNDS, 1, |i| {
+        rig.session.set_position(Some([i as f32, 2.0, 3.0]));
+        drop(rig.session.encode_audio_frame(&pcm, 0, i as u64, false).unwrap());
+    });
+    rig.session.set_position(None);
     assert_each("encode_ping (base: 2)", ROUNDS, 1, |i| drop(rig.session.encode_ping(i as u64).unwrap()));
 
     // Receive: one sender, warm decoder.
@@ -438,6 +444,8 @@ fn udp_send_allocates_nothing() {
         for i in 0..WARM_UP + MEASURED {
             let (n, ()) = count(|| {
                 out.clear();
+                // Every second packet carries a position, so the largest packet does too.
+                rig.session.set_position((i % 2 == 0).then_some([i as f32, 1.0, 2.0]));
                 rig.session.encode_audio_frame_into(&pcm, 0, i as u64, i % 10 == 9, &mut out).unwrap();
             });
             if i >= WARM_UP {
