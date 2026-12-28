@@ -140,7 +140,7 @@ pub const MAX_UDP_PACKET_SIZE: usize = 1024;
 /// (`AudioInput.h:197`). Both encoders of [`VoiceSession`] hand the Opus encoder this much space, so a
 /// bitrate above `MAX_OPUS_PAYLOAD * 8 / frame duration` (384 kb/s at 20 ms) is silently limited by
 /// libopus. With the other fields of an `Audio` message the packet stays below
-/// [`MAX_UDP_PACKET_SIZE`] (at most 984 bytes of plaintext, 988 once encrypted).
+/// [`MAX_UDP_PACKET_SIZE`] (at most 998 bytes of plaintext, 1002 once encrypted).
 pub const MAX_OPUS_PAYLOAD: usize = 960;
 
 /// §5.1's two UDP wire formats, resolved once per session (see module docs for why not per-packet).
@@ -473,6 +473,10 @@ pub enum RawVoiceEvent {
         volume_adjustment: f32,
         /// One Opus packet, exactly as received.
         opus_data: Vec<u8>,
+        /// Where the speaker is in their game, in meters: x to the right, y up, z forward, with the left hand. The server
+        /// passes it on only between users with the same `UserState.plugin_context`. `None` when the packet has no position
+        /// that can be used (three finite numbers, not all 0), and always on a [`WireFormat::Legacy`] session.
+        position: Option<[f32; 3]>,
         /// Whether this frame ends the transmission.
         is_terminator: bool,
     },
@@ -517,6 +521,10 @@ pub enum VoiceEvent {
         /// (so "interleaved" is vacuous), left/right pairs after
         /// [`VoiceSession::set_decode_channels`]`(`[`Channels::Stereo`]`)`.
         pcm: Vec<i16>,
+        /// Where the speaker is in their game, in meters: x to the right, y up, z forward, with the left hand. The server
+        /// passes it on only between users with the same `UserState.plugin_context`. `None` when the packet has no position
+        /// that can be used (three finite numbers, not all 0), and always on a [`WireFormat::Legacy`] session.
+        position: Option<[f32; 3]>,
         is_terminator: bool,
     },
     Ping {
@@ -567,6 +575,10 @@ pub enum DecodedVoice {
         /// it: whole 10 ms frames, the last of which is `frame_number - 1`. Always 0 without
         /// [`VoiceSession::set_loss_concealment`].
         concealed_len: usize,
+        /// Where the speaker is in their game, in meters: x to the right, y up, z forward, with the left hand. The server
+        /// passes it on only between users with the same `UserState.plugin_context`. `None` when the packet has no position
+        /// that can be used (three finite numbers, not all 0), and always on a [`WireFormat::Legacy`] session.
+        position: Option<[f32; 3]>,
         /// Whether this frame ends the transmission.
         is_terminator: bool,
     },
@@ -610,6 +622,10 @@ pub enum RawVoiceEventRef<'a> {
         volume_adjustment: f32,
         /// One Opus packet, exactly as received.
         opus_data: &'a [u8],
+        /// Where the speaker is in their game, in meters: x to the right, y up, z forward, with the left hand. The server
+        /// passes it on only between users with the same `UserState.plugin_context`. `None` when the packet has no position
+        /// that can be used (three finite numbers, not all 0), and always on a [`WireFormat::Legacy`] session.
+        position: Option<[f32; 3]>,
         /// Whether this frame ends the transmission.
         is_terminator: bool,
     },
@@ -641,6 +657,7 @@ impl From<RawVoiceEventRef<'_>> for RawVoiceEvent {
                 context,
                 volume_adjustment,
                 opus_data,
+                position,
                 is_terminator,
             } => RawVoiceEvent::Audio {
                 sender_session,
@@ -648,6 +665,7 @@ impl From<RawVoiceEventRef<'_>> for RawVoiceEvent {
                 context,
                 volume_adjustment,
                 opus_data: opus_data.to_vec(),
+                position,
                 is_terminator,
             },
             RawVoiceEventRef::Ping { timestamp } => RawVoiceEvent::Ping { timestamp },
@@ -868,6 +886,9 @@ pub struct VoiceSession {
     /// The `opus_data` buffer that both encoders move through their `Audio` message, so building
     /// the message allocates nothing.
     tunnel_payload: Zeroizing<Vec<u8>>,
+    /// The position sent with each frame: empty, or three values. Moved through the `Audio` message like
+    /// `tunnel_payload`, so it allocates only once.
+    position: Vec<f32>,
     /// The plaintext of the UDP datagram being encrypted, or of the one just decrypted (which
     /// [`Self::decode_packet_raw_ref`] lends out). Starts at [`PLAIN_CAPACITY`].
     plain: Zeroizing<Vec<u8>>,
@@ -925,6 +946,7 @@ impl VoiceSession {
                 opus_decode_scratch: Zeroizing::new(vec![0i16; MAX_OPUS_FRAME_SAMPLES * 2]),
                 opus_encode_scratch: Zeroizing::new(vec![0u8; MAX_OPUS_PAYLOAD]),
                 tunnel_payload: Zeroizing::new(Vec::with_capacity(MAX_OPUS_PAYLOAD)),
+                position: Vec::with_capacity(3),
                 plain: Zeroizing::new(Vec::with_capacity(PLAIN_CAPACITY)),
             }),
             CryptSetupUpdate::ServerInitiatedDecryptIvResync { .. } | CryptSetupUpdate::UnexpectedShape => {
@@ -1075,6 +1097,18 @@ impl VoiceSession {
         udp::write_into(message, &mut *self.plain);
     }
 
+    /// Sets the position sent with each following frame, or none, in the units of [`VoiceEvent::Audio`]'s `position`. It
+    /// stays until it is changed and makes a packet 14 bytes larger. One that is not finite or all 0 counts as none.
+    ///
+    /// The server gets it with every frame, and passes it on only to users whose `UserState.plugin_context` is the same as
+    /// this client's. Two empty contexts are the same: send a context before a position.
+    pub fn set_position(&mut self, position: Option<[f32; 3]>) {
+        self.position.clear();
+        if let Some(position) = position.and_then(usable_position) {
+            self.position.extend_from_slice(&position);
+        }
+    }
+
     /// The outgoing `Audio` message of the frame in `opus_encode_scratch[..len]`, with the session's
     /// `tunnel_payload` as its `opus_data`; give it back with [`Self::recycle_audio_message`].
     fn audio_message(&mut self, len: usize, target: u32, frame_number: u64, is_terminator: bool) -> udp::UdpMessage {
@@ -1086,15 +1120,17 @@ impl VoiceSession {
             header: Some(mumble_proto::udp::audio::Header::Target(target)),
             frame_number,
             opus_data,
+            positional_data: std::mem::take(&mut self.position),
             is_terminator,
             ..Default::default()
         })
     }
 
-    /// Moves the `opus_data` of a message built by [`Self::audio_message`] back into the session.
+    /// Moves the buffers of a message built by [`Self::audio_message`] back into the session.
     fn recycle_audio_message(&mut self, message: udp::UdpMessage) {
         if let udp::UdpMessage::Audio(audio) = message {
             *self.tunnel_payload = audio.opus_data;
+            self.position = audio.positional_data;
         }
     }
 
@@ -1451,11 +1487,12 @@ fn voice_event(decoded: DecodedVoice, mut pcm: Vec<i16>) -> VoiceEvent {
             context,
             volume_adjustment,
             concealed_len,
+            position,
             is_terminator,
             ..
         } => {
             pcm.drain(..concealed_len);
-            VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment, pcm, is_terminator }
+            VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment, pcm, position, is_terminator }
         }
         DecodedVoice::Ping { timestamp } => VoiceEvent::Ping { timestamp },
         #[cfg(feature = "legacy-udp")]
@@ -1529,6 +1566,7 @@ fn decode_event(
             context,
             volume_adjustment,
             opus_data,
+            position,
             is_terminator,
         } => {
             let sender = decoders.sender_for(sender_session, channels)?;
@@ -1569,6 +1607,7 @@ fn decode_event(
                 volume_adjustment,
                 pcm_len,
                 concealed_len,
+                position,
                 is_terminator,
             })
         }
@@ -1593,6 +1632,11 @@ fn volume_factor(field: f32) -> f32 {
     }
 }
 
+/// `position` if it is one: every value finite, and not all of them 0, which in Mumble Link stands for "no position".
+fn usable_position(position: [f32; 3]) -> Option<[f32; 3]> {
+    (position.iter().all(|value| value.is_finite()) && position != [0.0; 3]).then_some(position)
+}
+
 fn raw_protobuf_audio(audio: udp::borrowed::AudioRef<'_>) -> RawVoiceEventRef<'_> {
     let context = match audio.header {
         Some(mumble_proto::udp::audio::Header::Context(c)) => c,
@@ -1607,6 +1651,7 @@ fn raw_protobuf_audio(audio: udp::borrowed::AudioRef<'_>) -> RawVoiceEventRef<'_
         context,
         volume_adjustment: volume_factor(audio.volume_adjustment),
         opus_data: audio.opus_data,
+        position: audio.position().and_then(usable_position),
         is_terminator: audio.is_terminator,
     }
 }
@@ -1636,6 +1681,7 @@ fn parse_legacy_format(plaintext: &[u8]) -> Result<RawVoiceEventRef<'_>, VoiceSe
                 context: header.target_or_context as u32,
                 volume_adjustment: UNCHANGED_VOLUME,
                 opus_data: payload,
+                position: None,
                 is_terminator: is_last_frame,
             })
         }
@@ -1778,10 +1824,19 @@ mod tests {
                 context,
                 volume_adjustment,
                 opus_data,
+                position,
                 is_terminator,
             } => {
                 let pcm = reference_decode_opus_payload(session, sender_session, &opus_data)?;
-                Ok(VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment, pcm, is_terminator })
+                Ok(VoiceEvent::Audio {
+                    sender_session,
+                    frame_number,
+                    context,
+                    volume_adjustment,
+                    pcm,
+                    position,
+                    is_terminator,
+                })
             }
             RawVoiceEvent::Ping { timestamp } => Ok(VoiceEvent::Ping { timestamp }),
             #[cfg(feature = "legacy-udp")]
@@ -1871,6 +1926,12 @@ mod tests {
             frame_number: audio.frame_number,
             context,
             volume_adjustment: volume_factor(audio.volume_adjustment),
+            position: match audio.positional_data[..] {
+                [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() && (x, y, z) != (0.0, 0.0, 0.0) => {
+                    Some([x, y, z])
+                }
+                _ => None,
+            },
             opus_data: audio.opus_data,
             is_terminator: audio.is_terminator,
         }
@@ -1901,6 +1962,7 @@ mod tests {
                     context: header.target_or_context as u32,
                     volume_adjustment: UNCHANGED_VOLUME,
                     opus_data: payload.to_vec(),
+                    position: None,
                     is_terminator: is_last_frame,
                 })
             }
@@ -2329,9 +2391,62 @@ mod tests {
         let reference = reference_decode_packet(&mut b, &packet);
         assert!(matches!(
             ours,
-            Ok(VoiceEvent::Audio { sender_session: 4, frame_number: 12, context: 1, volume_adjustment: 0.5, .. })
+            Ok(VoiceEvent::Audio {
+                sender_session: 4,
+                frame_number: 12,
+                context: 1,
+                volume_adjustment: 0.5,
+                position: Some([1.5, -2.0, 3.25]),
+                ..
+            })
         ));
         assert!(same_result(&ours, &reference));
+    }
+
+    #[test]
+    fn only_three_finite_numbers_are_a_position() {
+        let (_, session) = session_pair(Some(&modern_server_version()));
+        for (sent, expected) in [
+            (vec![], None),
+            (vec![1.0, 2.0], None),
+            (vec![1.0, 2.0, 3.0], Some([1.0, 2.0, 3.0])),
+            (vec![0.0, 0.0, 1.0], Some([0.0, 0.0, 1.0])),
+            (vec![1.0, 2.0, 3.0, 4.0], None),
+            (vec![0.0, -0.0, 0.0], None),
+            (vec![1.0, f32::NAN, 3.0], None),
+            (vec![1.0, 2.0, f32::NEG_INFINITY], None),
+        ] {
+            let audio = mumble_proto::udp::Audio { positional_data: sent.clone(), ..Default::default() };
+            let event = session.parse_plaintext(&udp::encode(&udp::UdpMessage::Audio(audio))).unwrap();
+            assert!(matches!(event, RawVoiceEvent::Audio { position, .. } if position == expected), "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_position_is_sent_until_it_is_taken_back() {
+        let (mut server, mut client) = session_pair(Some(&modern_server_version()));
+        let pcm = vec![0i16; FRAME_SAMPLES];
+        let here = Some([1.0, 2.0, 3.0]);
+        let steps = [
+            (None, None),
+            (here, here),
+            (Some([0.0; 3]), None),
+            (here, here),
+            (Some([f32::NAN; 3]), None),
+            (None, None),
+        ];
+        for (n, (set, expected)) in (0u64..).zip(steps) {
+            client.set_position(set);
+            for i in 0..2 {
+                let datagram = client.encode_audio_frame(&pcm, 0, n * 4 + i, false).unwrap();
+                let mut payload = BytesMut::new();
+                client.encode_tunnel_audio_frame_into(&pcm, 0, n * 4 + i, false, &mut payload).unwrap();
+                for event in [server.decode_packet_raw(&datagram), server.decode_tunnel_packet_raw(&payload)] {
+                    let Ok(RawVoiceEvent::Audio { position, .. }) = event else { panic!("{event:?}") };
+                    assert_eq!(position, expected, "{set:?}");
+                }
+            }
+        }
     }
 
     /// ADR-0051 D-7 (A'): the four session voice buffers never grow in place. The call sites that
@@ -2555,7 +2670,15 @@ mod tests {
 
         let packet = client.encode_audio_frame(&pcm_in, 0, 7, false).unwrap();
         match server.decode_packet(&packet).unwrap() {
-            VoiceEvent::Audio { sender_session, frame_number, context, volume_adjustment: _, pcm, is_terminator } => {
+            VoiceEvent::Audio {
+                sender_session,
+                frame_number,
+                context,
+                volume_adjustment: _,
+                pcm,
+                position: _,
+                is_terminator,
+            } => {
                 assert_eq!(sender_session, 0); // proto3 default -- this port never sets it when sending.
                 assert_eq!(frame_number, 7);
                 assert_eq!(context, 0); // `Header::Target(0)` degrading-gracefully-decoded as context 0.
@@ -3114,6 +3237,7 @@ mod tests {
                 context,
                 volume_adjustment: _,
                 opus_data,
+                position: _,
                 is_terminator,
             } => {
                 assert_eq!((sender_session, frame_number, context, is_terminator), (7, 11, 2, true));
